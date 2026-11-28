@@ -2300,6 +2300,95 @@ def _apply_stock_entry_material_selections(
 		)
 
 
+def _wip_remaining_by_item(work_order: str) -> dict[tuple[str, str], float]:
+	"""Stock-UOM quantity still sitting in WIP for one Work Order, per (item, warehouse).
+
+	Transferred in by its ``Material Transfer for Manufacture`` entries, less what
+	its submitted ``Manufacture`` entries already consumed from the same warehouse.
+	"""
+	rows = frappe.db.sql(
+		"""
+        SELECT se.purpose, sed.item_code, sed.s_warehouse, sed.t_warehouse,
+               COALESCE(sed.transfer_qty, sed.qty) AS stock_qty
+        FROM `tabStock Entry Detail` sed
+        INNER JOIN `tabStock Entry` se ON se.name = sed.parent
+        WHERE se.work_order = %(wo)s AND se.docstatus = 1
+          AND se.purpose IN ('Material Transfer for Manufacture', 'Manufacture')
+        """,
+		{"wo": work_order},
+		as_dict=True,
+	)
+	remaining: dict[tuple[str, str], float] = {}
+	for r in rows or []:
+		qty = float(r.get("stock_qty") or 0)
+		if r.get("purpose") == "Material Transfer for Manufacture" and r.get("t_warehouse"):
+			key = (r["item_code"], r["t_warehouse"])
+			remaining[key] = remaining.get(key, 0.0) + qty
+		elif r.get("purpose") == "Manufacture" and r.get("s_warehouse"):
+			key = (r["item_code"], r["s_warehouse"])
+			remaining[key] = remaining.get(key, 0.0) - qty
+	return remaining
+
+
+def _clamp_consumption_to_transferred(se: Any, work_order: str) -> list[dict[str, Any]]:
+	"""Stop a Manufacture entry asking for one rounding step more than WIP holds.
+
+	ERPNext rounds the two halves of a batch by different routes: the transfer
+	takes the Work Order's ``required_qty`` (35 x 0.020357143 = 0.7125, rounded
+	to 0.712) while the BOM backflush rounds its own product (0.712500005 ->
+	0.713).  The Manufacture entry is then refused for 0.001 kg missing from
+	``Work In Progress`` — a shortage no availability check can show, because the
+	raw store holds plenty.  Tiramisu Medium x 35 hit this on 2026-11-29.
+
+	Only rows short by at most ~one unit of the last decimal are trimmed, to
+	exactly what this Work Order put in WIP.  A real shortage is left alone and
+	still refused.  Returns the rows it changed.  Never raises: a failed
+	diagnostic must not block a batch that would otherwise post.
+	"""
+	try:
+		items = se.get("items") if isinstance(se, (dict, FrappeDict)) else getattr(se, "items", None)
+		if not items:
+			return []
+		precision = frappe.get_precision("Stock Entry Detail", "transfer_qty") or 3
+		tolerance = 1.5 * (10 ** -int(precision))
+		remaining = _wip_remaining_by_item(work_order)
+		changed: list[dict[str, Any]] = []
+		for row in items:
+			get = row.get if hasattr(row, "get") else (lambda k, _r=row: getattr(_r, k, None))
+			s_wh = get("s_warehouse")
+			if not s_wh or get("t_warehouse") or get("is_finished_item") or get("is_scrap_item"):
+				continue
+			key = (get("item_code"), s_wh)
+			if key not in remaining:
+				continue
+			cf = float(get("conversion_factor") or 1) or 1.0
+			need = float(get("transfer_qty") or 0) or float(get("qty") or 0) * cf
+			have = remaining[key]
+			excess = need - have
+			if have > 0 and 0 < excess <= tolerance:
+				new_stock_qty = frappe.utils.flt(have, precision)
+				new_qty = frappe.utils.flt(new_stock_qty / cf, precision)
+				for field, value in (("qty", new_qty), ("transfer_qty", new_stock_qty)):
+					if isinstance(row, dict):
+						row[field] = value
+					else:
+						setattr(row, field, value)
+				changed.append({"item_code": key[0], "warehouse": s_wh, "from": need, "to": new_stock_qty})
+				have = 0.0
+				remaining[key] = 0.0
+			else:
+				remaining[key] = have - need
+		if changed:
+			_debug_log(f"Clamped Manufacture rows for {work_order} to transferred WIP: {changed}")
+		return changed
+	except Exception:
+		try:
+			frappe.log_error(title="JARZ – WIP rounding clamp failed", message=frappe.get_traceback())
+		except Exception:
+			pass
+		return []
+
+
 def _make_and_submit_se(
 	work_order: str,
 	purpose: str,
@@ -2339,7 +2428,8 @@ def _make_and_submit_se(
 	if purpose == "Material Transfer for Manufacture" and material_selections:
 		_apply_stock_entry_material_selections(se, material_selections, company)
 	_apply_posting_datetime(se, scheduled_dt)
-	# Ensure finished qty is set for Manufacture
+	if purpose == "Manufacture":
+		_clamp_consumption_to_transferred(se, work_order)
 	# Ensure finished qty is set for Manufacture
 	try:
 		if purpose == "Manufacture":
