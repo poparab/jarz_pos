@@ -831,6 +831,25 @@ class FlavourNameGuardTest(unittest.TestCase):
 		):
 			self.assertEqual(d.flavour_name_warnings(text), [], text)
 
+	def test_drafts_get_english_names_swapped_in(self):
+		for before, after in (
+			("المانجا الكبير 345 سعر حراري", "الـ Mango الكبير 345 سعر حراري"),
+			("مانجا وسط", "Mango وسط"),
+			("والتيراميسو فيه شوت اسبريسو", "والـ Tiramisu فيه شوت اسبريسو"),
+			("بالبلوبيري", "بالـ Blueberry"),
+			("المولتن كيك والريد فيلفت", "الـ Molten Cake والـ Red Velvet"),
+			("التشيز كيك عندنا بـ 7 طبقات", "الـ Cheesecake عندنا بـ 7 طبقات"),
+			("{{price:MANGO-L}} مانجو", "{{price:MANGO-L}} Mango"),
+		):
+			self.assertEqual(d.english_flavour_names(before), after, before)
+			self.assertEqual(d.flavour_name_warnings(after), [], after)
+
+	def test_swap_leaves_other_words_and_everyday_ones(self):
+		for text in ("كمان واحد", "فيها فستق", "الـ Mango الكبير", "دلوقتي على بابك", ""):
+			self.assertEqual(d.english_flavour_names(text), text, text)
+		# «فستق» and «فراولة» are everyday words too: they only warn.
+		self.assertTrue(d.flavour_name_warnings("فراولة كبير"))
+
 	def test_lotus_is_flagged_in_both_scripts(self):
 		for text in ("Lotus كبير", "اللوتس حلو", "a Lotus jar"):
 			self.assertIn(d.LOTUS_WARNING, d.flavour_name_warnings(text), text)

@@ -1807,6 +1807,38 @@ LOTUS_WARNING = (
 )
 
 
+#: Spellings that only ever mean our flavour, swapped for the English name in a draft.
+#: «فستق» and «فراولة» are everyday words too, so they only warn (``flavour_name_warnings``).
+_SWAPPED = sorted(
+	{**ARABIC_FLAVOUR_SPELLINGS, "مولتن كيك": "Molten Cake"}.items(), key=lambda kv: -len(kv[0])
+)
+_SWAPPED = [(ar, en) for ar, en in _SWAPPED if ar not in ("فستق", "فراولة")]
+_SWAP = re.compile(
+	rf"(?<![{_ARABIC_LETTERS}])(لل|[وبلكف]?ال|[وبلكف])?"
+	rf"({'|'.join(re.escape(ar) for ar, _en in _SWAPPED)})(?![{_ARABIC_LETTERS}])"
+)
+_SWAP_TO = dict(_SWAPPED)
+
+
+def english_flavour_names(text: Any) -> str:
+	"""*text* with Arabic-script flavour names written in English. Pure.
+
+	«المانجا الكبير» → «الـ Mango الكبير», «والتيراميسو» → «والـ Tiramisu»,
+	«مانجا» → «Mango». Placeholders are left as they are. Owner, 28 Nov 2026:
+	flavour names are always in English script, in Arabic replies too.
+	"""
+	text = str(text or "")
+
+	def swap(match: re.Match) -> str:
+		prefix, name = match.group(1) or "", _SWAP_TO[match.group(2)]
+		if prefix.endswith("ال") or prefix == "لل":
+			return f"{prefix}ـ {name}"
+		return f"{prefix} {name}" if prefix else name
+
+	parts = re.split(r"(\{\{.*?\}\})", text)
+	return "".join(p if p.startswith("{{") else _SWAP.sub(swap, p) for p in parts)
+
+
 def flavour_name_warnings(text: Any) -> list[str]:
 	"""A flavour written in Arabic script, or the blocked Lotus name, in the draft. Pure.
 
@@ -3087,6 +3119,9 @@ def generate_draft(
 	clean, warnings = sanitize_tool_input(result["input"], context.get("candidates") or [])
 	if result.get("from_text"):
 		warnings.append("The model answered without the draft tool: check the reply and intent")
+	clean["reply"] = english_flavour_names(clean["reply"])
+	if clean["upsell_line"]:
+		clean["upsell_line"] = english_flavour_names(clean["upsell_line"])
 	template = clean["reply"]
 	ctx = dict(context)
 	ctx["customer_first_name"] = first_name(customer_name, conv.contact_name)
