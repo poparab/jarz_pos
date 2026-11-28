@@ -39,13 +39,16 @@ except ImportError:  # pragma: no cover
 
 from jarz_pos.Patches.v1_9 import calories_servings_espresso_facts as facts_patch
 from jarz_pos.Patches.v1_9 import ready_answers_calories_servings as ra_patch
+from jarz_pos.Patches.v1_9 import registry_alignment_nov_2026 as align
 from jarz_pos.Patches.v1_9 import seed_brand_facts as seed
 from jarz_pos.services import chat_drafts as d
 from jarz_pos.services import chat_settings as cs
 
 APP = Path(__file__).resolve().parent.parent
-#: The Brand Fact table as the patches leave it: the v1_9 seed, then the 27-28 Nov 2026 facts.
-FACTS = facts_patch.apply(seed.SEED)
+#: The Brand Fact table as the patches leave it: the v1_9 seed, the 27-28 Nov 2026 facts,
+#: then the 28 Nov 2026 registry alignment.
+AFTER_CALORIES = facts_patch.apply(seed.SEED)
+FACTS = align.apply(AFTER_CALORIES)
 APPROVED = [f for f in FACTS if f["status"] == "Approved"]
 ALL_TOPICS = [f["topic"] for f in APPROVED]
 CALORIES = d.calorie_allowances(APPROVED)
@@ -184,7 +187,7 @@ class UnapprovedClaimsTest(unittest.TestCase):
 		self.assertEqual(d.claim_warnings("شيكولاتة حقيقية", ["Real chocolate"]), [])
 		self.assertTrue(d.claim_warnings("real chocolate", ["Natural ingredients"]))
 		self.assertTrue(d.claim_warnings("حشوات معمولة بفاكهة حقيقية", []))
-		self.assertEqual(d.claim_warnings("Cheesecake عندنا بـ 7 طبقات", ["Layers: cheesecakes"]), [])
+		self.assertEqual(d.claim_warnings("Cheesecake عندنا بـ 7 طبقات", ["7 layers"]), [])
 		self.assertTrue(d.claim_warnings("it has 7 layers", []))
 		self.assertTrue(d.claim_warnings("بنعمله عندنا في المطبخ", []))
 
@@ -518,7 +521,8 @@ class SeedTest(unittest.TestCase):
 			"Allergens",
 			"How many people a jar feeds",
 			"Nutrition beyond the approved calories",
-			"Layer count for Tiramisu",
+			"Layer names for a flavour",
+			"Nut content",
 			"Thawing method",
 		):
 			topic = next(t for t in rows if t.startswith(prefix))
@@ -659,7 +663,7 @@ class FactsPatchTest(unittest.TestCase):
 
 	def test_apply_only_renames_the_two_held_rows(self):
 		before = {r["topic"]: r for r in seed.SEED}
-		after = {r["topic"]: r for r in FACTS}
+		after = {r["topic"]: r for r in AFTER_CALORIES}
 		renamed = {old for old, _n, _t in facts_patch.NARROWED}
 		for topic, row in before.items():
 			if topic not in renamed:
@@ -667,10 +671,124 @@ class FactsPatchTest(unittest.TestCase):
 		for _old, new, notes in facts_patch.NARROWED:
 			self.assertEqual(after[new]["status"], "On Hold")
 			self.assertEqual(after[new]["notes"], notes)
-		self.assertEqual(len(FACTS), len(seed.SEED) + len(facts_patch.NEW_FACTS))
+		self.assertEqual(len(AFTER_CALORIES), len(seed.SEED) + len(facts_patch.NEW_FACTS))
 
 	def test_apply_is_idempotent(self):
-		self.assertEqual(facts_patch.apply(FACTS), FACTS)
+		self.assertEqual(facts_patch.apply(AFTER_CALORIES), AFTER_CALORIES)
+
+
+#: The moderator-override row on production (read 2026-11-28).
+THAWED_ROW = {
+	"topic": 'Once thawed it is exactly as freshly made ("لسه معمول بالظبط"), and fridge life counts '
+	"from when it is put in the fridge",
+	"category": "Storage",
+	"status": "Approved",
+	"fact_ar": "",
+	"fact_en": 'Once thawed it is exactly as freshly made ("لسه معمول بالظبط")',
+}
+
+
+class RegistryAlignmentTest(unittest.TestCase):
+	"""28 Nov 2026: the Brand Fact table follows the Approved Facts Registry."""
+
+	def by(self):
+		return {f["topic"]: f for f in FACTS}
+
+	def test_registry_decisions(self):
+		rows = self.by()
+		for topic in (
+			"7 layers",
+			"Layers: Tiramisu and Molten Cake",
+			"Zero palm oil",
+			"Natural colour",
+			"Natural cocoa butter",
+			"Natural cream cheese",
+			"Real vanilla",
+			"Closed jar, little air",
+			"French butter and cream cheese",
+			"No hydrogenated oils",
+			"Ingredient cost multiples",
+		):
+			self.assertEqual(rows[topic]["status"], "Approved", topic)
+		self.assertEqual(rows["Glass versus plastic (microplastics, safer)"]["status"], "Retired")
+		self.assertEqual(rows["Nut content"]["status"], "On Hold")
+		for gone in (
+			"Layers: cheesecakes",
+			"Layer count for Tiramisu and Molten Cake",
+			"Palm oil claims",
+			"Natural or no artificial colour",
+			"Natural cocoa butter, natural cream cheese, nut content",
+			"Closes without air, keeps longer because of the lid",
+		):
+			self.assertNotIn(gone, rows)
+
+	def test_no_fact_names_lotus_and_tiramisu_has_7_layers(self):
+		for row in APPROVED:
+			self.assertNotIn("Lotus", row["fact_en"] or "", row["topic"])
+			self.assertNotIn("لوتس", row["fact_ar"] or "", row["topic"])
+		rows = self.by()
+		self.assertIn("Tiramisu", rows["7 layers"]["fact_en"])
+		self.assertIn("Molten Cake", rows["7 layers"]["fact_en"])
+		self.assertEqual(rows["Layers: Tiramisu and Molten Cake"]["fact_ar"], "7 طبقات")
+
+	def test_registry_fixed_wordings(self):
+		rows = self.by()
+		for topic, wording in (
+			("Zero palm oil", "من غير زيت نخيل"),
+			("Natural colour", "ألوان طبيعية"),
+			("Natural cocoa butter", "زبدة كاكاو طبيعية"),
+			("Natural cream cheese", "كريم تشيز طبيعي"),
+			("Real vanilla", "فانيليا حقيقية"),
+			("No hydrogenated oils", "من غير زيوت مهدرجة"),
+			(
+				"Closed jar, little air",
+				"بنملا البرطمان لحد الغطا تقريبًا، أقل من نص سنتي، فالهوا اللي جوه قليل جدًا",
+			),
+			("Closed jar, little air", "البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة"),
+			("French butter and cream cheese", "الزبدة الفرنسي"),
+			("Ingredient cost multiples", "الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف الزبدة العادية"),
+		):
+			self.assertIn(wording, rows[topic]["fact_ar"], topic)
+
+	def test_thawed_override_is_retired_and_others_untouched(self):
+		other = {"topic": "Delivery time", "status": "Approved", "fact_ar": "x"}
+		after = align.apply([THAWED_ROW, dict(other)])
+		self.assertEqual(after[0]["status"], "Retired")
+		self.assertEqual(after[0]["topic"], THAWED_ROW["topic"])
+		self.assertEqual(after[1], other)
+
+	def test_apply_is_idempotent(self):
+		self.assertEqual(align.apply(FACTS), FACTS)
+
+	def test_every_new_or_reworded_approved_row_is_built_in(self):
+		built_in = {f["topic"] for f in d.DEFAULT_FACTS}
+		changed = [v.get("topic", old) for old, v in align.UPDATES] + [r["topic"] for r in align.NEW_FACTS]
+		for topic in changed:
+			if self.by()[topic]["status"] == "Approved":
+				self.assertIn(topic, built_in)
+
+	def test_claims_now_pass_and_the_old_ones_still_fail(self):
+		for text in (
+			"من غير زيت نخيل",
+			"Zero palm oil in every jar",
+			"من غير زيوت مهدرجة",
+			"الزبدة الفرنسي",
+			"Tiramisu كمان 7 طبقات",
+		):
+			self.assertEqual(d.claim_warnings(text, ALL_TOPICS, CALORIES), [], text)
+		for text, label in (
+			("airtight jar", "airtight"),
+			("vacuum packed", "airtight"),
+			("البرطمان من غير هوا", "airtight"),
+			("glass is safer than microplastics", "microplastics"),
+		):
+			self.assertIn(
+				f"banned wording ({label}): rewrite without it", d.claim_warnings(text, ALL_TOPICS), text
+			)
+		self.assertIn(
+			"claim not approved (palm oil): remove it or a team member must confirm",
+			d.claim_warnings("no palm oil", []),
+		)
 
 
 #: The two production rows written before the 27-28 Nov 2026 facts (read 2026-11-28).

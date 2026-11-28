@@ -87,3 +87,7 @@ jarz_pos.Patches.v1_9.calories_servings_espresso_facts
 # Saved replies that still list the old calorie estimates or people per jar get the approved wording.
 # Only a row that still holds the outdated text is rewritten. Re-runnable.
 jarz_pos.Patches.v1_9.ready_answers_calories_servings
+# Brand Facts aligned with the Approved Facts Registry (approved by Abdelrahman 28 Nov 2026): 7 layers
+# in every flavour, zero palm oil, natural colour / cocoa butter / cream cheese, closed jar, French butter,
+# no hydrogenated oils, cost multiples; glass vs plastic and the thawed override retired. Re-runnable.
+jarz_pos.Patches.v1_9.registry_alignment_nov_2026

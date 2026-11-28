@@ -789,20 +789,19 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 		"fact_en": "Ready to eat with no plate or cutting; every guest gets their own jar",
 	},
 	{
-		"topic": "Layers: cheesecakes",
+		"topic": "7 layers",
 		"fact_ar": "7 طبقات",
-		"fact_en": "7 layers [the cheesecakes only: Blueberry, Chocolate Hazelnut, Strawberry, Lotus, "
-		"Pistachio, Mango, Red Velvet; always the numeral 7]",
+		"fact_en": "7 layers in every flavour: Blueberry, Chocolate Hazelnut, Strawberry, Pistachio, Mango, Red Velvet, Tiramisu and Molten Cake [always the numeral 7; layer names only from a Layer order fact, never invented]",
 	},
 	{
 		"topic": "Layers: Tiramisu and Molten Cake",
-		"fact_ar": "بطبقات",
-		"fact_en": "Layered, every layer [never a layer count for Tiramisu or Molten Cake]",
+		"fact_ar": "7 طبقات",
+		"fact_en": "7 layers in Tiramisu and Molten Cake too [always the numeral 7; no layer names]",
 	},
 	{
 		"topic": "Natural ingredients",
 		"fact_ar": "مكونات طبيعية",
-		"fact_en": 'Natural ingredients [never "100% natural", "all-natural" or «طبيعية 100%»]',
+		"fact_en": 'Natural ingredients; also «Jarz طبيعي», «كل اللي بنستخدمه طبيعي», «طبيعي لحد الفانيليا» [every flavour; never "100% natural", "all-natural", «طبيعية 100%» or any percentage, never "organic", "chemical-free" or "clean", never a health, diet or kids-safety frame, never call another dessert fake or chemical]',
 	},
 	{
 		"topic": "No preservatives",
@@ -878,6 +877,52 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 		"fact_en": "A full shot of espresso in every jar [Tiramisu only, Medium and Large; never a "
 		"caffeine amount, a ml figure, a named bean, roaster or brand, or an energy or alertness claim]",
 	},
+	# Registry alignment approved 28 Nov 2026 (Patches/v1_9/registry_alignment_nov_2026.py).
+	{
+		"topic": "Zero palm oil",
+		"fact_ar": "من غير زيت نخيل",
+		"fact_en": "Zero palm oil [every flavour; never a percentage, never a named brand, never say why another spread has palm oil]",
+	},
+	{
+		"topic": "Natural colour",
+		"fact_ar": "ألوان طبيعية",
+		"fact_en": 'Natural colour [never "100%", a percentage, a named supplier or a health frame]',
+	},
+	{
+		"topic": "Natural cocoa butter",
+		"fact_ar": "زبدة كاكاو طبيعية",
+		"fact_en": 'Natural cocoa butter [only Chocolate Hazelnut and Molten Cake; never "100%", a percentage, "Belgian", a named brand or supplier, or a health frame]',
+	},
+	{
+		"topic": "Natural cream cheese",
+		"fact_ar": "كريم تشيز طبيعي",
+		"fact_en": 'Natural cream cheese [never "100%", a percentage, a named brand or supplier, or a health frame]',
+	},
+	{
+		"topic": "Real vanilla",
+		"fact_ar": "فانيليا حقيقية",
+		"fact_en": "Real vanilla [an ingredient fact only; never the switch story, never a cost figure]",
+	},
+	{
+		"topic": "French butter and cream cheese",
+		"fact_ar": "الزبدة الفرنسي / الـ cream cheese الفرنسي",
+		"fact_en": "French butter and French cream cheese [origin only; never a named brand or supplier]",
+	},
+	{
+		"topic": "No hydrogenated oils",
+		"fact_ar": "من غير زيوت مهدرجة",
+		"fact_en": "No hydrogenated oils [every flavour; never a named brand, never say who else uses them, never a disease or organ]",
+	},
+	{
+		"topic": "Ingredient cost multiples",
+		"fact_ar": "الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف الزبدة العادية / الكريمة سعرها الضعف / الـ cream cheese بـ 3 لـ 4 أضعاف",
+		"fact_en": "The butter we use costs 3 to 4 times the regular kind; the cream costs double; the cream cheese 3 to 4 times [for a customer who finds it costly; compare with the regular kind, or in Arabic the hydrogenated kind; never a higher multiple, an EGP price, a named brand, competitor or supplier; never call the other kind fake or bad]",
+	},
+	{
+		"topic": "Closed jar, little air",
+		"fact_ar": "بنملا البرطمان لحد الغطا تقريبًا، أقل من نص سنتي، فالهوا اللي جوه قليل جدًا / البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة",
+		"fact_en": 'We fill each jar almost to the lid, so there\'s very little air inside; the closed jar keeps it from drying out in the fridge [only within the 7 fridge days; never "sealed", "airtight", "vacuum", "air-free" or «من غير هوا», never «طازة», never a longer life, never the reason there are no preservatives]',
+	},
 ]
 
 #: Topics listed as "Not approved" while the table has no Approved row.
@@ -886,12 +931,10 @@ DEFAULT_NOT_APPROVED: list[str] = [
 	"Diet and health suitability (diabetic, vegan, keto, pregnancy)",
 	"Nutrition beyond the approved calories (other flavours' calories, protein, sugar numbers, health benefits)",
 	"How many people a jar feeds (beyond the servings per jar)",
-	"Layer count for Tiramisu and Molten Cake",
+	"Layer names for a flavour without a Layer order fact",
 	"Thawing method and time",
-	"Natural or no artificial colour",
-	"Natural cocoa butter, natural cream cheese, nut content",
+	"Nut content",
 	"Glass versus plastic (microplastics, safer)",
-	"Closes without air, keeps longer because of the lid",
 	"Ingredient brands and suppliers (Nutella, Lotus, Belgian)",
 	"Wholesale prices, margins and minimum orders",
 	"Opening hours, order cutoff and branch details",
@@ -899,7 +942,6 @@ DEFAULT_NOT_APPROVED: list[str] = [
 	"Other websites and social media handles",
 	"Refund, replacement, discount and compensation",
 	"The word sealed",
-	"Palm oil claims",
 	"Fresh from frozen",
 ]
 
@@ -1212,7 +1254,9 @@ def _branch_stock(codes: Iterable[str]) -> dict[str, float]:
 	if not codes:
 		return {}
 	try:
-		warehouses = {w for w in frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="warehouse") if w}
+		warehouses = {
+			w for w in frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="warehouse") if w
+		}
 		if not warehouses:
 			return {}
 		warehouses |= set(
@@ -1510,7 +1554,11 @@ BANNED_CLAIMS: list[tuple[str, re.Pattern]] = [
 			"fresh fruit",
 			r"\bfresh\s+fruits?\b|" + _ar("فاكهة طازة", "فاكهة طازجة", "فواكه طازجة", "فاكهة فريش"),
 		),
-		("palm oil", r"\bpalm\s+oil\b|" + _ar("زيت النخيل", "زيت بالم")),
+		(
+			"airtight",
+			r"\bair[\s-]?tight\b|\bvacuum\b|\bair[\s-]?free\b|"
+			+ _ar("من غير هوا", "من غير هواء", "مفرغ من الهوا", "فاكيوم"),
+		),
 		("microplastics", r"\bmicro-?plastics?\b|" + _ar("ميكروبلاستيك")),
 	]
 ]
@@ -1665,8 +1713,15 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 		(
 			"7 layers",
 			r"\b(?:7|seven)\s+layers\b|" + _ar("7 طبقات", "سبع طبقات", "سبعة طبقات"),
-			"Layers: cheesecakes",
+			"7 layers",
 		),
+		("palm oil", r"\bpalm\s+oil\b|" + _ar("زيت النخيل", "زيت نخيل", "زيت بالم"), "Zero palm oil"),
+		(
+			"hydrogenated oils",
+			r"\bhydrogenated\b|" + _ar("مهدرجة", "مهدرجه", "زيوت مهدرجة"),
+			"No hydrogenated oils",
+		),
+		("French", r"\bfrench\b|" + _ar("فرنسي", "فرنساوي"), "French butter and cream cheese"),
 		("servings", r"\bservings?\b|" + _ar("حصة", "حصه", "حصص", "حصتين"), "Servings per jar"),
 		(
 			"espresso shot",
