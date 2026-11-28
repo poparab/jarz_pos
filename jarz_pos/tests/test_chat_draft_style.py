@@ -73,12 +73,13 @@ class FlavourNamesTest(unittest.TestCase):
 		self.assertEqual(d.flavour_ar("Mango", None, "Large"), "مانجا")
 		self.assertEqual(d.flavour_ar("Unknown Thing"), "")
 
-	def test_arabic_menu_uses_arabic_names_english_menu_keeps_english(self):
+	def test_both_menus_write_flavour_names_in_english(self):
+		# Owner, 28 Nov 2026: flavour names in English script, in Arabic replies too.
 		ar = d.render_menu(PRODUCTS, True)
 		self.assertEqual(
 			ar,
 			"• وسط 120 جنيه\n• كبير 160 جنيه\n"
-			"• النكهات: بلوبيري (وسط بس)، ريد فيلفت (وسط بس)، شوكلاته بندق (وسط بس)، مانجو (كبير بس)",
+			"• النكهات: Blueberry (وسط بس)، Red Velvet (وسط بس)، Chocolate Hazelnut (وسط بس)، Mango (كبير بس)",
 		)
 		self.assertNotIn("Redvelvet", ar)
 		en = d.render_menu(PRODUCTS, False)
@@ -97,8 +98,10 @@ class FlavourNamesTest(unittest.TestCase):
 			for p in PRODUCTS[:3]
 		]
 		ar = d.render_menu(both, True)
-		self.assertEqual(ar, "• وسط 120 جنيه\n• كبير 160 جنيه\n• النكهات: بلوبيري، ريد فيلفت، شوكلاته بندق")
-		self.assertEqual(ar.count("بلوبيري"), 1)
+		self.assertEqual(
+			ar, "• وسط 120 جنيه\n• كبير 160 جنيه\n• النكهات: Blueberry، Red Velvet، Chocolate Hazelnut"
+		)
+		self.assertEqual(ar.count("Blueberry"), 1)
 
 	def test_context_menu_lines_carry_both_names_and_red_velvet_spacing(self):
 		self.assertEqual(d.display_name("Redvelvet Medium", "Medium"), "Red Velvet Medium")
@@ -138,11 +141,13 @@ class FlavourNamesTest(unittest.TestCase):
 
 
 class PromptStyleTest(unittest.TestCase):
-	def test_arabic_flavour_rule_replaced_the_english_one(self):
+	def test_flavour_names_are_written_in_english_script(self):
+		# Owner, 28 Nov 2026: replaces the transliterated Arabic names.
 		p = d.SYSTEM_PROMPT
-		self.assertNotIn("Keep English brand, bundle and flavour names in English", p)
-		self.assertIn("transliterated, never translated", p)
-		self.assertIn("بلوبيري", p)
+		self.assertIn("Flavour names are ALWAYS written in English script", p)
+		self.assertIn("never transliterated or translated", p)
+		self.assertNotIn("use the Arabic one", p)
+		self.assertNotIn("لوتس", p)
 		self.assertIn("«صغير» means Medium", p)
 
 	def test_short_replies_and_no_default_emoji(self):

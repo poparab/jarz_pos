@@ -1,17 +1,21 @@
 """Brand Facts aligned with the Approved Facts Registry as of 28 Nov 2026.
 
-Abdelrahman approved the alignment on 28 Nov 2026. Registry decisions it applies:
+Abdelrahman approved the alignment on 28 Nov 2026, holding back every claim
+about cream, cream cheese or fats until the kitchen's whipping cream and cream
+cheese pack labels are checked (it now uses low-calorie whipping cream and light
+cream cheese). What it applies:
 
 * 7 layers in every active flavour, Tiramisu and Molten Cake included (11 Nov);
   the Lotus name is blocked (23 Nov), so no fact names it;
-* zero palm oil, natural colour, natural cocoa butter, natural cream cheese (11 Nov);
-* glass versus plastic retired (11 Nov);
-* the closed jar with little air, in fixed wording (14 Nov); natural widened to
-  brand-wide, real vanilla (14 Nov);
-* French butter and cream cheese, no hydrogenated oils (17 Nov); the ingredient
-  cost multiples (31 Oct);
-* a moderator-override fact that a thawed jar is "exactly as freshly made" is
-  retired: thawing stays HOLD and "Fresh from frozen" is retired.
+* Approved: natural colour, natural cocoa butter (11 Nov), the closed jar with
+  little air, real vanilla and the brand-wide natural wordings that name no
+  ingredient (14 Nov), French butter (17 Nov);
+* On Hold, waiting on the pack labels: natural cream cheese, French cream
+  cheese, no hydrogenated oils, the ingredient cost multiples. "Palm oil claims"
+  is left as it is (Retired);
+* Retired: glass versus plastic (11 Nov) and a moderator-override fact that a
+  thawed jar is "exactly as freshly made" (thawing stays HOLD, "Fresh from
+  frozen" is retired).
 
 Rows are found by their old topic and changed in place (status, wording,
 history kept); new rows are inserted when their topic is missing. Re-runnable:
@@ -27,6 +31,7 @@ DOCTYPE = "Jarz Brand Fact"
 REGISTRY = "Jarz Approved Facts Registry"
 REVIEWED = "2026-11-28"
 ALIGNED = f"{REGISTRY}; alignment approved by Abdelrahman 28 Nov 2026"
+PACK_LABELS = "Waiting on whipping cream and cream cheese pack labels, 28 Nov 2026."
 
 
 def _approved(ar, en, source, on, notes=""):
@@ -89,19 +94,6 @@ UPDATES = [
 		),
 	),
 	(
-		"Palm oil claims",
-		{
-			"topic": "Zero palm oil",
-			**_approved(
-				"من غير زيت نخيل",
-				"Zero palm oil [every flavour; never a percentage, never a named brand, never say why "
-				"another spread has palm oil]",
-				f"{REGISTRY} (11 Nov 2026; every flavour confirmed 14 Nov 2026)",
-				"2026-11-14",
-			),
-		},
-	),
-	(
 		"Natural or no artificial colour",
 		{
 			"topic": "Natural colour",
@@ -118,7 +110,7 @@ UPDATES = [
 		_held(
 			"Nut content",
 			'No nut amount or comparison. "Highest nut content in the market" is a superlative and also '
-			"closed. Natural cocoa butter and natural cream cheese are approved (own rows).",
+			"closed. Natural cocoa butter is approved and natural cream cheese is held (own rows).",
 		),
 	),
 	(
@@ -138,8 +130,8 @@ UPDATES = [
 				"البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة",
 				"We fill each jar almost to the lid, so there's very little air inside; the closed jar keeps "
 				'it from drying out in the fridge [only within the 7 fridge days; never "sealed", '
-				'"airtight", "vacuum", "air-free" or «من غير هوا», never «طازة», never a longer life, '
-				"never the reason there are no preservatives]",
+				'"airtight", "vacuum", "air-free", "no air" or «من غير هوا», never «طازة», never a longer '
+				"life, never the reason there are no preservatives]",
 				f"{REGISTRY} (14 Nov 2026, tested in the kitchen)",
 				"2026-11-14",
 			),
@@ -148,14 +140,14 @@ UPDATES = [
 	(
 		"Natural ingredients",
 		{
-			"fact_en": "Natural ingredients; also «Jarz طبيعي», «كل اللي بنستخدمه طبيعي», «طبيعي لحد الفانيليا» "
+			"fact_en": "Natural ingredients; also «Jarz طبيعي», «طبيعي لحد الفانيليا» "
 			'[every flavour; never "100% natural", "all-natural", «طبيعية 100%» or any percentage, never '
 			'"organic", "chemical-free" or "clean", never a health, diet or kids-safety frame, never call '
-			"another dessert fake or chemical]",
+			"another dessert fake or chemical; never single out the cream or the cream cheese]",
 			"source": f"Owner approval in chat 2026-10-29; widened brand-wide in the {REGISTRY} (14 Nov 2026)",
 			"last_reviewed": REVIEWED,
-			"notes": "Fixed wordings only. Natural colour, natural cocoa butter and natural cream cheese have "
-			"their own rows.",
+			"notes": "Fixed wordings only. «كل اللي بنستخدمه طبيعي» is left out while the cream and cream "
+			f"cheese claims are held. {PACK_LABELS} Natural colour and natural cocoa butter have their own rows.",
 		},
 	),
 ]
@@ -167,7 +159,7 @@ THAWED = {
 	"source": ALIGNED,
 	"last_reviewed": REVIEWED,
 	"notes": 'Retired 28 Nov 2026: thawing stays HOLD and "Fresh from frozen" is retired in the registry. '
-	"Fridge life is 7 days from delivery; freezer 3 months.",
+	'Use the "Storage: fridge" (7 days from delivery) and "Storage: freezer" (3 months) facts.',
 }
 
 NEW_FACTS = [
@@ -183,16 +175,6 @@ NEW_FACTS = [
 		),
 	},
 	{
-		"topic": "Natural cream cheese",
-		"category": "Ingredients and claims",
-		**_approved(
-			"كريم تشيز طبيعي",
-			'Natural cream cheese [never "100%", a percentage, a named brand or supplier, or a health frame]',
-			f"{REGISTRY} (11 Nov 2026)",
-			"2026-11-11",
-		),
-	},
-	{
 		"topic": "Real vanilla",
 		"category": "Ingredients and claims",
 		**_approved(
@@ -203,38 +185,24 @@ NEW_FACTS = [
 		),
 	},
 	{
-		"topic": "French butter and cream cheese",
+		"topic": "French butter",
 		"category": "Ingredients and claims",
 		**_approved(
-			"الزبدة الفرنسي / الـ cream cheese الفرنسي",
-			"French butter and French cream cheese [origin only; never a named brand or supplier]",
+			"الزبدة الفرنسي",
+			"French butter [origin only; never a named brand or supplier; the butter only, never the "
+			"cream cheese]",
 			f"{REGISTRY} (17 Nov 2026)",
 			"2026-11-17",
 		),
 	},
+	{"category": "Ingredients and claims", **_held("Natural cream cheese", PACK_LABELS)},
+	{"category": "Ingredients and claims", **_held("French cream cheese", PACK_LABELS)},
+	{"category": "Ingredients and claims", **_held("No hydrogenated oils", PACK_LABELS)},
 	{
-		"topic": "No hydrogenated oils",
 		"category": "Ingredients and claims",
-		**_approved(
-			"من غير زيوت مهدرجة",
-			"No hydrogenated oils [every flavour; never a named brand, never say who else uses them, "
-			"never a disease or organ]",
-			f"{REGISTRY} (17 Nov 2026)",
-			"2026-11-17",
-		),
-	},
-	{
-		"topic": "Ingredient cost multiples",
-		"category": "Ingredients and claims",
-		**_approved(
-			"الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف الزبدة العادية / الكريمة سعرها الضعف / "
-			"الـ cream cheese بـ 3 لـ 4 أضعاف",
-			"The butter we use costs 3 to 4 times the regular kind; the cream costs double; the cream "
-			"cheese 3 to 4 times [for a customer who finds it costly; compare with the regular kind, or in "
-			"Arabic the hydrogenated kind; never a higher multiple, an EGP price, a named brand, competitor "
-			"or supplier; never call the other kind fake or bad]",
-			f"{REGISTRY} (31 Oct 2026; hydrogenated comparison 17 Nov 2026)",
-			"2026-10-31",
+		**_held(
+			"Ingredient cost multiples (butter, cream, cream cheese)",
+			f"{PACK_LABELS} They compare the butter, cream and cream cheese with the regular kind.",
 		),
 	},
 ]

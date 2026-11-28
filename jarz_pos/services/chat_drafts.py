@@ -123,12 +123,13 @@ a short «Menu please» or «Price list», gets natural, warm English, never a m
 («حبيبتي»، «يا روحي»). A woman (عايزه، محتاجه، صانعه، a feminine name) gets feminine forms; \
 when unsure use neutral ones («حضرتك»).
    NAMES by the customer's language: bundle names stay English (Jarz Gathering Box, Jarz Signature \
-Trio). When the customer writes Arabic, write each flavour the way Egyptians say it \
-(transliterated, never translated): the menu lists both names («Blueberry / بلوبيري»), use the \
-Arabic one (بلوبيري، فراولة، لوتس، مانجا، تيراميسو، فستق، مولتن، ريد فيلفت، شوكلاته بندق، \
-تشيز كيك). Sizes: وسط, كبير; a customer who says «صغير» means Medium, answer «وسط». English \
-customers get the English names. Understand مانجو, بيستاشيو and «نوتيلا» (it is Chocolate \
-Hazelnut) but never write «نوتيلا».
+Trio). Flavour names are ALWAYS written in English script, in Arabic replies too: Blueberry, \
+Strawberry, Mango, Tiramisu, Pistachio, Molten Cake, Red Velvet, Chocolate Hazelnut, Cheesecake \
+(«الـ Mango الكبير», «Tiramisu وسط»), never transliterated or translated (never «مانجا», \
+«التيراميسو», «بلوبيري», «فستق», «تشيز كيك»). The menu lists the Arabic spelling next to each \
+name («Blueberry / بلوبيري») only so you understand the customer. Sizes: وسط, كبير; a customer \
+who says «صغير» means Medium, answer «وسط». Understand مانجو, بيستاشيو and «نوتيلا» (it is \
+Chocolate Hazelnut) but never write «نوتيلا».
    LENGTH: a normal reply is at most about 15 words, 1-2 short lines (staff write 11); longer \
 only to list a menu, prices or an order summary. Answer exactly what was asked, nothing in front: \
 a bare «ممكن اطلب اوردر؟» gets «اكيد يافندم 🥰 تحب تطلب ايه؟», not codes, fees or an address. \
@@ -801,7 +802,7 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 	{
 		"topic": "Natural ingredients",
 		"fact_ar": "مكونات طبيعية",
-		"fact_en": 'Natural ingredients; also «Jarz طبيعي», «كل اللي بنستخدمه طبيعي», «طبيعي لحد الفانيليا» [every flavour; never "100% natural", "all-natural", «طبيعية 100%» or any percentage, never "organic", "chemical-free" or "clean", never a health, diet or kids-safety frame, never call another dessert fake or chemical]',
+		"fact_en": 'Natural ingredients; also «Jarz طبيعي», «طبيعي لحد الفانيليا» [every flavour; never "100% natural", "all-natural", «طبيعية 100%» or any percentage, never "organic", "chemical-free" or "clean", never a health, diet or kids-safety frame, never call another dessert fake or chemical; never single out the cream or the cream cheese]',
 	},
 	{
 		"topic": "No preservatives",
@@ -879,14 +880,14 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 	},
 	# Registry alignment approved 28 Nov 2026 (Patches/v1_9/registry_alignment_nov_2026.py).
 	{
-		"topic": "Zero palm oil",
-		"fact_ar": "من غير زيت نخيل",
-		"fact_en": "Zero palm oil [every flavour; never a percentage, never a named brand, never say why another spread has palm oil]",
-	},
-	{
 		"topic": "Natural colour",
 		"fact_ar": "ألوان طبيعية",
 		"fact_en": 'Natural colour [never "100%", a percentage, a named supplier or a health frame]',
+	},
+	{
+		"topic": "Closed jar, little air",
+		"fact_ar": "بنملا البرطمان لحد الغطا تقريبًا، أقل من نص سنتي، فالهوا اللي جوه قليل جدًا / البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة",
+		"fact_en": 'We fill each jar almost to the lid, so there\'s very little air inside; the closed jar keeps it from drying out in the fridge [only within the 7 fridge days; never "sealed", "airtight", "vacuum", "air-free", "no air" or «من غير هوا», never «طازة», never a longer life, never the reason there are no preservatives]',
 	},
 	{
 		"topic": "Natural cocoa butter",
@@ -894,34 +895,14 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 		"fact_en": 'Natural cocoa butter [only Chocolate Hazelnut and Molten Cake; never "100%", a percentage, "Belgian", a named brand or supplier, or a health frame]',
 	},
 	{
-		"topic": "Natural cream cheese",
-		"fact_ar": "كريم تشيز طبيعي",
-		"fact_en": 'Natural cream cheese [never "100%", a percentage, a named brand or supplier, or a health frame]',
-	},
-	{
 		"topic": "Real vanilla",
 		"fact_ar": "فانيليا حقيقية",
 		"fact_en": "Real vanilla [an ingredient fact only; never the switch story, never a cost figure]",
 	},
 	{
-		"topic": "French butter and cream cheese",
-		"fact_ar": "الزبدة الفرنسي / الـ cream cheese الفرنسي",
-		"fact_en": "French butter and French cream cheese [origin only; never a named brand or supplier]",
-	},
-	{
-		"topic": "No hydrogenated oils",
-		"fact_ar": "من غير زيوت مهدرجة",
-		"fact_en": "No hydrogenated oils [every flavour; never a named brand, never say who else uses them, never a disease or organ]",
-	},
-	{
-		"topic": "Ingredient cost multiples",
-		"fact_ar": "الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف الزبدة العادية / الكريمة سعرها الضعف / الـ cream cheese بـ 3 لـ 4 أضعاف",
-		"fact_en": "The butter we use costs 3 to 4 times the regular kind; the cream costs double; the cream cheese 3 to 4 times [for a customer who finds it costly; compare with the regular kind, or in Arabic the hydrogenated kind; never a higher multiple, an EGP price, a named brand, competitor or supplier; never call the other kind fake or bad]",
-	},
-	{
-		"topic": "Closed jar, little air",
-		"fact_ar": "بنملا البرطمان لحد الغطا تقريبًا، أقل من نص سنتي، فالهوا اللي جوه قليل جدًا / البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة",
-		"fact_en": 'We fill each jar almost to the lid, so there\'s very little air inside; the closed jar keeps it from drying out in the fridge [only within the 7 fridge days; never "sealed", "airtight", "vacuum", "air-free" or «من غير هوا», never «طازة», never a longer life, never the reason there are no preservatives]',
+		"topic": "French butter",
+		"fact_ar": "الزبدة الفرنسي",
+		"fact_en": "French butter [origin only; never a named brand or supplier; the butter only, never the cream cheese]",
 	},
 ]
 
@@ -942,7 +923,12 @@ DEFAULT_NOT_APPROVED: list[str] = [
 	"Other websites and social media handles",
 	"Refund, replacement, discount and compensation",
 	"The word sealed",
+	"Palm oil claims",
 	"Fresh from frozen",
+	"Natural cream cheese",
+	"French cream cheese",
+	"No hydrogenated oils",
+	"Ingredient cost multiples (butter, cream, cream cheese)",
 ]
 
 
@@ -1054,6 +1040,24 @@ FLAVOUR_AR = {
 	"kunafa": "كنافة",
 	"carrot cake": "كاروت كيك",
 }
+#: Arabic spellings of a flavour (``FLAVOUR_AR`` plus what customers write) and the
+#: English name a draft writes instead (owner, 28 Nov 2026). Lotus has its own check.
+ARABIC_FLAVOUR_SPELLINGS: dict[str, str] = {
+	**{
+		ar: ("Molten Cake" if en == "molten" else en.title())
+		for en, ar in FLAVOUR_AR.items()
+		if en not in ("lotus", "cheese cake", "kunafa", "carrot cake")
+	},
+	"مانجو": "Mango",
+	"منجا": "Mango",
+	"تراميسو": "Tiramisu",
+	"بيستاشيو": "Pistachio",
+	"بلو بيري": "Blueberry",
+	"ريدفيلفيت": "Red Velvet",
+	"ريد فلفت": "Red Velvet",
+	"شوكولاتة بندق": "Chocolate Hazelnut",
+	"شيكولاتة بندق": "Chocolate Hazelnut",
+}
 #: Flavour families for swaps (same family) and mixes (across families), rule 21.
 #: Kunafa and Carrot Cake are never offered, so they belong to no family.
 FLAVOUR_FAMILIES: dict[str, tuple[str, ...]] = {
@@ -1100,9 +1104,9 @@ def apply_area_aliases(fees: dict[str, float]) -> list[str]:
 
 #: What customers write that means a flavour or size: understood, never echoed.
 CUSTOMER_ALIASES = (
-	"مانجو = Mango (say مانجا)",
-	"بيستاشيو = Pistachio (say فستق)",
-	"نوتيلا = Chocolate Hazelnut (say شوكلاته بندق; never write نوتيلا or Nutella)",
+	"مانجو / مانجا = Mango (write Mango)",
+	"بيستاشيو / فستق = Pistachio (write Pistachio)",
+	"نوتيلا = Chocolate Hazelnut (write Chocolate Hazelnut; never write نوتيلا or Nutella)",
 	"بلو بيري = Blueberry",
 	"ريدفيلفيت / ردفلفت = Red Velvet",
 	"صغير = Medium (answer وسط)",
@@ -1285,12 +1289,12 @@ def _branch_stock(codes: Iterable[str]) -> dict[str, float]:
 def render_menu(products: Iterable[dict[str, Any]], arabic: bool) -> str:
 	"""Priced items grouped by item group. When every size has one price, one
 	line per size price («• وسط 120 جنيه») and then the flavours ONCE
-	(«• النكهات: لوتس، مانجو»), a flavour sold in only some sizes marked
+	(«• النكهات: Blueberry، Mango»), a flavour sold in only some sizes marked
 	«(كبير بس)». Otherwise one line per group when the group shares one price
-	("وسط 120 جنيه: Lotus، Mango"), else one line per item.
-	Arabic menu: flavours as Egyptians say them (``flavour_ar``: the Item's
-	``jarz_item_name_ar`` or ``FLAVOUR_AR``), English when none is known; the
-	English menu keeps the English names. Zero-priced items are left out."""
+	("وسط 120 جنيه: Blueberry، Mango"), else one line per item.
+	Flavour names stay in English script in both menus (owner, 28 Nov 2026: never
+	«مانجا» or «تيراميسو»); only the sizes and prices are in Arabic. Zero-priced
+	items are left out."""
 	groups: dict[str, list[dict[str, Any]]] = {}
 	for item in products:
 		try:
@@ -1303,10 +1307,6 @@ def render_menu(products: Iterable[dict[str, Any]], arabic: bool) -> str:
 	labelled: dict[str, list[str]] = {}
 	for group, items in groups.items():
 		labels = [_flavour(str(i.get("name") or i.get("id")), group) for i in items]
-		if arabic:
-			labels = [
-				flavour_ar(lab, i.get("name_ar"), group) or lab for lab, i in zip(labels, items, strict=True)
-			]
 		labelled[group] = labels
 	one_price = all(
 		group and len({round(i["price"], 2) for i in items}) == 1 for group, items in groups.items()
@@ -1559,6 +1559,7 @@ BANNED_CLAIMS: list[tuple[str, re.Pattern]] = [
 			r"\bair[\s-]?tight\b|\bvacuum\b|\bair[\s-]?free\b|"
 			+ _ar("من غير هوا", "من غير هواء", "مفرغ من الهوا", "فاكيوم"),
 		),
+		("palm oil", r"\bpalm\s+oil\b|" + _ar("زيت النخيل", "زيت نخيل", "زيت بالم")),
 		("microplastics", r"\bmicro-?plastics?\b|" + _ar("ميكروبلاستيك")),
 	]
 ]
@@ -1715,13 +1716,28 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 			r"\b(?:7|seven)\s+layers\b|" + _ar("7 طبقات", "سبع طبقات", "سبعة طبقات"),
 			"7 layers",
 		),
-		("palm oil", r"\bpalm\s+oil\b|" + _ar("زيت النخيل", "زيت نخيل", "زيت بالم"), "Zero palm oil"),
 		(
 			"hydrogenated oils",
 			r"\bhydrogenated\b|" + _ar("مهدرجة", "مهدرجه", "زيوت مهدرجة"),
 			"No hydrogenated oils",
 		),
-		("French", r"\bfrench\b|" + _ar("فرنسي", "فرنساوي"), "French butter and cream cheese"),
+		(
+			"French butter",
+			r"\bfrench\s+butter\b|" + _ar("الزبدة الفرنسي", "زبدة فرنسي", "زبدة فرنساوي", "الزبدة الفرنساوي"),
+			"French butter",
+		),
+		(
+			"French cream cheese",
+			r"\bfrench\s+cream\s*cheese\b|cream\s*cheese\s+(?:ال)?(?:فرنسي|فرنساوي)|"
+			+ _ar("كريم تشيز فرنسي", "كريم تشيز الفرنسي", "الجبنة الفرنسي"),
+			"French cream cheese",
+		),
+		(
+			"cost multiples",
+			r"\b(?:3|4|three|four)\s+times\s+(?:the\s+)?(?:price|regular|normal)\b|\bcosts?\s+double\b|"
+			+ _ar("أضعاف", "اضعاف", "سعرها الضعف", "سعره الضعف"),
+			"Ingredient cost multiples (butter, cream, cream cheese)",
+		),
 		("servings", r"\bservings?\b|" + _ar("حصة", "حصه", "حصص", "حصتين"), "Servings per jar"),
 		(
 			"espresso shot",
@@ -1779,6 +1795,33 @@ def claim_warnings(
 	for label, pattern, topic in CLAIM_TOPICS:
 		if topic.casefold() not in approved and pattern.search(clean):
 			out.append(f"claim not approved ({label}): remove it or a team member must confirm")
+	return out
+
+
+_ARABIC_FLAVOURS: list[tuple[str, str, re.Pattern]] = [
+	(ar, en, re.compile(_ar(re.escape(ar)))) for ar, en in ARABIC_FLAVOUR_SPELLINGS.items()
+]
+_LOTUS = re.compile(r"\blotus\b|" + _ar("لوتس"), re.IGNORECASE)
+LOTUS_WARNING = (
+	"the Lotus name is blocked (23 Nov 2026): leave it out, or a team member confirms the flavour name"
+)
+
+
+def flavour_name_warnings(text: Any) -> list[str]:
+	"""A flavour written in Arabic script, or the blocked Lotus name, in the draft. Pure.
+
+	Flavour names are written in English script in Arabic replies too (owner,
+	28 Nov 2026). Placeholders are removed first, so a filled block is not scanned.
+	"""
+	clean = _PLACEHOLDER.sub(" ", str(text or ""))
+	out = []
+	if _LOTUS.search(clean):
+		out.append(LOTUS_WARNING)
+	found = [(ar, en) for ar, en, pattern in _ARABIC_FLAVOURS if pattern.search(clean)]
+	if found:
+		arabic = "، ".join(ar for ar, _en in found)
+		english = ", ".join(dict.fromkeys(en for _ar_name, en in found))
+		out.append(f"flavour name in Arabic script ({arabic}): write it in English ({english})")
 	return out
 
 
@@ -3055,12 +3098,13 @@ def generate_draft(
 	approved_topics = context.get("approved_topics")
 	calorie_facts = context.get("calorie_facts")
 	warnings += fill_warnings + typed_number_warnings(template) + delivery_fee_warnings(template, ctx)
-	warnings += claim_warnings(template, approved_topics, calorie_facts)
+	warnings += claim_warnings(template, approved_topics, calorie_facts) + flavour_name_warnings(template)
 	upsell_text = None
 	if clean["upsell_line"]:
 		upsell_text, upsell_warnings, _f = fill_placeholders(clean["upsell_line"], ctx)
 		warnings += upsell_warnings + typed_number_warnings(clean["upsell_line"])
 		warnings += claim_warnings(clean["upsell_line"], approved_topics, calorie_facts)
+		warnings += flavour_name_warnings(clean["upsell_line"])
 	if not draft_text:
 		warnings.append("The draft is empty")
 	warnings = list(dict.fromkeys(warnings))

@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover
 	sys.modules["frappe.utils"] = _utils
 	frappe.utils = _utils
 
+from jarz_pos.Patches.v1_9 import brand_instructions_english_flavour_names as bi_patch
 from jarz_pos.Patches.v1_9 import calories_servings_espresso_facts as facts_patch
 from jarz_pos.Patches.v1_9 import ready_answers_calories_servings as ra_patch
 from jarz_pos.Patches.v1_9 import registry_alignment_nov_2026 as align
@@ -551,9 +552,11 @@ class SeedTest(unittest.TestCase):
 		for topic in [f["topic"] for f in facts_patch.NEW_FACTS]:
 			self.assertIn(topic, [f["topic"] for f in d.DEFAULT_FACTS])
 
-	def test_claim_topics_exist_and_are_approved_in_the_seed(self):
+	def test_claim_topics_exist_in_the_fact_table(self):
+		# A held topic (French cream cheese, cost multiples ...) is how a claim keeps warning.
+		topics = {f["topic"] for f in FACTS}
 		for _label, _pattern, topic in d.CLAIM_TOPICS:
-			self.assertIn(topic, ALL_TOPICS)
+			self.assertIn(topic, topics)
 
 	def test_approved_wording_passes_its_own_claims_check(self):
 		for row in APPROVED:
@@ -699,23 +702,29 @@ class RegistryAlignmentTest(unittest.TestCase):
 		for topic in (
 			"7 layers",
 			"Layers: Tiramisu and Molten Cake",
-			"Zero palm oil",
 			"Natural colour",
 			"Natural cocoa butter",
-			"Natural cream cheese",
 			"Real vanilla",
 			"Closed jar, little air",
-			"French butter and cream cheese",
-			"No hydrogenated oils",
-			"Ingredient cost multiples",
+			"French butter",
 		):
 			self.assertEqual(rows[topic]["status"], "Approved", topic)
+		# Held until the whipping cream and cream cheese pack labels are checked (28 Nov 2026).
+		for topic in (
+			"Natural cream cheese",
+			"French cream cheese",
+			"No hydrogenated oils",
+			"Ingredient cost multiples (butter, cream, cream cheese)",
+		):
+			self.assertEqual(rows[topic]["status"], "On Hold", topic)
+			self.assertIn("pack labels", rows[topic]["notes"], topic)
+		self.assertEqual(rows["Palm oil claims"]["status"], "Retired")  # left as it was
+		self.assertNotIn("Zero palm oil", rows)
 		self.assertEqual(rows["Glass versus plastic (microplastics, safer)"]["status"], "Retired")
 		self.assertEqual(rows["Nut content"]["status"], "On Hold")
 		for gone in (
 			"Layers: cheesecakes",
 			"Layer count for Tiramisu and Molten Cake",
-			"Palm oil claims",
 			"Natural or no artificial colour",
 			"Natural cocoa butter, natural cream cheese, nut content",
 			"Closes without air, keeps longer because of the lid",
@@ -734,19 +743,15 @@ class RegistryAlignmentTest(unittest.TestCase):
 	def test_registry_fixed_wordings(self):
 		rows = self.by()
 		for topic, wording in (
-			("Zero palm oil", "من غير زيت نخيل"),
 			("Natural colour", "ألوان طبيعية"),
 			("Natural cocoa butter", "زبدة كاكاو طبيعية"),
-			("Natural cream cheese", "كريم تشيز طبيعي"),
 			("Real vanilla", "فانيليا حقيقية"),
-			("No hydrogenated oils", "من غير زيوت مهدرجة"),
 			(
 				"Closed jar, little air",
 				"بنملا البرطمان لحد الغطا تقريبًا، أقل من نص سنتي، فالهوا اللي جوه قليل جدًا",
 			),
 			("Closed jar, little air", "البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة"),
-			("French butter and cream cheese", "الزبدة الفرنسي"),
-			("Ingredient cost multiples", "الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف الزبدة العادية"),
+			("French butter", "الزبدة الفرنسي"),
 		):
 			self.assertIn(wording, rows[topic]["fact_ar"], topic)
 
@@ -769,13 +774,28 @@ class RegistryAlignmentTest(unittest.TestCase):
 
 	def test_claims_now_pass_and_the_old_ones_still_fail(self):
 		for text in (
-			"من غير زيت نخيل",
-			"Zero palm oil in every jar",
-			"من غير زيوت مهدرجة",
 			"الزبدة الفرنسي",
 			"Tiramisu كمان 7 طبقات",
+			"ألوان طبيعية",
+			"البرطمان المقفول بيحافظ عليه وما بينشفش في التلاجة",
 		):
 			self.assertEqual(d.claim_warnings(text, ALL_TOPICS, CALORIES), [], text)
+		# Held claims warn until the pack labels are checked.
+		for text, label in (
+			("من غير زيوت مهدرجة", "hydrogenated oils"),
+			("الـ cream cheese الفرنسي", "French cream cheese"),
+			("French cream cheese", "French cream cheese"),
+			("الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف", "cost multiples"),
+			("the cream costs double", "cost multiples"),
+		):
+			self.assertIn(
+				f"claim not approved ({label}): remove it or a team member must confirm",
+				d.claim_warnings(text, ALL_TOPICS, CALORIES),
+				text,
+			)
+		self.assertIn(
+			"banned wording (palm oil): rewrite without it", d.claim_warnings("no palm oil", ALL_TOPICS)
+		)
 		for text, label in (
 			("airtight jar", "airtight"),
 			("vacuum packed", "airtight"),
@@ -785,10 +805,66 @@ class RegistryAlignmentTest(unittest.TestCase):
 			self.assertIn(
 				f"banned wording ({label}): rewrite without it", d.claim_warnings(text, ALL_TOPICS), text
 			)
-		self.assertIn(
-			"claim not approved (palm oil): remove it or a team member must confirm",
-			d.claim_warnings("no palm oil", []),
-		)
+
+
+class FlavourNameGuardTest(unittest.TestCase):
+	"""Owner, 28 Nov 2026: flavour names in English script; the Lotus name is blocked."""
+
+	def test_arabic_script_flavour_names_warn(self):
+		for text, english in (
+			("المانجا الكبير 345 سعر حراري", "Mango"),
+			("التيراميسو فيه شوت اسبريسو", "Tiramisu"),
+			("بلوبيري وسط", "Blueberry"),
+			("ريد فيلفت كبير", "Red Velvet"),
+		):
+			out = d.flavour_name_warnings(text)
+			self.assertTrue(
+				any(w.startswith("flavour name in Arabic script") and english in w for w in out), text
+			)
+
+	def test_english_names_pass(self):
+		for text in (
+			"الـ Mango الكبير 345 سعر حراري",
+			"Tiramisu فيه شوت اسبريسو كامل في كل برطمان",
+			"Blueberry و Chocolate Hazelnut أكتر اتنين الناس بتحبهم",
+			"{{menu}}",
+		):
+			self.assertEqual(d.flavour_name_warnings(text), [], text)
+
+	def test_lotus_is_flagged_in_both_scripts(self):
+		for text in ("Lotus كبير", "اللوتس حلو", "a Lotus jar"):
+			self.assertIn(d.LOTUS_WARNING, d.flavour_name_warnings(text), text)
+
+	def test_built_in_ready_answers_pass(self):
+		for row in d.DEFAULT_READY_ANSWERS:
+			self.assertEqual(d.flavour_name_warnings(row["answer"]), [], row["topic"])
+
+
+#: Production's brand instructions sentence (read 2026-11-28).
+OLD_BI = (
+	"Bundle names. When they write Arabic, write flavours the Egyptian way (بلوبيري، فراولة، لوتس، مانجا، "
+	"تيراميسو، فستق، مولتن، ريد فيلفت، شوكلاته بندق، تشيز كيك) and sizes وسط / كبير («صغير» means Medium). "
+	"Bundle names stay English."
+)
+
+
+class BrandInstructionsPatchTest(unittest.TestCase):
+	def test_flavour_sentence_now_says_english_script(self):
+		new = bi_patch.updated_instructions(OLD_BI)
+		self.assertIn("When they write Arabic, still write flavour names in English script", new)
+		self.assertIn("sizes are وسط / كبير («صغير» means Medium)", new)
+		self.assertNotIn("لوتس", new)
+		self.assertNotIn("Lotus", new)
+		self.assertEqual(d.flavour_name_warnings(new.replace("«مانجا» or «التيراميسو»", "")), [])
+		self.assertIsNone(bi_patch.updated_instructions(new))
+
+	def test_other_text_is_left_alone(self):
+		self.assertIsNone(bi_patch.updated_instructions("Use judgment, not a script."))
+		self.assertIsNone(bi_patch.updated_instructions(None))
+
+	def test_patch_is_registered_last(self):
+		lines = (APP / "patches.txt").read_text("utf-8").splitlines()
+		self.assertEqual(lines[-1], "jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names")
 
 
 #: The two production rows written before the 27-28 Nov 2026 facts (read 2026-11-28).
