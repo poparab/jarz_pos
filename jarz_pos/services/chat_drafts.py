@@ -100,6 +100,11 @@ _UNIT_AFTER = re.compile(
 	r"سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cal\b)",
 	re.IGNORECASE,
 )
+#: «كل حصة 125», "125 kcal a serving": a per-serving calorie figure, not an amount of money.
+_UNIT_BEFORE = re.compile(
+	r"(?:حصة|حصه|servings?|سعرات|سعرة|سعر حراري|كالوري|kcal|calories?)\s*:?\s*$",
+	re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """You draft replies for Jarz, an Egyptian dessert brand (jars, cakes, bundles), \
 to customers writing on WhatsApp, Instagram, Messenger or under ads and posts. A human moderator \
@@ -174,9 +179,13 @@ reply itself may also carry ONE short line with it (e.g. «وممكن تزود �
 مجاني 🥰»); every other upsell stays in the upsell field only, never in the reply.
 4. Product, ingredient, storage, delivery and payment claims come ONLY from the "Approved facts" \
 section of the context, in its wording and within its scope. A topic under "Not approved" is \
-never stated or guessed. No health, nutrition, diet, sugar-free or allergy-safety claims. Asked \
-whether it suits diabetics or a diet, about allergens, or how many people a jar serves: say \
-«هتأكدلك وأرجع لحضرتك» (rule 22). Never stretch a fact beyond its wording or scope: no extra days and \
+never stated or guessed. No health, diet, sugar-free or allergy-safety claims. Calories: only \
+the figure of a "Calories per jar" fact, for that flavour and size; for any other flavour, or \
+protein and sugar numbers, never a figure or a guess. Never «قليل السعرات», "low calorie", \
+"light" or a comparison. Servings: only the "Servings per jar" fact, never how many people or \
+guests a jar feeds; asked that, give the servings and ask the headcount to recommend a size or a \
+bundle. Asked whether it suits diabetics or a diet, about allergens, or another flavour's \
+calories: say «هتأكدلك وأرجع لحضرتك» (rule 22). Never stretch a fact beyond its wording or scope: no extra days and \
 no process or ingredient-sourcing claim that is not listed (if a moderator's instruction adds \
 one, rule 17 applies: write it and report the conflict).
 5. Complaints (late, wrong, damaged, bad taste, rude courier...): apologise sincerely, ask for \
@@ -625,8 +634,22 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 	},
 	{
 		"topic": "Servings per jar",
-		"when_to_use": "«يكفي كام فرد؟»، «الكبير يكفي كام واحد؟»: no approved answer, never a number",
-		"answer": "سؤال حلو يا فندم 🥰 قولي عدد الضيوف تقريباً " "وأرشحلك الحجم أو العرض المناسب.",
+		"when_to_use": "«يكفي كام فرد؟»، «الكبير يكفي كام؟»، «الوسط كام حصة؟»: the servings only, "
+		"never a number of people or guests",
+		"answer": "الوسط حصتين والكبير 3 حصص يافندم 🥰 قولي عدد الضيوف تقريباً "
+		"وأرشحلك الـ size أو العرض المناسب.",
+	},
+	{
+		"topic": "Calories",
+		"when_to_use": "«كام سعر حراري؟»، «الكالوريز»، «المانجا فيها كام سعر؟» (calories, not the price). "
+		"Only Mango and Tiramisu have figures: send only the flavour they asked about. Any other "
+		"flavour gets no figure: «هتأكدلك وأرجع لحضرتك» (rule 4)",
+		"answer": "السعرات للبرطمان كله يافندم 🥰\n"
+		"• Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345 سعر حراري، يعني 3 حصص، "
+		"كل حصة 115\n"
+		"• Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390 سعر حراري، يعني 3 حصص، "
+		"كل حصة 130\n"
+		"تحب أي size؟",
 	},
 	{
 		"topic": "Offers / bundles",
@@ -826,14 +849,43 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 		"fact_en": "Blueberry and Chocolate Hazelnut are the favourites "
 		"[recommend them to a hesitating customer; no sales numbers or rank]",
 	},
+	# Approved 27-28 Nov 2026 (Patches/v1_9/calories_servings_espresso_facts.py).
+	{
+		"topic": "Servings per jar",
+		"fact_ar": "الوسط حصتين والكبير 3 حصص",
+		"fact_en": "Every Medium jar is 2 servings and every Large jar is 3 servings "
+		"[servings only: never how many people or guests a jar feeds]",
+	},
+	{
+		"topic": "Calories per jar: Mango Cheesecake",
+		"fact_ar": "Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. "
+		"والكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115",
+		"fact_en": "Mango Cheesecake: Medium 250 kcal (2 servings, 125 kcal each), Large 345 kcal "
+		'(3 servings, 115 kcal each) [plain figures only; never "low calorie", «قليل السعرات», '
+		'"light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Tiramisu",
+		"fact_ar": "Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. "
+		"والكبير 390 سعر حراري، يعني 3 حصص، كل حصة 130",
+		"fact_en": "Tiramisu: Medium 280 kcal (2 servings, 140 kcal each), Large 390 kcal "
+		'(3 servings, 130 kcal each) [plain figures only; never "low calorie", «قليل السعرات», '
+		'"light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Espresso in Tiramisu",
+		"fact_ar": "شوت اسبريسو كامل في كل برطمان",
+		"fact_en": "A full shot of espresso in every jar [Tiramisu only, Medium and Large; never a "
+		"caffeine amount, a ml figure, a named bean, roaster or brand, or an energy or alertness claim]",
+	},
 ]
 
 #: Topics listed as "Not approved" while the table has no Approved row.
 DEFAULT_NOT_APPROVED: list[str] = [
 	"Allergens (nuts, gluten, lactose, eggs, dairy)",
 	"Diet and health suitability (diabetic, vegan, keto, pregnancy)",
-	"Nutrition figures and health benefits (calories, protein, sugar numbers)",
-	"Servings per jar (how many people a jar serves)",
+	"Nutrition beyond the approved calories (other flavours' calories, protein, sugar numbers, health benefits)",
+	"How many people a jar feeds (beyond the servings per jar)",
 	"Layer count for Tiramisu and Molten Cake",
 	"Thawing method and time",
 	"Natural or no artificial colour",
@@ -1388,6 +1440,8 @@ def typed_number_warnings(template: Any) -> list[str]:
 			continue
 		if _UNIT_AFTER.match(stripped[match.end() :]):
 			continue
+		if _UNIT_BEFORE.search(stripped[: match.start()]):
+			continue
 		return [TYPED_NUMBER_WARNING]
 	return []
 
@@ -1430,6 +1484,13 @@ BANNED_CLAIMS: list[tuple[str, re.Pattern]] = [
 		),
 		("100%", r"(?<!\d)100\s*%|%\s*100(?!\d)|\b100\s*percent\b|" + _ar("مية في المية", "مية بالمية")),
 		("light", r"\blight(?:er)?\b|" + _ar("لايت")),
+		(
+			"low calorie",
+			r"\blow[\s-]?cal(?:orie)?s?\b|\bfew(?:er)? calories\b|"
+			+ _ar(
+				"قليل السعرات", "قليلة السعرات", "سعرات قليلة", "سعراته قليلة", "سعراتها قليلة", "لو كالوري"
+			),
+		),
 		("Belgian", r"\bbelgi(?:an|um)\b|" + _ar("بلجيكي", "بلجيكية", "بلجيكيه", "بلجيكى", "بلجيكا")),
 		("Nutella", r"\bnutella\b|" + _ar("نوتيلا")),
 		("gluten-free", r"\bgluten[\s-]?free\b|" + _ar("خالي من الجلوتين", "خالى من الجلوتين")),
@@ -1476,10 +1537,98 @@ _ALLERGEN_MEDICAL = re.compile(
 	re.IGNORECASE,
 )
 _NUTRITION = re.compile(
-	r"\bcalor(?:ie|ies)\b|\bkcal\b|\bprotein\b|\bcarbs?\b|\bmacros?\b|"
-	+ _ar("سعرات", "سعر حراري", "كالوري", "كالوريز", "بروتين", "كارب"),
+	r"\bprotein\b|\bcarbs?\b|\bmacros?\b|" + _ar("بروتين", "كارب"),
 	re.IGNORECASE,
 )
+_CALORIES = re.compile(
+	r"\bcalor(?:ie|ies)\b|\bkcal\b|" + _ar("سعرات", "سعرة", "سعر حراري", "كالوري", "كالوريز"),
+	re.IGNORECASE,
+)
+_CALORIE_UNIT_AFTER = re.compile(r"^\s*(?:سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cal\b)", re.IGNORECASE)
+_CURRENCY_NEXT = re.compile(r"^\s*" + _CURRENCY, re.IGNORECASE)
+NUTRITION_WARNING = "nutrition statement: not approved, a team member must confirm"
+
+#: Approved Brand Fact topics that carry a flavour's calorie figures: "Calories per jar: <flavour>".
+CALORIE_FACT_PREFIX = "Calories per jar:"
+#: How customers and drafts write a flavour, keyed by the first word of its English name.
+_FLAVOUR_ALIASES: dict[str, tuple[str, ...]] = {
+	"mango": ("mango", "مانجا", "مانجو", "منجا"),
+	"tiramisu": ("tiramisu", "تيراميسو", "تراميسو", "تيرامسو"),
+}
+
+
+def calorie_allowances(approved_facts: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+	"""The calorie figures each flavour may state, from its Approved "Calories per jar" fact. Pure.
+
+	``[{"flavour", "aliases", "figures"}]``; the figures are every number in the
+	fact's wording (jar and per-serving calories). JSON-safe, for the cached context.
+	"""
+	out: list[dict[str, Any]] = []
+	for fact in approved_facts or []:
+		topic = " ".join(str(fact.get("topic") or "").split())
+		if not topic.casefold().startswith(CALORIE_FACT_PREFIX.casefold()):
+			continue
+		flavour = topic[len(CALORIE_FACT_PREFIX) :].strip()
+		if not flavour:
+			continue
+		wording = to_western_digits(f"{fact.get('fact_ar') or ''} {fact.get('fact_en') or ''}")
+		figures = sorted({int(n) for n in re.findall(r"(?<![\d.,])\d+(?![\d.,])", wording)})
+		key = flavour.split()[0].casefold()
+		aliases = list(dict.fromkeys((flavour.casefold(), *_FLAVOUR_ALIASES.get(key, (key,)))))
+		out.append({"flavour": flavour, "aliases": aliases, "figures": figures})
+	return out
+
+
+def _names_flavour(text: str, aliases: Iterable[str]) -> bool:
+	for alias in aliases:
+		if re.search(r"[A-Za-z]", alias):
+			if re.search(rf"\b{re.escape(alias)}\b", text, re.IGNORECASE):
+				return True
+		elif re.search(_ar(re.escape(alias)), text):
+			return True
+	return False
+
+
+def _calorie_numbers(text: str) -> list[int]:
+	"""Numbers of 30 or more in a calorie reply, except sizes, prices, times and order ids."""
+	text = _ORDER_ID.sub(" ", _ORDER_REF.sub(" ", text))
+	out = []
+	for match in _NUMBER.finditer(text):
+		try:
+			value = float(match.group(1).replace(",", "."))
+		except ValueError:
+			continue
+		if value < 30:
+			continue
+		after = text[match.end() :]
+		calorie = _CALORIE_UNIT_AFTER.match(after) or _UNIT_BEFORE.search(text[: match.start()])
+		if not calorie and (_UNIT_AFTER.match(after) or _CURRENCY_NEXT.match(after)):
+			continue
+		out.append(int(value) if value.is_integer() else value)
+	return out
+
+
+def calorie_warnings(text: str, calorie_facts: Iterable[dict[str, Any]] | None) -> list[str]:
+	"""A calorie mention is fine only with an approved flavour named and its own figures. Pure.
+
+	No Approved "Calories per jar" fact, or none of those flavours named: the old
+	"nutrition statement" warning (a team member confirms). A figure that is not
+	one of the named flavours' approved figures (another flavour's, a guess):
+	"calorie figure not approved".
+	"""
+	if not _CALORIES.search(text):
+		return []
+	named = [f for f in calorie_facts or [] if _names_flavour(text, f.get("aliases") or [])]
+	if not named:
+		return [NUTRITION_WARNING]
+	allowed = {n for f in named for n in f.get("figures") or []}
+	wrong = [n for n in _calorie_numbers(text) if n not in allowed]
+	if wrong:
+		flavours = ", ".join(f["flavour"] for f in named)
+		figures = ", ".join(str(n) for n in dict.fromkeys(wrong))
+		return [f"calorie figure not approved ({figures}): only the approved figures for {flavours}"]
+	return []
+
 
 #: A claim keyword is fine only while its topic is Approved in Brand Facts.
 #: ``(label, pattern, topic)``; the topic names are the ones seeded by
@@ -1518,27 +1667,43 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 			r"\b(?:7|seven)\s+layers\b|" + _ar("7 طبقات", "سبع طبقات", "سبعة طبقات"),
 			"Layers: cheesecakes",
 		),
+		("servings", r"\bservings?\b|" + _ar("حصة", "حصه", "حصص", "حصتين"), "Servings per jar"),
+		(
+			"espresso shot",
+			r"\bshot of espresso\b|\bespresso shot\b|" + _ar("شوت اسبريسو", "شوت إسبريسو", "شوت espresso"),
+			"Espresso in Tiramisu",
+		),
 	]
 ]
 
 
-def claim_warnings(text: Any, approved_topics: Iterable[str] | None = None) -> list[str]:
+def claim_warnings(
+	text: Any,
+	approved_topics: Iterable[str] | None = None,
+	calorie_facts: Iterable[dict[str, Any]] | None = None,
+) -> list[str]:
 	"""Warnings for a brand claim the draft makes that Jarz has not approved. Pure.
 
-	Three checks on the reply (placeholders removed, so a filled menu is not scanned):
+	Four checks on the reply (placeholders removed, so a filled menu is not scanned):
 
 	* banned words and phrases always warn (healthy, diet, sugar-free, "100%", light,
-	  Belgian, Nutella, sealed, gram weights ...), in Arabic and English;
-	* allergen, medical and nutrition words warn that a team member must confirm;
+	  low calorie, Belgian, Nutella, sealed, gram weights ...), in Arabic and English;
+	* allergen, medical and protein/carb words warn that a team member must confirm;
+	* calories pass only for a flavour with an Approved "Calories per jar" fact, with
+	  that fact's figures (*calorie_facts*, from :func:`calorie_allowances`);
 	* a claim keyword (natural, preservatives, sugar, real chocolate ...) warns unless
-	  its Brand Fact topic is in *approved_topics* (``None``: the built-in
-	  :data:`DEFAULT_FACTS`, for a site without Brand Facts).
+	  its Brand Fact topic is in *approved_topics*.
+
+	``approved_topics=None`` means the built-in :data:`DEFAULT_FACTS` (a site without
+	Brand Facts), calorie figures included.
 	"""
 	clean = to_western_digits(_PLACEHOLDER.sub(" ", str(text or ""))).replace("٪", "%")
 	if not clean.strip():
 		return []
 	if approved_topics is None:
 		approved_topics = [f["topic"] for f in DEFAULT_FACTS]
+		if calorie_facts is None:
+			calorie_facts = calorie_allowances(DEFAULT_FACTS)
 	approved = {" ".join(str(t).split()).casefold() for t in approved_topics}
 	out: list[str] = []
 	spans: list[tuple[int, int]] = []
@@ -1552,7 +1717,10 @@ def claim_warnings(text: Any, approved_topics: Iterable[str] | None = None) -> l
 	):
 		out.append("allergen/medical statement: a team member must confirm")
 	if _NUTRITION.search(clean):
-		out.append("nutrition statement: not approved, a team member must confirm")
+		out.append(NUTRITION_WARNING)
+	for warning in calorie_warnings(clean, calorie_facts):
+		if warning not in out:
+			out.append(warning)
 	for label, pattern, topic in CLAIM_TOPICS:
 		if topic.casefold() not in approved and pattern.search(clean):
 			out.append(f"claim not approved ({label}): remove it or a team member must confirm")
@@ -2112,6 +2280,7 @@ def build_context(settings: dict[str, Any]) -> dict[str, Any]:
 		"candidates": candidates,
 		"blocks": blocks,
 		"approved_topics": [str(f.get("topic")) for f in approved_facts],
+		"calorie_facts": calorie_allowances(approved_facts),
 	}
 	try:
 		frappe.cache().set_value(
@@ -2829,13 +2998,14 @@ def generate_draft(
 	ctx["arabic"] = is_arabic(template) or not template
 	draft_text, fill_warnings, filled = fill_placeholders(template, ctx)
 	approved_topics = context.get("approved_topics")
+	calorie_facts = context.get("calorie_facts")
 	warnings += fill_warnings + typed_number_warnings(template) + delivery_fee_warnings(template, ctx)
-	warnings += claim_warnings(template, approved_topics)
+	warnings += claim_warnings(template, approved_topics, calorie_facts)
 	upsell_text = None
 	if clean["upsell_line"]:
 		upsell_text, upsell_warnings, _f = fill_placeholders(clean["upsell_line"], ctx)
 		warnings += upsell_warnings + typed_number_warnings(clean["upsell_line"])
-		warnings += claim_warnings(clean["upsell_line"], approved_topics)
+		warnings += claim_warnings(clean["upsell_line"], approved_topics, calorie_facts)
 	if not draft_text:
 		warnings.append("The draft is empty")
 	warnings = list(dict.fromkeys(warnings))

@@ -37,12 +37,18 @@ except ImportError:  # pragma: no cover
 	sys.modules["frappe.utils"] = _utils
 	frappe.utils = _utils
 
+from jarz_pos.Patches.v1_9 import calories_servings_espresso_facts as facts_patch
+from jarz_pos.Patches.v1_9 import ready_answers_calories_servings as ra_patch
 from jarz_pos.Patches.v1_9 import seed_brand_facts as seed
 from jarz_pos.services import chat_drafts as d
 from jarz_pos.services import chat_settings as cs
 
 APP = Path(__file__).resolve().parent.parent
-ALL_TOPICS = [f["topic"] for f in seed.SEED if f["status"] == "Approved"]
+#: The Brand Fact table as the patches leave it: the v1_9 seed, then the 27-28 Nov 2026 facts.
+FACTS = facts_patch.apply(seed.SEED)
+APPROVED = [f for f in FACTS if f["status"] == "Approved"]
+ALL_TOPICS = [f["topic"] for f in APPROVED]
+CALORIES = d.calorie_allowances(APPROVED)
 THREE = ("Natural ingredients", "No preservatives", "Less sugar")
 
 
@@ -355,10 +361,19 @@ class MergeReadyAnswersTest(unittest.TestCase):
 		# No approved answer for servings: the sizes answer implies none.
 		self.assertNotIn("يكفي", by_topic["Sizes"])
 		self.assertNotRegex(by_topic["Sizes"], r"فرد|أفراد|اشخاص|أشخاص")
-		# No number either; asks the headcount itself, never «the team will confirm» (2026-11-17).
-		self.assertNotRegex(by_topic["Servings per jar"], r"\d")
-		self.assertNotIn("الفريق", by_topic["Servings per jar"])
-		self.assertIn("عدد الضيوف", by_topic["Servings per jar"])
+		# Servings approved 27 Nov 2026 (Medium 2, Large 3); people per jar still never stated.
+		servings = by_topic["Servings per jar"]
+		self.assertIn("الوسط حصتين", servings)
+		self.assertIn("الكبير 3 حصص", servings)
+		self.assertNotRegex(servings, r"فرد|أفراد|اشخاص|أشخاص|يكفي")
+		self.assertNotIn("الفريق", servings)
+		self.assertIn("عدد الضيوف", servings)
+		# Calories: Mango and Tiramisu only, the 28 Nov figures.
+		calories = by_topic["Calories"]
+		for figure in ("250", "345", "125", "115", "280", "390", "140", "130"):
+			self.assertIn(figure, calories)
+		for gone in ("Blueberry", "Lotus", "Pistachio", "310", "405", "قليل"):
+			self.assertNotIn(gone, calories)
 
 
 class FactsPromptTest(unittest.TestCase):
@@ -407,6 +422,9 @@ class FactsPromptTest(unittest.TestCase):
 			"شيكولاتة حقيقية",
 			"212 ML",
 			"330 ML",
+			"الوسط حصتين والكبير 3 حصص",
+			"الوسط 250 سعر حراري",
+			"شوت اسبريسو كامل في كل برطمان",
 		):
 			self.assertIn(wording, text)
 
@@ -432,9 +450,11 @@ class SeedTest(unittest.TestCase):
 		fields = {f["fieldname"]: f for f in doctype["fields"]}
 		categories = fields["category"]["options"].split("\n")
 		statuses = fields["status"]["options"].split("\n")
-		topics = [f["topic"] for f in seed.SEED]
+		self.assertEqual(fields["topic"]["unique"], 1)
+		topics = [f["topic"] for f in FACTS]
 		self.assertEqual(len(topics), len(set(topics)))
-		for row in seed.SEED:
+		for row in FACTS:
+			self.assertLessEqual(len(row["topic"]), 140, row["topic"])
 			self.assertIn(row["category"], categories, row["topic"])
 			self.assertIn(row["status"], statuses, row["topic"])
 			if row["status"] == "Approved":
@@ -478,6 +498,10 @@ class SeedTest(unittest.TestCase):
 		self.assertGreater(
 			lines.index("jarz_pos.Patches.v1_9.seed_brand_facts"), lines.index("[post_model_sync]")
 		)
+		# The 27-28 Nov 2026 facts run after the seed, so a fresh site gets both.
+		facts = lines.index("jarz_pos.Patches.v1_9.calories_servings_espresso_facts")
+		self.assertGreater(facts, lines.index("jarz_pos.Patches.v1_9.seed_brand_facts"))
+		self.assertGreater(lines.index("jarz_pos.Patches.v1_9.ready_answers_calories_servings"), facts)
 
 	def test_owner_approved_claims(self):
 		rows = {f["topic"]: f for f in seed.SEED}
@@ -489,38 +513,200 @@ class SeedTest(unittest.TestCase):
 			self.assertEqual(row["source"], "Owner approval in chat 2026-10-29")
 
 	def test_on_hold_items(self):
-		rows = {f["topic"]: f["status"] for f in seed.SEED}
-		for prefix in ("Allergens", "Servings per jar", "Layer count for Tiramisu", "Thawing method"):
+		rows = {f["topic"]: f["status"] for f in FACTS}
+		for prefix in (
+			"Allergens",
+			"How many people a jar feeds",
+			"Nutrition beyond the approved calories",
+			"Layer count for Tiramisu",
+			"Thawing method",
+		):
 			topic = next(t for t in rows if t.startswith(prefix))
 			self.assertEqual(rows[topic], "On Hold", topic)
+		for topic in (
+			"Servings per jar",
+			"Calories per jar: Mango Cheesecake",
+			"Calories per jar: Tiramisu",
+			"Espresso in Tiramisu",
+		):
+			self.assertEqual(rows[topic], "Approved", topic)
+		# The old held topics are renamed in place, never left beside the new rows.
+		for old, _new, _notes in facts_patch.NARROWED:
+			self.assertNotIn(old, rows)
 
 	def test_built_in_facts_match_the_seed(self):
-		rows = {f["topic"]: f for f in seed.SEED}
+		rows = {f["topic"]: f for f in FACTS}
+		self.assertEqual([f["topic"] for f in d.DEFAULT_FACTS if f["topic"] not in rows], [])
 		for fact in d.DEFAULT_FACTS:
 			row = rows[fact["topic"]]
 			self.assertEqual(row["status"], "Approved", fact["topic"])
 			self.assertEqual(row["fact_ar"], fact["fact_ar"], fact["topic"])
 			self.assertEqual(row["fact_en"], fact["fact_en"], fact["topic"])
-		held = [f["topic"] for f in seed.SEED if f["status"] in ("On Hold", "Retired")]
+		held = [f["topic"] for f in FACTS if f["status"] in ("On Hold", "Retired")]
 		self.assertEqual(held, d.DEFAULT_NOT_APPROVED)
+		for topic in [f["topic"] for f in facts_patch.NEW_FACTS]:
+			self.assertIn(topic, [f["topic"] for f in d.DEFAULT_FACTS])
 
 	def test_claim_topics_exist_and_are_approved_in_the_seed(self):
 		for _label, _pattern, topic in d.CLAIM_TOPICS:
 			self.assertIn(topic, ALL_TOPICS)
 
 	def test_approved_wording_passes_its_own_claims_check(self):
-		for row in seed.SEED:
-			if row["status"] == "Approved":
-				self.assertEqual(d.claim_warnings(row["fact_ar"], ALL_TOPICS), [], row["topic"])
+		for row in APPROVED:
+			self.assertEqual(d.claim_warnings(row["fact_ar"], ALL_TOPICS, CALORIES), [], row["topic"])
 
 	def test_ready_answers_pass_the_claims_check(self):
 		for row in d.DEFAULT_READY_ANSWERS:
-			self.assertEqual(d.claim_warnings(row["answer"], ALL_TOPICS), [], row["topic"])
+			self.assertEqual(d.claim_warnings(row["answer"], ALL_TOPICS, CALORIES), [], row["topic"])
 
 	def test_approved_wording_has_no_prices_or_banned_words(self):
-		for row in seed.SEED:
-			if row["status"] == "Approved":
-				self.assertEqual(d.typed_number_warnings(row["fact_ar"]), [], row["topic"])
+		for row in APPROVED:
+			self.assertEqual(d.typed_number_warnings(row["fact_ar"]), [], row["topic"])
+
+
+class CalorieClaimsTest(unittest.TestCase):
+	"""Calories pass only for Mango and Tiramisu, with their 28 Nov 2026 figures."""
+
+	FIGURE = "calorie figure not approved"
+
+	def warns(self, text, calories=CALORIES):
+		return d.claim_warnings(text, ALL_TOPICS, calories)
+
+	def test_allowances_come_from_the_approved_rows(self):
+		by = {c["flavour"]: c for c in CALORIES}
+		self.assertEqual(set(by), {"Mango Cheesecake", "Tiramisu"})
+		for figure in (250, 345, 125, 115):
+			self.assertIn(figure, by["Mango Cheesecake"]["figures"])
+		for figure in (280, 390, 140, 130):
+			self.assertIn(figure, by["Tiramisu"]["figures"])
+		self.assertIn("مانجا", by["Mango Cheesecake"]["aliases"])
+		self.assertIn("تيراميسو", by["Tiramisu"]["aliases"])
+		json.dumps(CALORIES)  # cached in the draft context as JSON
+
+	def test_approved_figures_pass(self):
+		for text in (
+			"Mango الوسط 250 سعر حراري، يعني حصتين، كل حصة 125",
+			"المانجا الكبير فيها 345 سعر حراري، يعني 3 حصص، كل حصة 115",
+			"Tiramisu الوسط 280 سعرة والكبير 390 سعرة",
+			"250 calories in a Medium Mango jar: 2 servings, 125 calories each",
+			"Tiramisu Large: 390 kcal",
+			# A size or a price next to the figure is not a calorie figure.
+			"Mango الوسط 212 ML فيه 250 سعر حراري، وسعره 120 جنيه",
+			# Naming the flavour is enough when no figure is given.
+			"سعرات Mango هبعتهالك حالاً",
+		):
+			self.assertEqual(self.warns(text), [], text)
+
+	def test_unapproved_flavour_or_no_fact_routes_to_the_team(self):
+		for text in (
+			"Blueberry فيها 460 سعر حراري",
+			"السعرات تقريباً 500 للبرطمان",
+			"only 300 calories",
+			"هتأكدلك من سعرات Blueberry وأرجع لحضرتك",
+		):
+			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
+		# No Approved calories fact on the site: every calorie mention warns.
+		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango الوسط 250 سعر حراري", calories=[]))
+		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings("Mango 250 kcal", ALL_TOPICS))
+
+	def test_wrong_figure_for_an_approved_flavour(self):
+		for text in (
+			"Mango الوسط 310 سعرة والكبير 405 سعرة",
+			"Mango 250 سعر حراري و Blueberry 460 سعر حراري",
+			"Tiramisu الكبير 465 kcal",
+		):
+			out = self.warns(text)
+			self.assertTrue(any(w.startswith(self.FIGURE) for w in out), (text, out))
+
+	def test_built_in_facts_carry_the_figures(self):
+		self.assertEqual(d.claim_warnings("Mango الوسط 250 سعر حراري"), [])
+		self.assertTrue(d.claim_warnings("Mango الوسط 310 سعر حراري"))
+
+	def test_low_calorie_is_banned(self):
+		for text in ("Mango قليل السعرات", "سعراتها قليلة", "a low-calorie jar", "low cal dessert"):
+			self.assertIn("banned wording (low calorie): rewrite without it", self.warns(text), text)
+
+	def test_protein_still_warns(self):
+		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango 250 سعر حراري وفيها بروتين"))
+
+	def test_per_serving_figure_is_not_a_typed_price(self):
+		self.assertEqual(d.typed_number_warnings("يعني حصتين، كل حصة 125"), [])
+		self.assertEqual(d.typed_number_warnings("125 kcal per serving"), [])
+		self.assertEqual(d.typed_number_warnings("كل حصة 125 جنيه"), [d.TYPED_NUMBER_WARNING])
+		self.assertEqual(d.typed_number_warnings("الحساب 125"), [d.TYPED_NUMBER_WARNING])
+
+	def test_servings_and_espresso_need_their_facts(self):
+		self.assertEqual(self.warns("الوسط حصتين والكبير 3 حصص"), [])
+		self.assertEqual(self.warns("شوت اسبريسو كامل في كل برطمان"), [])
+		without = [t for t in ALL_TOPICS if t not in ("Servings per jar", "Espresso in Tiramisu")]
+		self.assertIn(
+			"claim not approved (servings): remove it or a team member must confirm",
+			d.claim_warnings("الكبير 3 حصص", without, CALORIES),
+		)
+		self.assertIn(
+			"claim not approved (espresso shot): remove it or a team member must confirm",
+			d.claim_warnings("a full shot of espresso in every jar", without, CALORIES),
+		)
+
+
+class FactsPatchTest(unittest.TestCase):
+	def test_new_rows_are_valid(self):
+		for row in facts_patch.NEW_FACTS:
+			self.assertEqual(row["status"], "Approved")
+			self.assertTrue(row["fact_ar"] and row["fact_en"], row["topic"])
+			self.assertEqual(row["source"], "Jarz Approved Facts Registry, Abdelrahman 27–28 Nov 2026")
+			self.assertEqual(d.typed_number_warnings(row["fact_ar"]), [], row["topic"])
+
+	def test_apply_only_renames_the_two_held_rows(self):
+		before = {r["topic"]: r for r in seed.SEED}
+		after = {r["topic"]: r for r in FACTS}
+		renamed = {old for old, _n, _t in facts_patch.NARROWED}
+		for topic, row in before.items():
+			if topic not in renamed:
+				self.assertEqual(after[topic], row, topic)
+		for _old, new, notes in facts_patch.NARROWED:
+			self.assertEqual(after[new]["status"], "On Hold")
+			self.assertEqual(after[new]["notes"], notes)
+		self.assertEqual(len(FACTS), len(seed.SEED) + len(facts_patch.NEW_FACTS))
+
+	def test_apply_is_idempotent(self):
+		self.assertEqual(facts_patch.apply(FACTS), FACTS)
+
+
+#: The two production rows written before the 27-28 Nov 2026 facts (read 2026-11-28).
+OLD_CALORIES = (
+	"السعرات تقريباً للبرطمان كله 💛\n• Mango: الوسط 310 سعرة، الكبير 405 سعرة\n"
+	"• Tiramisu: الوسط 330 سعرة، الكبير 465 سعرة\n• Lotus: الوسط 680 سعرة، الكبير 975 سعرة\n"
+	"الأرقام تقديرية محسوبة من الوصفة. تحب أي نكهة؟"
+)
+OLD_SIZES = (
+	"عندنا حجمين في برطمان زجاج بغطا 💛\n• الوسط 212 ML: يكفي فرد\n"
+	"• الكبير 330 ML: لفرد بيحب الحلو أو اتنين يتقسموه\nوالأسعار {{size_prices}}. تحب وسط ولا كبير؟"
+)
+
+
+class ReadyAnswersPatchTest(unittest.TestCase):
+	def test_outdated_calories_reply_gets_the_built_in_wording(self):
+		built_in = next(r for r in d.DEFAULT_READY_ANSWERS if r["topic"] == "Calories")
+		out = ra_patch.updated_row({"topic": "Calories", "answer": OLD_CALORIES})
+		self.assertEqual(out, {"answer": built_in["answer"], "when_to_use": built_in["when_to_use"]})
+		self.assertEqual(ra_patch.updated_row({"topic": "Calories", **out}), {})
+
+	def test_outdated_sizes_reply_gives_servings(self):
+		out = ra_patch.updated_row({"topic": "Sizes", "answer": OLD_SIZES})
+		self.assertIn("• الوسط 212 ML: حصتين\n• الكبير 330 ML: 3 حصص", out["answer"])
+		self.assertNotRegex(out["answer"], r"فرد|اتنين")
+		self.assertIn("{{size_prices}}", out["answer"])
+		self.assertEqual(d.claim_warnings(out["answer"], ALL_TOPICS, CALORIES), [])
+		self.assertEqual(ra_patch.updated_row({"topic": "Sizes", **out}), {})
+
+	def test_rewritten_or_other_rows_are_left_alone(self):
+		for row in (
+			{"topic": "Calories", "answer": "Mango الوسط 250 سعر حراري"},
+			{"topic": "Sizes", "answer": "الوسط 212 ML والكبير 330 ML"},
+			{"topic": "Greeting", "answer": OLD_CALORIES},
+		):
+			self.assertEqual(ra_patch.updated_row(row), {}, row["topic"])
 
 
 if __name__ == "__main__":

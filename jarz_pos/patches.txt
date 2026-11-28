@@ -81,3 +81,9 @@ jarz_pos.Patches.v1_9.seed_brand_facts
 jarz_pos.Patches.v1_9.backfill_recurring_amount_history
 # Recipe Book: existing Jarz SOPs become Approved / Standard line, titled by item name. Only blank values are written; re-runnable.
 jarz_pos.Patches.v1_9.backfill_recipe_book_fields
+# Brand Facts approved 27-28 Nov 2026: calories for Mango and Tiramisu, servings per jar (Medium 2,
+# Large 3), the espresso shot in Tiramisu; the two held nutrition / servings rows narrowed. Re-runnable.
+jarz_pos.Patches.v1_9.calories_servings_espresso_facts
+# Saved replies that still list the old calorie estimates or people per jar get the approved wording.
+# Only a row that still holds the outdated text is rewritten. Re-runnable.
+jarz_pos.Patches.v1_9.ready_answers_calories_servings
