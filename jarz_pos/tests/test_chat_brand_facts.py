@@ -625,6 +625,21 @@ class CalorieClaimsTest(unittest.TestCase):
 			out = self.warns(text)
 			self.assertTrue(any(w.startswith(self.FIGURE) for w in out), (text, out))
 
+	def test_flavour_the_customer_asked_about_counts(self):
+		reply = "الكبير 345 سعر حراري للبرطمان، يعني 3 حصص، كل حصة 115"
+		asked = "المانجا الكبير فيها كام سعر حراري؟ وعايزة اتنين"
+		self.assertEqual(d.claim_warnings(reply, ALL_TOPICS, CALORIES, asked), [])
+		# Without the question it is a bare figure: the team confirms.
+		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES))
+		# Asked about Blueberry, answered with Mango's figure: still a warning.
+		self.assertIn(
+			d.NUTRITION_WARNING,
+			d.claim_warnings(reply, ALL_TOPICS, CALORIES, "الـ Blueberry فيها كام سعر حراري؟"),
+		)
+		# Asked about Mango, answered with a wrong figure: the figure warning.
+		out = d.claim_warnings("الكبير 405 سعر حراري", ALL_TOPICS, CALORIES, asked)
+		self.assertTrue(any(w.startswith(self.FIGURE) for w in out), out)
+
 	def test_built_in_facts_carry_the_figures(self):
 		self.assertEqual(d.claim_warnings("Mango الوسط 250 سعر حراري"), [])
 		self.assertTrue(d.claim_warnings("Mango الوسط 310 سعر حراري"))

@@ -1657,17 +1657,25 @@ def _calorie_numbers(text: str) -> list[int]:
 	return out
 
 
-def calorie_warnings(text: str, calorie_facts: Iterable[dict[str, Any]] | None) -> list[str]:
+def calorie_warnings(
+	text: str, calorie_facts: Iterable[dict[str, Any]] | None, asked: Any = None
+) -> list[str]:
 	"""A calorie mention is fine only with an approved flavour named and its own figures. Pure.
 
-	No Approved "Calories per jar" fact, or none of those flavours named: the old
-	"nutrition statement" warning (a team member confirms). A figure that is not
-	one of the named flavours' approved figures (another flavour's, a guess):
-	"calorie figure not approved".
+	The flavour is the one the reply names, else the one the customer named in
+	*asked* (their latest messages: «المانجا الكبير فيها كام سعر حراري؟» answered
+	«الكبير 345 سعر حراري»). No Approved "Calories per jar" fact, or none of those
+	flavours named: the old "nutrition statement" warning (a team member
+	confirms). A figure that is not one of that flavour's approved figures
+	(another flavour's, a guess): "calorie figure not approved".
 	"""
 	if not _CALORIES.search(text):
 		return []
-	named = [f for f in calorie_facts or [] if _names_flavour(text, f.get("aliases") or [])]
+	facts = list(calorie_facts or [])
+	named = [f for f in facts if _names_flavour(text, f.get("aliases") or [])]
+	if not named and asked:
+		asked_text = str(asked)
+		named = [f for f in facts if _names_flavour(asked_text, f.get("aliases") or [])]
 	if not named:
 		return [NUTRITION_WARNING]
 	allowed = {n for f in named for n in f.get("figures") or []}
@@ -1752,8 +1760,11 @@ def claim_warnings(
 	text: Any,
 	approved_topics: Iterable[str] | None = None,
 	calorie_facts: Iterable[dict[str, Any]] | None = None,
+	asked: Any = None,
 ) -> list[str]:
 	"""Warnings for a brand claim the draft makes that Jarz has not approved. Pure.
+
+	*asked* is the customer's latest text, for the flavour a calorie reply answers.
 
 	Four checks on the reply (placeholders removed, so a filled menu is not scanned):
 
@@ -1789,7 +1800,7 @@ def claim_warnings(
 		out.append("allergen/medical statement: a team member must confirm")
 	if _NUTRITION.search(clean):
 		out.append(NUTRITION_WARNING)
-	for warning in calorie_warnings(clean, calorie_facts):
+	for warning in calorie_warnings(clean, calorie_facts, asked):
 		if warning not in out:
 			out.append(warning)
 	for label, pattern, topic in CLAIM_TOPICS:
@@ -3133,12 +3144,15 @@ def generate_draft(
 	approved_topics = context.get("approved_topics")
 	calorie_facts = context.get("calorie_facts")
 	warnings += fill_warnings + typed_number_warnings(template) + delivery_fee_warnings(template, ctx)
-	warnings += claim_warnings(template, approved_topics, calorie_facts) + flavour_name_warnings(template)
+	# The customer's latest messages: the flavour a calorie reply answers when it names none.
+	asked = " ".join(str(r.get("body") or "") for r in rows[-4:] if r.get("direction") == "Inbound")
+	warnings += claim_warnings(template, approved_topics, calorie_facts, asked)
+	warnings += flavour_name_warnings(template)
 	upsell_text = None
 	if clean["upsell_line"]:
 		upsell_text, upsell_warnings, _f = fill_placeholders(clean["upsell_line"], ctx)
 		warnings += upsell_warnings + typed_number_warnings(clean["upsell_line"])
-		warnings += claim_warnings(clean["upsell_line"], approved_topics, calorie_facts)
+		warnings += claim_warnings(clean["upsell_line"], approved_topics, calorie_facts, asked)
 		warnings += flavour_name_warnings(clean["upsell_line"])
 	if not draft_text:
 		warnings.append("The draft is empty")
