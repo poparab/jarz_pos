@@ -100,6 +100,62 @@ class TestGetSalesPartnerBalancesGate(_EndpointGuardOrderingMixin, unittest.Test
 		mock_frappe.get_all.assert_called_once()
 
 
+class TestGetSalesPartnerUnsettledDetails(_EndpointGuardOrderingMixin, unittest.TestCase):
+	"""The per-order list the app groups by day before settling."""
+
+	def test_pos_user_refused_before_any_db_call(self):
+		module, _mock_frappe = self._mocked_module(POS_USER_ROLES, block_db=True)
+		with self.assertRaises(PermissionError):
+			module.get_sales_partner_unsettled_details("Talabat")
+
+	def test_rows_carry_the_settlement_fee_split_and_customer(self):
+		module, mock_frappe = self._mocked_module([MANAGER_ROLE])
+		spts = [
+			{
+				"name": "SPT-1",
+				"sales_partner": "Talabat",
+				"reference_invoice": "SINV-1",
+				"amount": 500,
+				"partner_fees": 114,
+				"base_fee": 100,
+				"vat_amount": 14,
+				"payment_mode": "Online",
+				"pos_profile": "Dokki",
+				"date": "2026-11-20 13:00:00",
+			},
+			{
+				# Legacy row: only the combined total is stored.
+				"name": "SPT-2",
+				"sales_partner": "Talabat",
+				"reference_invoice": None,
+				"amount": 200,
+				"partner_fees": 57,
+				"base_fee": 0,
+				"vat_amount": 0,
+				"payment_mode": "Cash ",
+				"pos_profile": "Dokki",
+				"date": "2026-11-21 09:00:00",
+			},
+		]
+		invoices = [{"name": "SINV-1", "customer_name": "Mona"}]
+		mock_frappe.get_all.side_effect = [spts, invoices]
+
+		rows = module.get_sales_partner_unsettled_details("Talabat")
+
+		spt_call = mock_frappe.get_all.call_args_list[0]
+		self.assertEqual(
+			spt_call.kwargs["filters"], {"sales_partner": "Talabat", "status": "Unsettled"}
+		)
+		self.assertEqual([r["name"] for r in rows], ["SPT-1", "SPT-2"])
+		first, second = rows
+		self.assertEqual((first["base"], first["vat"], first["fee"]), (100.0, 14.0, 114.0))
+		self.assertEqual(first["customer_name"], "Mona")
+		self.assertEqual(first["payment_mode"], "Online")
+		self.assertEqual((second["base"], second["vat"], second["fee"]), (50.0, 7.0, 57.0))
+		self.assertEqual(second["customer_name"], "")
+		self.assertEqual(second["payment_mode"], "Cash")
+
+
 class TestSettleSalesPartnerGate(_EndpointGuardOrderingMixin, unittest.TestCase):
 	def test_pos_user_refused_before_the_partner_existence_check(self):
 		"""The gate fires even before ``frappe.db.exists`` is asked about the partner."""

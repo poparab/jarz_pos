@@ -284,6 +284,56 @@ def get_sales_partner_balances(sales_partner: str | None = None):
 	return out
 
 
+@frappe.whitelist()
+def get_sales_partner_unsettled_details(sales_partner: str):
+	"""Return the individual unsettled orders behind one Sales Partner's balance (read-only).
+
+	This is the list the operator reviews (grouped by day in the app) before posting
+	``settle_sales_partner``, which settles exactly this set. Each row carries the same
+	``base`` / ``vat`` / ``fee`` split ``settle_sales_partner`` posts, so per-day totals in
+	the app add up to the settlement total.
+	"""
+	_ensure_sales_partner_settlement_access()
+	if not sales_partner:
+		frappe.throw("sales_partner is required")
+
+	rows = frappe.get_all(
+		"Sales Partner Transactions",
+		filters={"sales_partner": sales_partner, "status": "Unsettled"},
+		fields=_SPT_FIELDS,
+		order_by="date asc",
+	)
+
+	invoices = sorted({r.get("reference_invoice") for r in rows if r.get("reference_invoice")})
+	customer_by_invoice: dict[str, str] = {}
+	if invoices:
+		for inv in frappe.get_all(
+			"Sales Invoice",
+			filters={"name": ["in", invoices]},
+			fields=["name", "customer_name"],
+		):
+			customer_by_invoice[inv["name"]] = inv.get("customer_name") or ""
+
+	out = []
+	for row in rows:
+		base, vat = _split_spt_fees(row)
+		invoice = row.get("reference_invoice")
+		out.append(
+			{
+				"name": row.get("name"),
+				"invoice": invoice,
+				"customer_name": customer_by_invoice.get(invoice or "", ""),
+				"date": row.get("date"),
+				"payment_mode": (row.get("payment_mode") or "").strip(),
+				"amount": round(_safe_float(row.get("amount")), 2),
+				"base": round(base, 2),
+				"vat": round(vat, 2),
+				"fee": round(base + vat, 2),
+			}
+		)
+	return out
+
+
 @frappe.whitelist(methods=["POST"])
 def settle_sales_partner(sales_partner: str, pos_profile: str | None = None):
 	"""Post the batch commission + VAT recognition Journal Entry for a Sales Partner.
