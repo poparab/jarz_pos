@@ -251,7 +251,8 @@ class SettleTest(unittest.TestCase):
 		with (
 			mock.patch.object(d, "settle_before_draft", return_value=False),
 			mock.patch.object(d, "generate_draft") as gen,
-			mock.patch.object(frappe.db, "get_value", return_value=None, create=True),
+			# frappe.db is an unbound proxy without a site: replace it, do not patch through it.
+			mock.patch.object(frappe, "db", mock.Mock(get_value=mock.Mock(return_value=None)), create=True),
 		):
 			self.assertIsNone(d.generate_draft_job("C", "M1"))
 			gen.assert_not_called()
@@ -306,6 +307,10 @@ class SlotsFamiliesAreasTest(unittest.TestCase):
 		self.assertIn("Fruity: Blueberry / بلوبيري, Strawberry / فراولة, Mango / مانجا", text)
 		self.assertIn("Molten Cake / مولتن", text)
 		self.assertNotIn("Kunafa", text)
+		# Lotus is paused and its name blocked (23 Nov 2026): never suggested.
+		self.assertNotIn("Lotus", text)
+		self.assertNotIn("لوتس", text)
+		self.assertIn("Creamy & caramel: Tiramisu / تيراميسو, Red Velvet / ريد فيلفت", text)
 
 	def test_sheraton_priced_as_heliopolis(self):
 		fees = {"egmasrjd": 50.0, "مصر الجديدة": 50.0}

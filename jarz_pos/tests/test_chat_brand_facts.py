@@ -652,10 +652,52 @@ class CalorieClaimsTest(unittest.TestCase):
 		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango 250 سعر حراري وفيها بروتين"))
 
 	def test_per_serving_figure_is_not_a_typed_price(self):
-		self.assertEqual(d.typed_number_warnings("يعني حصتين، كل حصة 125"), [])
+		self.assertEqual(d.typed_number_warnings("الوسط 250 سعر حراري، يعني حصتين، كل حصة 125"), [])
 		self.assertEqual(d.typed_number_warnings("125 kcal per serving"), [])
+		self.assertEqual(d.typed_number_warnings("Medium 250 calories: 2 servings, serving: 125"), [])
 		self.assertEqual(d.typed_number_warnings("كل حصة 125 جنيه"), [d.TYPED_NUMBER_WARNING])
 		self.assertEqual(d.typed_number_warnings("الحساب 125"), [d.TYPED_NUMBER_WARNING])
+
+	def test_price_per_serving_is_a_typed_price(self):
+		# No calorie word in the reply: a number after «حصة» is money.
+		for text in ("سعر الحصة 125", "يعني حصتين، كل حصة 125", "price per serving 125", "serving 125"):
+			self.assertEqual(d.typed_number_warnings(text), [d.TYPED_NUMBER_WARNING], text)
+		# A calorie word elsewhere does not excuse «سعر الحصة».
+		for text in (
+			"فيها 250 سعر حراري، وسعر الحصة 125",
+			"سعر كل حصة 125 والبرطمان 250 سعر حراري",
+			"250 calories, price per serving 125",
+		):
+			self.assertEqual(d.typed_number_warnings(text), [d.TYPED_NUMBER_WARNING], text)
+
+	def test_cal_is_a_calorie_word(self):
+		for text in ("Blueberry الوسط 300 cal", "Blueberry Medium is 300 cals"):
+			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
+		self.assertEqual(self.warns("Mango Medium 250 cal"), [])
+		self.assertTrue(any(w.startswith(self.FIGURE) for w in self.warns("Mango Medium 300 cals")))
+		# "cal" after a figure is not a price.
+		self.assertEqual(d.typed_number_warnings("Mango Medium 250 cals"), [])
+
+	def test_unapproved_flavour_cannot_borrow_approved_figures(self):
+		for text in (
+			"Mango 250 سعر حراري و Blueberry 250 سعر حراري",
+			"المانجا والفراولة الوسط 250 سعر حراري",
+			"Tiramisu Large 390 kcal, Lotus the same",
+			"Mango and Red Velvet: Medium 250 calories",
+		):
+			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
+		reply = "الكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115"
+		for asked in ("المانجا والفراولة كام سعر حراري؟", "Mango w Pistachio calories?"):
+			self.assertIn(
+				d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES, asked), asked
+			)
+		# The reply names only Mango: a question that also named Strawberry is not borrowed from.
+		self.assertEqual(
+			d.claim_warnings("Mango الكبير 345 سعر حراري", ALL_TOPICS, CALORIES, "المانجا والفراولة كام سعر حراري؟"),
+			[],
+		)
+		# Both approved flavours with their own figures still pass.
+		self.assertEqual(self.warns("Mango الوسط 250 سعر حراري و Tiramisu الوسط 280 سعر حراري"), [])
 
 	def test_servings_and_espresso_need_their_facts(self):
 		self.assertEqual(self.warns("الوسط حصتين والكبير 3 حصص"), [])
@@ -802,12 +844,32 @@ class RegistryAlignmentTest(unittest.TestCase):
 			("French cream cheese", "French cream cheese"),
 			("الزبدة اللي بنستخدمها سعرها 3 لـ 4 أضعاف", "cost multiples"),
 			("the cream costs double", "cost multiples"),
+			# Without «ال», and with the other spellings.
+			("كريم تشيز فرنساوي", "French cream cheese"),
+			("كريم تشيز فرنسي", "French cream cheese"),
+			("بالكريم تشيز الفرنساوي", "French cream cheese"),
+			("جبنة فرنساوي", "French cream cheese"),
+			# Natural/طبيعي is approved, but never for the cream or the cream cheese.
+			("natural cream cheese", "natural cream or cream cheese"),
+			("we use real whipping cream", "natural cream or cream cheese"),
+			("الكريم تشيز طبيعي", "natural cream or cream cheese"),
+			("الكريمة اللي بنستخدمها طبيعية", "natural cream or cream cheese"),
+			("كل اللي بنستخدمه طبيعي", "natural cream or cream cheese"),
+			("everything we use is natural", "natural cream or cream cheese"),
+			# Fat claims are held with them.
+			("low fat", "fat content"),
+			("a fat-free dessert", "fat content"),
+			("قليل الدسم", "fat content"),
+			("Mango خالي من الدهون", "fat content"),
 		):
 			self.assertIn(
 				f"claim not approved ({label}): remove it or a team member must confirm",
 				d.claim_warnings(text, ALL_TOPICS, CALORIES),
 				text,
 			)
+		# The approved natural wordings still pass.
+		for text in ("Jarz طبيعي", "طبيعي لحد الفانيليا", "natural ingredients", "الكريم تشيز في كل الطبقات"):
+			self.assertEqual(d.claim_warnings(text, ALL_TOPICS, CALORIES), [], text)
 		self.assertIn(
 			"banned wording (palm oil): rewrite without it", d.claim_warnings("no palm oil", ALL_TOPICS)
 		)
@@ -896,9 +958,12 @@ class BrandInstructionsPatchTest(unittest.TestCase):
 		self.assertIsNone(bi_patch.updated_instructions("Use judgment, not a script."))
 		self.assertIsNone(bi_patch.updated_instructions(None))
 
-	def test_patch_is_registered_last(self):
+	def test_patch_is_registered_after_the_seed(self):
+		# Present and after the seed, not necessarily last: later patches may follow it.
 		lines = (APP / "patches.txt").read_text("utf-8").splitlines()
-		self.assertEqual(lines[-1], "jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names")
+		patch = "jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names"
+		self.assertIn(patch, lines)
+		self.assertGreater(lines.index(patch), lines.index("jarz_pos.Patches.v1_9.seed_brand_facts"))
 
 
 #: The two production rows written before the 27-28 Nov 2026 facts (read 2026-11-28).

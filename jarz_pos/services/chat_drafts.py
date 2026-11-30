@@ -97,12 +97,20 @@ _CURRENCY_BEFORE = re.compile(_CURRENCY + r"\s*(\d+(?:[.,]\d+)?)", re.IGNORECASE
 _UNIT_AFTER = re.compile(
 	r"^\s*(?:%|جرام|جم|غرام|g\b|gm|gr|kg|كيلو|ml|مل|لتر|دقيقة|دقايق|دقائق|ساعة|ساعات|"
 	r"min|mins|minutes?|hours?|hrs?|يوم|أيام|ايام|days?|قطعة|قطع|حبة|pcs|pieces?|"
-	r"سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cal\b)",
+	r"سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cals?\b)",
 	re.IGNORECASE,
 )
 #: «كل حصة 125», "125 kcal a serving": a per-serving calorie figure, not an amount of money.
 _UNIT_BEFORE = re.compile(
 	r"(?:حصة|حصه|servings?|سعرات|سعرة|سعر حراري|كالوري|kcal|calories?)\s*:?\s*$",
+	re.IGNORECASE,
+)
+#: The calorie half of ``_UNIT_BEFORE``: a number right after it is never money.
+_CALORIE_BEFORE = re.compile(r"(?:سعرات|سعرة|سعر حراري|كالوري|kcal|calories?)\s*:?\s*$", re.IGNORECASE)
+#: «سعر الحصة 125», "price per serving 125": a price per serving, never a calorie figure.
+_PRICE_PER_SERVING = re.compile(
+	r"(?:سعر|تمن|ثمن)\s+(?:كل\s+)?(?:ال)?(?:حصة|حصه)\s*:?\s*$|"
+	r"\b(?:price|cost)\s+(?:(?:per|a|of|for)\s+)?(?:(?:a|the|one|each)\s+)?servings?\s*:?\s*$",
 	re.IGNORECASE,
 )
 
@@ -1059,11 +1067,12 @@ ARABIC_FLAVOUR_SPELLINGS: dict[str, str] = {
 	"شيكولاتة بندق": "Chocolate Hazelnut",
 }
 #: Flavour families for swaps (same family) and mixes (across families), rule 21.
-#: Kunafa and Carrot Cake are never offered, so they belong to no family.
+#: Kunafa and Carrot Cake are never offered, so they belong to no family; nor does
+#: Lotus, paused and its name blocked (23 Nov 2026), so the model never suggests it.
 FLAVOUR_FAMILIES: dict[str, tuple[str, ...]] = {
 	"Fruity": ("Blueberry", "Strawberry", "Mango"),
 	"Chocolate & nuts": ("Chocolate Hazelnut", "Molten Cake", "Pistachio"),
-	"Creamy & caramel": ("Lotus", "Tiramisu", "Red Velvet"),
+	"Creamy & caramel": ("Tiramisu", "Red Velvet"),
 }
 
 
@@ -1484,7 +1493,16 @@ def typed_number_warnings(template: Any) -> list[str]:
 			continue
 		if _UNIT_AFTER.match(stripped[match.end() :]):
 			continue
-		if _UNIT_BEFORE.search(stripped[: match.start()]):
+		before = stripped[: match.start()]
+		if _CALORIE_BEFORE.search(before):
+			continue
+		# «كل حصة 125» is a per-serving calorie figure only in a calorie reply,
+		# and never as «سعر الحصة 125».
+		if (
+			_UNIT_BEFORE.search(before)
+			and _CALORIES.search(stripped)
+			and not _PRICE_PER_SERVING.search(before)
+		):
 			continue
 		return [TYPED_NUMBER_WARNING]
 	return []
@@ -1590,10 +1608,10 @@ _NUTRITION = re.compile(
 	re.IGNORECASE,
 )
 _CALORIES = re.compile(
-	r"\bcalor(?:ie|ies)\b|\bkcal\b|" + _ar("سعرات", "سعرة", "سعر حراري", "كالوري", "كالوريز"),
+	r"\bcalor(?:ie|ies)\b|\bkcal\b|\bcals?\b|" + _ar("سعرات", "سعرة", "سعر حراري", "كالوري", "كالوريز"),
 	re.IGNORECASE,
 )
-_CALORIE_UNIT_AFTER = re.compile(r"^\s*(?:سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cal\b)", re.IGNORECASE)
+_CALORIE_UNIT_AFTER = re.compile(r"^\s*(?:سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cals?\b)", re.IGNORECASE)
 _CURRENCY_NEXT = re.compile(r"^\s*" + _CURRENCY, re.IGNORECASE)
 NUTRITION_WARNING = "nutrition statement: not approved, a team member must confirm"
 
@@ -1638,6 +1656,38 @@ def _names_flavour(text: str, aliases: Iterable[str]) -> bool:
 	return False
 
 
+def _known_flavours() -> dict[str, tuple[str, ...]]:
+	"""Every flavour a customer or a draft may name, English name → spellings. Pure.
+
+	«تشيز كيك» is the product, not a flavour («Mango Cheesecake»), so it is left out.
+	"""
+	out: dict[str, list[str]] = {}
+	for key, ar in FLAVOUR_AR.items():
+		if key in ("cheesecake", "cheese cake"):
+			continue
+		name = "Molten Cake" if key == "molten" else key.title()
+		out[name] = [key, name.casefold(), ar]
+	for ar, name in ARABIC_FLAVOUR_SPELLINGS.items():
+		if name in out:
+			out[name].append(ar)
+	out["Strawberry"].append("فراوله")
+	out["Blueberry"].append("بلوبري")
+	return {name: tuple(dict.fromkeys(aliases)) for name, aliases in out.items()}
+
+
+_KNOWN_FLAVOURS = _known_flavours()
+
+
+def _flavours_without_calories(text: str, facts: list[dict[str, Any]]) -> list[str]:
+	"""Known flavours *text* names that have no Approved "Calories per jar" fact. Pure."""
+	allowed = {a.casefold() for f in facts for a in f.get("aliases") or []}
+	return [
+		name
+		for name, aliases in _KNOWN_FLAVOURS.items()
+		if not allowed.intersection(a.casefold() for a in aliases) and _names_flavour(text, aliases)
+	]
+
+
 def _calorie_numbers(text: str) -> list[int]:
 	"""Numbers of 30 or more in a calorie reply, except sizes, prices, times and order ids."""
 	text = _ORDER_ID.sub(" ", _ORDER_REF.sub(" ", text))
@@ -1668,23 +1718,30 @@ def calorie_warnings(
 	flavours named: the old "nutrition statement" warning (a team member
 	confirms). A figure that is not one of that flavour's approved figures
 	(another flavour's, a guess): "calorie figure not approved".
+
+	A flavour with no fact named next to an approved one (the reply's «Mango 250
+	و Blueberry 250», or the question «المانجا والفراولة كام سعر حراري؟» answered
+	«الكبير 345») also warns: it would borrow the approved flavour's figures.
 	"""
 	if not _CALORIES.search(text):
 		return []
 	facts = list(calorie_facts or [])
 	named = [f for f in facts if _names_flavour(text, f.get("aliases") or [])]
-	if not named and asked:
+	unlisted = _flavours_without_calories(text, facts)
+	if not named and not unlisted and asked:
 		asked_text = str(asked)
 		named = [f for f in facts if _names_flavour(asked_text, f.get("aliases") or [])]
+		unlisted = _flavours_without_calories(asked_text, facts)
 	if not named:
 		return [NUTRITION_WARNING]
+	out = [NUTRITION_WARNING] if unlisted else []
 	allowed = {n for f in named for n in f.get("figures") or []}
 	wrong = [n for n in _calorie_numbers(text) if n not in allowed]
 	if wrong:
 		flavours = ", ".join(f["flavour"] for f in named)
 		figures = ", ".join(str(n) for n in dict.fromkeys(wrong))
-		return [f"calorie figure not approved ({figures}): only the approved figures for {flavours}"]
-	return []
+		out.append(f"calorie figure not approved ({figures}): only the approved figures for {flavours}")
+	return out
 
 
 #: A claim keyword is fine only while its topic is Approved in Brand Facts.
@@ -1736,9 +1793,25 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 		),
 		(
 			"French cream cheese",
-			r"\bfrench\s+cream\s*cheese\b|cream\s*cheese\s+(?:ال)?(?:فرنسي|فرنساوي)|"
-			+ _ar("كريم تشيز فرنسي", "كريم تشيز الفرنسي", "الجبنة الفرنسي"),
+			r"\bfrench\s+cream\s*cheese\b|cream\s*cheese\s+(?:ال)?(?:فرنسي|فرنساوي|فرنساوى)|"
+			rf"(?<![{_ARABIC_LETTERS}])(?:[وبلكف]?ال|[وبلكف])?(?:كريم\s*تشيز|جبنة|جبنه)\s+"
+			rf"(?:ال)?(?:فرنسي|فرنساوي|فرنساوى|فرنسية|فرنسيه)(?![{_ARABIC_LETTERS}])",
 			"French cream cheese",
+		),
+		(
+			# Owner, 28 Nov 2026: every cream and cream cheese claim is held, and
+			# «كل اللي بنستخدمه طبيعي» with them (Patches/v1_9/registry_alignment_nov_2026.py).
+			"natural cream or cream cheese",
+			r"\b(?:natural|real|fresh|pure)\s+(?:whipping\s+|whipped\s+)?cream(?:\s*cheese)?\b|"
+			r"\bcream(?:\s*cheese)?\s+(?:is|we\s+use\s+is)\s+(?:all\s+|100%\s+)?(?:natural|real|pure)\b|"
+			r"\beverything\s+(?:we\s+use|in\s+it|inside)\s+is\s+(?:all\s+)?natural\b|"
+			r"\ball\s+(?:of\s+)?(?:our|the)\s+ingredients\s+are\s+(?:all\s+)?natural\b|"
+			rf"(?<![{_ARABIC_LETTERS}])(?:[وبلكف]?ال|[وبلكف])?(?:كريم\s*تشيز|كريمة|كريمه|كريم\s*شانتيه|كريم)"
+			rf"(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}\s+(?:ال)?(?:طبيعي|طبيعية|طبيعيه|طبيعى|فريش|طازة|طازجة|حقيقي|حقيقية)"
+			rf"(?![{_ARABIC_LETTERS}])|"
+			rf"(?<![{_ARABIC_LETTERS}])كل\s+(?:اللي|الي|إللي|المكونات|حاجة|حاجه)(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}"
+			rf"\s+(?:طبيعي|طبيعية|طبيعيه|طبيعى)(?![{_ARABIC_LETTERS}])",
+			"Natural cream cheese",
 		),
 		(
 			"cost multiples",
@@ -1751,6 +1824,41 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 			"espresso shot",
 			r"\bshot of espresso\b|\bespresso shot\b|" + _ar("شوت اسبريسو", "شوت إسبريسو", "شوت espresso"),
 			"Espresso in Tiramisu",
+		),
+	]
+]
+
+
+#: Claims held with no Brand Fact topic of their own: they warn until one is approved.
+#: Fat claims are held with the cream ones until the pack labels are checked
+#: (owner, 28 Nov 2026; Patches/v1_9/registry_alignment_nov_2026.py).
+HELD_CLAIMS: list[tuple[str, re.Pattern]] = [
+	(label, re.compile(pattern, re.IGNORECASE))
+	for label, pattern in [
+		(
+			"fat content",
+			r"\b(?:low|lower|less|reduced|no|zero|non)[\s-]?fat\b|\bfat[\s-]?free\b|\bwithout\s+fat\b|"
+			r"\b(?:low|lower|less)\s+in\s+fat\b|\bskimmed\b|"
+			+ _ar(
+				"قليل الدسم",
+				"قليلة الدسم",
+				"قليله الدسم",
+				"خالي من الدسم",
+				"خالي الدسم",
+				"منزوع الدسم",
+				"منزوعة الدسم",
+				"خالي من الدهون",
+				"خالى من الدهون",
+				"خالية من الدهون",
+				"من غير دهون",
+				"بدون دهون",
+				"دهون قليلة",
+				"دهونها قليلة",
+				"دهونه قليلة",
+				"قليل الدهون",
+				"قليلة الدهون",
+				"لو فات",
+			),
 		),
 	]
 ]
@@ -1805,6 +1913,9 @@ def claim_warnings(
 			out.append(warning)
 	for label, pattern, topic in CLAIM_TOPICS:
 		if topic.casefold() not in approved and pattern.search(clean):
+			out.append(f"claim not approved ({label}): remove it or a team member must confirm")
+	for label, pattern in HELD_CLAIMS:
+		if pattern.search(clean):
 			out.append(f"claim not approved ({label}): remove it or a team member must confirm")
 	return out
 
