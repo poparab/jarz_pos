@@ -2363,11 +2363,23 @@ def _clamp_consumption_to_transferred(se: Any, work_order: str) -> list[dict[str
 				continue
 			cf = float(get("conversion_factor") or 1) or 1.0
 			need = float(get("transfer_qty") or 0) or float(get("qty") or 0) * cf
-			have = remaining[key]
+			# `remaining` is a running sum of floats (0.712 - 0.407 - 0.305 leaves
+			# ~5e-17, not 0), so compare at stock precision.  Without this a WIP
+			# used up by earlier batches looks like a sliver, passes `have > 0`, and
+			# the row is trimmed to qty 0 -> "Row N: Qty is mandatory".
+			have = frappe.utils.flt(remaining[key], precision)
 			excess = need - have
-			if have > 0 and 0 < excess <= tolerance:
-				new_stock_qty = frappe.utils.flt(have, precision)
-				new_qty = frappe.utils.flt(new_stock_qty / cf, precision)
+			new_stock_qty = have
+			new_qty = frappe.utils.flt(new_stock_qty / cf, precision)
+			# With conversion_factor != 1 the trimmed qty must still convert back to
+			# exactly what WIP holds; otherwise ERPNext would recompute transfer_qty
+			# one step off.  Leave such a row for ERPNext to judge.
+			if (
+				have > 0
+				and 0 < excess <= tolerance
+				and new_qty > 0
+				and frappe.utils.flt(new_qty * cf, precision) == new_stock_qty
+			):
 				for field, value in (("qty", new_qty), ("transfer_qty", new_stock_qty)):
 					if isinstance(row, dict):
 						row[field] = value
@@ -2377,7 +2389,7 @@ def _clamp_consumption_to_transferred(se: Any, work_order: str) -> list[dict[str
 				have = 0.0
 				remaining[key] = 0.0
 			else:
-				remaining[key] = have - need
+				remaining[key] = frappe.utils.flt(have - need, precision)
 		if changed:
 			_debug_log(f"Clamped Manufacture rows for {work_order} to transferred WIP: {changed}")
 		return changed
