@@ -196,6 +196,12 @@ class TestPlanningRates(unittest.TestCase):
 		# A new shop, or one that has not stocked the jar: not starved to zero.
 		self.assertEqual({"a": 4.0, "b": 2.0, "new": 0.75}, plan.planning_rates({"a": 4, "b": 2, "new": 0}))
 
+	def test_a_slow_seller_keeps_its_real_rate(self):
+		# Only a branch with no sales gets the floor; 0.1/day is real demand,
+		# and lifting it would send that shop ~79 real days while the others
+		# get 31 (review of 4a0b42f).
+		self.assertEqual({"a": 2.0, "b": 1.0, "c": 0.1}, plan.planning_rates({"a": 2, "b": 1, "c": 0.1}))
+
 	def test_one_early_sale_does_not_pull_a_whole_batch(self):
 		# A new flavour sold once at one shop: levelled by count, not 60 to one.
 		self.assertEqual({"a": 1.0, "b": 1.0, "c": 1.0}, plan.planning_rates({"a": 0.018, "b": 0, "c": 0}))

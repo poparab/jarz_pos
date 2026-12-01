@@ -1190,6 +1190,29 @@ def _insert_handover(
 	return doc
 
 
+_PROMISE_LINE_SQL = """
+	SELECT h.name AS name, h.kind AS kind, h.declared_side AS declared_side,
+	       h.from_warehouse AS from_warehouse, h.to_warehouse AS to_warehouse,
+	       IFNULL(h.transit_entry, '') AS transit_entry,
+	       i.item_code AS item_code,
+	       IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
+	           - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0) AS remaining
+	FROM `tabJarz Stock Handover` h
+	JOIN `tabJarz Stock Handover Item` i
+	  ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
+	WHERE h.status = %(status)s
+	  AND ({where})
+	  AND i.item_code IN %(codes)s
+	ORDER BY h.name, i.name
+	{lock}
+"""
+
+
+def _promise_lines(where: str, params: dict[str, Any], for_update: bool) -> list[Any]:
+	query = _PROMISE_LINE_SQL.format(where=where, lock="FOR UPDATE" if for_update else "")
+	return list(frappe.db.sql(query, {"status": STATUS_PENDING, **params}, as_dict=True) or [])
+
+
 def pending_promises(
 	senders: Iterable[str],
 	receivers: Iterable[str],
@@ -1208,13 +1231,18 @@ def pending_promises(
 	  a branch-to-branch send): the jars are still in the sender's Bin and move
 	  on confirmation -- ``from`` and ``to`` both set;
 	* a transit send (Dispatch with ``transit_entry``): already posted into
-	  transit, no destination -- skipped, it holds nobody's Bin and owes nobody;
+	  transit, no destination -- it holds nobody's Bin;
 	* a legacy (v2) Dispatch without a transit entry: still in the sender's
 	  Bin, no destination yet -- ``to`` is ``None``;
 	* a receipt ("I received", declared by the receiving side): owed to the
-	  receiver. It holds the named sender's Bin only when that sender has no
-	  open Dispatch at all; otherwise the jars are counted on the Dispatch (or
-	  are in transit), and counting them again would take them off twice.
+	  receiver. Per item, the part of it the sender's open Dispatches cover is
+	  counted on those Dispatches (or is in transit) -- ``from`` is ``None``;
+	  only the rest still comes out of the sender's Bin on approval ("sender
+	  never declared it") and is ``from`` the sender.
+
+	The Dispatch cover is read for each receipt's sender and item whatever else
+	the caller asked about, so the answer for a jar never depends on which
+	other jars were in the request.
 
 	``for_update`` locks the lines read, so a request that acts on the answer
 	sees every handover another request committed before it got the lock.
@@ -1225,50 +1253,56 @@ def pending_promises(
 	if not codes or not (senders or receivers):
 		return []
 	where_side = []
-	params: dict[str, Any] = {"status": STATUS_PENDING, "codes": codes}
+	params: dict[str, Any] = {"codes": codes}
 	if senders:
 		where_side.append("h.from_warehouse IN %(senders)s")
 		params["senders"] = senders
 	if receivers:
 		where_side.append("h.to_warehouse IN %(receivers)s")
 		params["receivers"] = receivers
-	rows = frappe.db.sql(
-		f"""
-		SELECT h.name AS name, h.kind AS kind, h.declared_side AS declared_side,
-		       h.from_warehouse AS from_warehouse, h.to_warehouse AS to_warehouse,
-		       IFNULL(h.transit_entry, '') AS transit_entry,
-		       i.item_code AS item_code,
-		       IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
-		           - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0) AS remaining
-		FROM `tabJarz Stock Handover` h
-		JOIN `tabJarz Stock Handover Item` i
-		  ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
-		WHERE h.status = %(status)s
-		  AND ({" OR ".join(where_side)})
-		  AND i.item_code IN %(codes)s
-		ORDER BY h.name, i.name
-		{"FOR UPDATE" if for_update else ""}
-		""",
-		params,
-		as_dict=True,
+	rows = _promise_lines(" OR ".join(where_side), params, for_update)
+
+	def _is_receipt_row(r: Any) -> bool:
+		return _g(r, "kind") != DOC_KIND_DISPATCH and _g(r, "declared_side") == SIDE_TO
+
+	receipt_senders = sorted(
+		{str(_g(r, "from_warehouse")) for r in rows if _is_receipt_row(r) and _g(r, "from_warehouse")}
 	)
-	dispatch_senders = {
-		str(_g(r, "from_warehouse")) for r in rows or [] if _g(r, "kind") == DOC_KIND_DISPATCH and _g(r, "from_warehouse")
-	}
+	cover: dict[tuple[str, str], float] = {}
+	if receipt_senders:
+		dispatch_rows = _promise_lines(
+			"h.kind = %(dispatch)s AND h.from_warehouse IN %(receipt_senders)s",
+			{"codes": codes, "dispatch": DOC_KIND_DISPATCH, "receipt_senders": receipt_senders},
+			for_update,
+		)
+		for r in dispatch_rows:
+			key = (str(_g(r, "from_warehouse")), str(_g(r, "item_code")))
+			cover[key] = cover.get(key, 0.0) + max(0.0, flt(_g(r, "remaining")))
+
 	out: list[dict[str, Any]] = []
-	for r in rows or []:
+	for r in rows:
 		qty = max(0.0, flt(_g(r, "remaining")))
 		if qty <= _QTY_EPS:
 			continue
 		sender = str(_g(r, "from_warehouse") or "") or None
 		receiver = str(_g(r, "to_warehouse") or "") or None
+		code = str(_g(r, "item_code"))
 		if _g(r, "kind") == DOC_KIND_DISPATCH:
-			if _g(r, "transit_entry"):
+			if not _g(r, "transit_entry"):
+				out.append({"from": sender, "to": None, "item_code": code, "qty": qty})
+			continue
+		if _is_receipt_row(r):
+			if not sender:
+				out.append({"from": None, "to": receiver, "item_code": code, "qty": qty})
 				continue
-			receiver = None
-		elif _g(r, "declared_side") == SIDE_TO and (not sender or sender in dispatch_senders):
-			sender = None
-		out.append({"from": sender, "to": receiver, "item_code": str(_g(r, "item_code")), "qty": qty})
+			covered = min(qty, cover.get((sender, code), 0.0))
+			cover[(sender, code)] = cover.get((sender, code), 0.0) - covered
+			if covered > _QTY_EPS:
+				out.append({"from": None, "to": receiver, "item_code": code, "qty": covered})
+			if qty - covered > _QTY_EPS:
+				out.append({"from": sender, "to": receiver, "item_code": code, "qty": qty - covered})
+			continue
+		out.append({"from": sender, "to": receiver, "item_code": code, "qty": qty})
 	return out
 
 
@@ -1279,15 +1313,21 @@ def factory_free_stock(factory: str, item_codes: Iterable[str], for_update: bool
 	still counts jars already promised to another branch (see
 	:func:`pending_promises` for which handovers hold the factory's Bin).
 
-	``for_update`` takes the factory's Bin rows (in item order) and the pending
-	lines as locking reads. Two managers sending the factory's last 20 jars to
-	two branches at the same moment would otherwise each read "20 free" from
-	their own snapshot; with the lock the second waits for the first to commit
-	and then sees its handover.
+	``for_update`` makes the answer safe to act on, taking locks in the house
+	order (handover rows before any Bin, as every confirm path does -- see
+	:func:`_lock_dispatches`): first the factory's Warehouse row, which no
+	confirm path takes, so two sends from the factory queue up there instead of
+	deadlocking on each other's gap locks; then the pending lines; the Bin rows
+	last. The locking reads return the latest committed rows, not this
+	request's snapshot, so the second of two simultaneous sends sees the
+	first one's handover.
 	"""
 	codes = sorted({str(c) for c in item_codes or [] if c})
 	if not factory or not codes:
 		return {}
+	if for_update:
+		frappe.db.sql("SELECT name FROM `tabWarehouse` WHERE name = %s FOR UPDATE", (factory,))
+	promises = pending_promises([factory], [], codes, for_update=for_update)
 	bins = frappe.db.sql(
 		f"""
 		SELECT item_code, actual_qty FROM `tabBin`
@@ -1301,7 +1341,7 @@ def factory_free_stock(factory: str, item_codes: Iterable[str], for_update: bool
 	free = {code: 0.0 for code in codes}
 	for row in bins or []:
 		free[str(_g(row, "item_code"))] = flt(_g(row, "actual_qty"))
-	for promise in pending_promises([factory], [], codes, for_update=for_update):
+	for promise in promises:
 		if promise["from"] == factory:
 			code = promise["item_code"]
 			free[code] = free.get(code, 0.0) - promise["qty"]

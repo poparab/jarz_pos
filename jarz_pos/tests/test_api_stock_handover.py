@@ -1896,6 +1896,20 @@ class TestSubmitTransferRouting(unittest.TestCase):
 		enough.start()
 		self.addCleanup(enough.stop)
 
+	def test_a_deadlock_on_the_factory_check_reads_as_try_again(self):
+		with (
+			patch.object(transfer_api, "_ensure_transfer_access"),
+			patch.object(svc, "touches_branch", return_value=True),
+			patch.object(svc, "factory_send_shortage", side_effect=frappe.QueryDeadlockError("1213")),
+			patch.object(svc, "create_manager_handover") as create,
+		):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				transfer_api.submit_transfer(
+					source_warehouse=FACTORY, target_warehouse=DOKKI, lines=[{"item_code": "JAR-L", "qty": 1}]
+				)
+		self.assertIn("try again", str(ctx.exception))
+		create.assert_not_called()
+
 	def test_a_factory_send_above_its_free_stock_is_refused(self):
 		with (
 			patch.object(transfer_api, "_ensure_transfer_access"),
@@ -2089,15 +2103,42 @@ class TestFactorySendShortage(unittest.TestCase):
 			# A receipt against a transit send holds nobody's Bin.
 			{"from": None, "to": DOKKI, "item_code": "MOLTEN-L", "qty": 9.0},
 		]
+		order = []
+
+		def promises_read(*args, **kwargs):
+			order.append("handovers")
+			return promises
+
+		def sql_logged(query, params=None, as_dict=False):
+			order.append("Warehouse" if "tabWarehouse" in query else "Bin")
+			return sql(query, params, as_dict)
+
 		with (
-			patch.object(svc.frappe.db, "sql", side_effect=sql),
-			patch.object(svc, "pending_promises", return_value=promises) as read,
+			patch.object(svc.frappe.db, "sql", side_effect=sql_logged),
+			patch.object(svc, "pending_promises", side_effect=promises_read) as read,
 		):
 			free = svc.factory_free_stock(FACTORY, ["MOLTEN-L", "LOTUS-L"], for_update=True)
 		self.assertEqual({"MOLTEN-L": 18.0, "LOTUS-L": 0.0}, free)
-		# The Bin rows and the pending lines are both locking reads.
-		self.assertIn("FOR UPDATE", calls[0])
+		# House lock order: the factory's own row, then handovers, Bin last --
+		# the order every confirm path takes, so no deadlock cycle.
+		self.assertEqual(["Warehouse", "handovers", "Bin"], order)
+		self.assertTrue(all("FOR UPDATE" in q for q in calls))
 		self.assertTrue(read.call_args.kwargs["for_update"])
+
+	def test_a_plain_read_takes_no_lock(self):
+		queries = []
+
+		def sql(query, params=None, as_dict=False):
+			queries.append(query)
+			return []
+
+		with (
+			patch.object(svc.frappe.db, "sql", side_effect=sql),
+			patch.object(svc, "pending_promises", return_value=[]),
+		):
+			svc.factory_free_stock(FACTORY, ["MOLTEN-L"])
+		self.assertEqual(1, len(queries))
+		self.assertNotIn("FOR UPDATE", queries[0])
 
 
 class TestPendingPromises(unittest.TestCase):
@@ -2115,11 +2156,21 @@ class TestPendingPromises(unittest.TestCase):
 			"remaining": qty,
 		}
 
-	def _read(self, rows, for_update=False):
+	def _read(self, rows, for_update=False, dispatches=None):
+		"""``rows`` answer the main read; the Dispatch-cover read gets every
+		Dispatch line in ``rows`` plus ``dispatches`` (other items or senders
+		the caller did not ask about)."""
 		captured = {}
 
 		def sql(query, params=None, as_dict=False):
 			captured["query"] = query
+			if "h.kind = %(dispatch)s" in query:
+				pool = [r for r in rows if r["kind"] == svc.DOC_KIND_DISPATCH] + list(dispatches or [])
+				return [
+					r
+					for r in pool
+					if r["from_warehouse"] in params["receipt_senders"] and r["item_code"] in params["codes"]
+				]
 			return rows
 
 		with patch.object(svc.frappe.db, "sql", side_effect=sql):
@@ -2140,6 +2191,33 @@ class TestPendingPromises(unittest.TestCase):
 		]
 		out, _q = self._read(rows)
 		self.assertEqual([{"from": None, "to": DOKKI, "item_code": "MANGO-M", "qty": 30.0}], out)
+
+	def test_a_receipt_larger_than_the_transit_send_holds_the_rest(self):
+		# Transit holds 10; Dokki says it received 30. On approval the other 20
+		# come straight out of the factory Bin ("sender never declared it").
+		rows = [
+			self._row("D1", svc.DOC_KIND_DISPATCH, svc.SIDE_FROM, FACTORY, None, transit="MAT-STE-1", qty=10),
+			self._row("R1", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, FACTORY, DOKKI, qty=30),
+		]
+		out, _q = self._read(rows)
+		self.assertEqual(
+			[
+				{"from": None, "to": DOKKI, "item_code": "MANGO-M", "qty": 10.0},
+				{"from": FACTORY, "to": DOKKI, "item_code": "MANGO-M", "qty": 20.0},
+			],
+			out,
+		)
+
+	def test_an_open_send_of_another_jar_does_not_cover_this_receipt(self):
+		# The factory has a transit send of Molten only; a Mango receipt is
+		# still the factory's Bin, whatever other jars the caller asked about.
+		molten = self._row(
+			"D9", svc.DOC_KIND_DISPATCH, svc.SIDE_FROM, FACTORY, None, transit="MAT-STE-9", qty=50, code="MOLTEN-L"
+		)
+		out, _q = self._read(
+			[self._row("R7", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, FACTORY, DOKKI, qty=20)], dispatches=[molten]
+		)
+		self.assertEqual([{"from": FACTORY, "to": DOKKI, "item_code": "MANGO-M", "qty": 20.0}], out)
 
 	def test_a_receipt_from_a_sender_with_no_open_send_holds_its_bin(self):
 		out, _q = self._read([self._row("R2", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, ZAMALEK, DOKKI)])

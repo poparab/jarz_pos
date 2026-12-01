@@ -371,6 +371,19 @@ def _clean_carton_plan(plan: Any) -> str | None:
 	return out if len(out) <= _CARTON_PLAN_MAX_CHARS else None
 
 
+def _is_deadlock(exc: BaseException) -> bool:
+	"""True for an InnoDB deadlock, however Frappe surfaced it."""
+	try:
+		if isinstance(exc, frappe.QueryDeadlockError):
+			return True
+	except Exception:
+		pass
+	try:
+		return frappe.db.is_deadlocked(exc) is True
+	except Exception:
+		return False
+
+
 @frappe.whitelist(methods=["POST"])
 def submit_transfer(
 	source_warehouse: str,
@@ -436,7 +449,15 @@ def submit_transfer(
 	# The factory never sends what it does not have: on this site ERPNext allows
 	# negative stock, so an over-send posts and leaves the factory Bin negative.
 	if branch:
-		shortage = handover_service.factory_send_shortage(source_warehouse, target_warehouse, cleaned)
+		try:
+			shortage = handover_service.factory_send_shortage(source_warehouse, target_warehouse, cleaned)
+		except Exception as exc:
+			if not _is_deadlock(exc):
+				raise
+			# MariaDB already rolled this request back; nothing was recorded.
+			frappe.throw(
+				_("Another transfer from the factory was being saved at the same moment. Nothing was sent: try again.")
+			)
 		if shortage:
 			frappe.throw(shortage)
 

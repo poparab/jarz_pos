@@ -239,7 +239,7 @@ def planning_rates(rates: Mapping[str, Any]) -> dict[str, float]:
 		return {key: 1.0 for key in clean}
 	sellers = [rate for rate in clean.values() if rate > QTY_EPSILON]
 	floor = NO_HISTORY_RATE_SHARE * (sum(sellers) / len(sellers))
-	return {key: max(rate, floor) for key, rate in clean.items()}
+	return {key: (rate if rate > QTY_EPSILON else floor) for key, rate in clean.items()}
 
 
 def fill_to_equal_cover(
