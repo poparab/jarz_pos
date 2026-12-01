@@ -107,14 +107,30 @@ def _make_fake_frappe(
 	uom_by_item=None,
 	stock_entry=None,
 	existing_link=None,
+	bin_qty_by_wh=None,
+	pos_warehouse_by_profile=None,
+	company_by_warehouse=None,
+	existing_error_log=None,
 ):
-	"""A frappe double with only what consumable_deduction touches."""
+	"""A frappe double with only what consumable_deduction touches.
+
+	``bin_qty_by_item`` answers for ANY warehouse; ``bin_qty_by_wh`` keyed
+	``(item, warehouse)`` takes precedence, for the branch-then-central cases.
+	"""
 	bin_qty_by_item = bin_qty_by_item or {}
+	bin_qty_by_wh = bin_qty_by_wh or {}
 	uom_by_item = uom_by_item or {}
+	pos_warehouse_by_profile = pos_warehouse_by_profile or {}
+	company_by_warehouse = company_by_warehouse or {}
 
 	def get_value(doctype, filters=None, fieldname=None, **kwargs):
 		if doctype == "Bin":
 			item_code = (filters or {}).get("item_code")
+			warehouse = (filters or {}).get("warehouse")
+			if (item_code, warehouse) in bin_qty_by_wh:
+				return bin_qty_by_wh[(item_code, warehouse)]
+			if bin_qty_by_wh:
+				return bin_qty_by_item.get(item_code, 0) if not warehouse else 0
 			return bin_qty_by_item.get(item_code, 0)
 		if doctype == "Item":
 			# called positionally: get_value("Item", item_code, "stock_uom")
@@ -123,6 +139,12 @@ def _make_fake_frappe(
 			return existing_link
 		if doctype == "Stock Entry":
 			return None
+		if doctype == "POS Profile":
+			return pos_warehouse_by_profile.get(filters)
+		if doctype == "Warehouse":
+			return company_by_warehouse.get(filters, "_Test Company")
+		if doctype == "Error Log":
+			return existing_error_log
 		return None
 
 	fake = SimpleNamespace()
@@ -131,6 +153,7 @@ def _make_fake_frappe(
 		set_value=MagicMock(),
 		savepoint=MagicMock(),
 		rollback=MagicMock(),
+		sql=MagicMock(),
 	)
 	fake.utils = SimpleNamespace(today=MagicMock(return_value="2026-09-06"))
 
@@ -263,7 +286,9 @@ class TestBuildCoverableLines(unittest.TestCase):
 		# Error Log.method -- varchar(140), which THROWS on overflow. The detail
 		# string here is 155 characters, so as a positional it would have raised
 		# on the very line whose job is to make an unstocked item survivable.
-		fake.log_error.assert_any_call(title="consumable_deduction: no stock", message=unittest.mock.ANY)
+		fake.log_error.assert_any_call(
+			title="consumable_deduction: no stock: Nylon Inside bag", message=unittest.mock.ANY
+		)
 
 	def test_line_is_clamped_to_available_stock(self, mock_get_warehouse):
 		mock_get_warehouse.return_value = "Consumables - J"
@@ -274,7 +299,7 @@ class TestBuildCoverableLines(unittest.TestCase):
 		self.assertEqual(len(lines), 1)
 		self.assertEqual(lines[0]["qty"], 2)
 		fake.log_error.assert_any_call(
-			title="consumable_deduction: clamped to available stock",
+			title="consumable_deduction: short: covier",
 			message=unittest.mock.ANY,
 		)
 
@@ -286,7 +311,7 @@ class TestBuildCoverableLines(unittest.TestCase):
 
 		self.assertEqual(lines, [])
 		fake.log_error.assert_any_call(
-			title="consumable_deduction: warehouse unresolved",
+			title="consumable_deduction: warehouse unresolved: covier",
 			message=unittest.mock.ANY,
 		)
 
@@ -733,3 +758,196 @@ class TestNotifyDeductionFailure(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Branch first, then the central store (2026-12-01). The branches hold and
+# count their own consumables; deducting only centrally dropped Nylon Inside
+# bag on every retail order while Nasr City had 400 counted.
+# ---------------------------------------------------------------------------
+
+_NASR = "Nasr city - J"
+_CENTRAL = "Consumables - J"
+
+
+@patch.object(cd, "_get_warehouse", return_value=_CENTRAL)
+class TestBranchFirstSourcing(unittest.TestCase):
+	def _lines(self, fake, requested, branch=_NASR):
+		with patch.object(cd, "frappe", fake):
+			return cd._build_coverable_lines(
+				"_Test Company", requested, invoice_name="_TEST-SINV-1", branch_warehouse=branch
+			)
+
+	def test_branch_stock_is_used_before_the_central_store(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("Nylon Inside bag", _NASR): 400, ("Nylon Inside bag", _CENTRAL): 50})
+		lines = self._lines(fake, [("Nylon Inside bag", 2)])
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_NASR, 2)])
+		fake.log_error.assert_not_called()
+
+	def test_a_short_branch_is_topped_up_from_the_central_store(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("colored bag", _NASR): 3, ("colored bag", _CENTRAL): 8})
+		lines = self._lines(fake, [("colored bag", 5)])
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_NASR, 3), (_CENTRAL, 2)])
+		fake.log_error.assert_not_called()
+
+	def test_an_empty_branch_falls_back_to_the_central_store(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("covier", _CENTRAL): 9093})
+		lines = self._lines(fake, [("covier", 7)])
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_CENTRAL, 7)])
+
+	def test_neither_source_drops_the_line_and_logs_once_per_item(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("covier", _NASR): 10})
+		lines = self._lines(fake, [("covier", 3), ("B2B Carton", 2)])
+		self.assertEqual([ln["item_code"] for ln in lines], ["covier"])
+		fake.log_error.assert_called_once_with(
+			title="consumable_deduction: no stock: B2B Carton", message=unittest.mock.ANY
+		)
+		message = fake.log_error.call_args.kwargs["message"]
+		self.assertIn("_TEST-SINV-1", message)
+		self.assertIn(f"0 in {_NASR}", message)
+		self.assertIn(f"0 in {_CENTRAL}", message)
+
+	def test_branch_equal_to_the_central_store_is_read_once(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("covier", _CENTRAL): 2})
+		lines = self._lines(fake, [("covier", 5)], branch=_CENTRAL)
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_CENTRAL, 2)])
+
+	def test_the_stock_entry_carries_one_row_per_source(self, _wh):
+		se = _FakeStockEntry()
+		fake = _make_fake_frappe(
+			bin_qty_by_wh={("colored bag", _NASR): 1, ("colored bag", _CENTRAL): 8, ("covier", _NASR): 50},
+			stock_entry=se,
+		)
+		with patch.object(cd, "frappe", fake):
+			name = cd._create_material_issue(
+				invoice_name="_TEST-SINV-1",
+				company="_Test Company",
+				lines=[("covier", 7), ("colored bag", 2)],
+				branch_warehouse=_NASR,
+			)
+		self.assertEqual(name, se.name)
+		self.assertEqual(
+			[(r["item_code"], r["s_warehouse"], r["qty"]) for r in se.items],
+			[("covier", _NASR, 7), ("colored bag", _NASR, 1), ("colored bag", _CENTRAL, 1)],
+		)
+		se.submit.assert_called_once()
+
+
+class TestGetBranchWarehouse(unittest.TestCase):
+	def test_the_kanban_profile_names_the_branch(self):
+		doc = _invoice(kanban_profile="Nasr city")
+		doc.pos_profile = "Dokki"  # frozen at submit; the order was transferred
+		fake = _make_fake_frappe(pos_warehouse_by_profile={"Nasr city": _NASR, "Dokki": "Dokki - J"})
+		with patch.object(cd, "frappe", fake):
+			self.assertEqual(cd._get_branch_warehouse(doc, "_Test Company"), _NASR)
+
+	def test_a_warehouse_of_another_company_is_refused(self):
+		fake = _make_fake_frappe(
+			pos_warehouse_by_profile={"Nasr city": _NASR},
+			company_by_warehouse={_NASR: "Other Co"},
+		)
+		with patch.object(cd, "frappe", fake):
+			self.assertIsNone(cd._get_branch_warehouse(_invoice(kanban_profile="Nasr city"), "_Test Company"))
+
+	def test_no_branch_or_no_warehouse_is_none(self):
+		fake = _make_fake_frappe(pos_warehouse_by_profile={})
+		with patch.object(cd, "frappe", fake):
+			self.assertIsNone(cd._get_branch_warehouse(_invoice(kanban_profile=""), "_Test Company"))
+			self.assertIsNone(cd._get_branch_warehouse(_invoice(kanban_profile="Nasr city"), "_Test Company"))
+
+	def test_a_lookup_failure_never_raises(self):
+		fake = _make_fake_frappe()
+		fake.db.get_value = MagicMock(side_effect=Exception("db down"))
+		with patch.object(cd, "frappe", fake):
+			self.assertIsNone(cd._get_branch_warehouse(_invoice(kanban_profile="Nasr city"), "_Test Company"))
+
+	def test_the_hook_passes_the_branch_warehouse_on(self):
+		doc = _invoice(kanban_profile="Nasr city")
+		fake = _make_fake_frappe(pos_warehouse_by_profile={"Nasr city": _NASR})
+		with (
+			patch.object(cd, "frappe", fake),
+			patch.object(cd, "_create_material_issue", return_value="STE-0001") as mock_create,
+			patch.object(cd, "_notify_deduction_failure"),
+		):
+			cd.deduct_consumables_on_ofd(doc)
+		self.assertEqual(mock_create.call_args.kwargs["branch_warehouse"], _NASR)
+
+
+class TestLogDaily(unittest.TestCase):
+	def test_the_first_drop_of_the_day_creates_the_row(self):
+		fake = _make_fake_frappe(existing_error_log=None)
+		with patch.object(cd, "frappe", fake):
+			cd._log_daily("consumable_deduction: no stock: Nylon Inside bag", "header", "SINV-1: needed 1")
+		fake.log_error.assert_called_once()
+		self.assertIn("SINV-1: needed 1", fake.log_error.call_args.kwargs["message"])
+		fake.db.sql.assert_not_called()
+
+	def test_later_drops_append_to_that_row_instead_of_adding_rows(self):
+		fake = _make_fake_frappe(existing_error_log="ERRLOG-1")
+		with patch.object(cd, "frappe", fake):
+			cd._log_daily("consumable_deduction: no stock: Nylon Inside bag", "header", "SINV-2: needed 1")
+		fake.log_error.assert_not_called()
+		args = fake.db.sql.call_args.args
+		self.assertIn("concat", args[0])
+		self.assertEqual(args[1], ("\nSINV-2: needed 1", "ERRLOG-1"))
+		# The lookup is scoped to today's rows with this exact title.
+		lookup = [c for c in fake.db.get_value.call_args_list if c.args[0] == "Error Log"][0]
+		self.assertEqual(lookup.args[1]["method"], "consumable_deduction: no stock: Nylon Inside bag")
+		self.assertEqual(lookup.args[1]["creation"], [">=", "2026-09-06"])
+
+	def test_a_failed_append_falls_back_to_a_plain_row_and_never_raises(self):
+		fake = _make_fake_frappe(existing_error_log="ERRLOG-1")
+		fake.db.sql = MagicMock(side_effect=Exception("lock wait timeout"))
+		with patch.object(cd, "frappe", fake):
+			cd._log_daily("consumable_deduction: short: covier", "header", "SINV-3")
+		fake.log_error.assert_called_once()
+
+	def test_an_over_long_title_is_clamped_not_raised(self):
+		fake = _make_fake_frappe()
+		with patch.object(cd, "frappe", fake):
+			cd._log_daily("consumable_deduction: no stock: " + "x" * 200, "header", "SINV-4")
+		self.assertLessEqual(len(fake.log_error.call_args.kwargs["title"]), 140)
+
+
+@patch.object(cd, "_get_warehouse", return_value=_CENTRAL)
+class TestFractionalBinQuantities(unittest.TestCase):
+	"""Review finding 2026-12-01: Bin keeps 9 decimals, Stock Entry rows 3.
+
+	A raw 2.9996 issued from the branch would be saved as 3.000 (more than the
+	branch holds) and leave a 0.0004 row on the centre that ERPNext refuses as
+	zero, failing the whole entry.
+	"""
+
+	def _lines(self, fake, requested):
+		with patch.object(cd, "frappe", fake):
+			return cd._build_coverable_lines(
+				"_Test Company", requested, invoice_name="_TEST-SINV-1", branch_warehouse=_NASR
+			)
+
+	def test_a_fractional_branch_bin_is_floored_and_topped_up_in_whole_thousandths(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("colored bag", _NASR): 2.9996, ("colored bag", _CENTRAL): 8})
+		lines = self._lines(fake, [("colored bag", 3)])
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_NASR, 2.999), (_CENTRAL, 0.001)])
+		for ln in lines:
+			self.assertEqual(ln["qty"], round(ln["qty"], 3))
+			self.assertGreater(ln["qty"], 0)
+
+	def test_a_sub_thousandth_bin_is_treated_as_empty(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("covier", _NASR): 0.0004, ("covier", _CENTRAL): 100})
+		lines = self._lines(fake, [("covier", 3)])
+		self.assertEqual([(ln["s_warehouse"], ln["qty"]) for ln in lines], [(_CENTRAL, 3)])
+
+	def test_no_float_dust_is_left_as_a_shortage(self, _wh):
+		fake = _make_fake_frappe(bin_qty_by_wh={("covier", _NASR): 0.1, ("covier", _CENTRAL): 0.2})
+		lines = self._lines(fake, [("covier", 0.3)])
+		self.assertEqual([ln["qty"] for ln in lines], [0.1, 0.2])
+		fake.log_error.assert_not_called()
+
+	def test_the_hook_without_a_branch_still_uses_the_central_store(self, _wh):
+		doc = _invoice(kanban_profile="")
+		se = _FakeStockEntry()
+		fake = _make_fake_frappe(bin_qty_by_item={"covier": 100, "colored bag": 100, "Nylon Inside bag": 100}, stock_entry=se)
+		with patch.object(cd, "frappe", fake), patch.object(cd, "_notify_deduction_failure") as mock_notify:
+			cd.deduct_consumables_on_ofd(doc)
+		self.assertEqual({r["s_warehouse"] for r in se.items}, {_CENTRAL})
+		mock_notify.assert_not_called()

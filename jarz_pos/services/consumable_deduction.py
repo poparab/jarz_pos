@@ -14,13 +14,20 @@ Items deducted per "B2B Supply" order — the jars ship in cartons, so NO covier
 colored bag or Nylon Inside bag:
   - B2B Carton      : ceil(medium_qty / 12 + large_qty / 8 + small_qty / 20)
 
-Stock is deducted from each item's own store (resolved per item via
-``jarz_pos.utils.warehouse_utils.resolve_purchase_warehouse`` — see
-``_get_warehouse`` below): the Consumable items from ``Consumables - J`` and
-``B2B Carton`` (Item Group "Packaging") from ``Raw Material - J``; never the
-invoice's POS Profile warehouse. A Material
+Stock is deducted from the shipping branch's own warehouse first (the
+``custom_kanban_profile`` POS Profile's warehouse, see ``_get_branch_warehouse``
+— since late October 2026 the branches hold and count their consumables), and
+whatever the branch cannot cover from the item's central store (resolved per
+item via ``jarz_pos.utils.warehouse_utils.resolve_purchase_warehouse`` — see
+``_get_warehouse``): ``Consumables - J`` for the Consumable items and
+``Raw Material - J`` for ``B2B Carton`` (Item Group "Packaging"). A Material
 Issue Stock Entry is created and its name stored on the invoice so it can be
-cancelled if the invoice is later cancelled.
+cancelled if the invoice is later cancelled. Branch top-ups from the centre
+must be recorded as transfers, or the centre is never reduced for them.
+
+(The 2026-09-06 incident below is about the branch stores of THAT time, which
+had never received a consumable. The branch-first order of 2026-12-01 is safe
+because ``_build_coverable_lines`` only takes what a Bin actually holds.)
 
 These handlers are registered in hooks.py doc_events["Sales Invoice"].
 
@@ -70,10 +77,10 @@ KNOWN AND DELIBERATE LIMITATION — read before trusting these numbers
 partial result — a line dropped for zero stock, or clamped to the quantity on
 hand — returns successfully and therefore alerts nobody. Two live consequences:
 
-* ``Nylon Inside bag`` has never been purchased, so it is dropped on EVERY
-  order until somebody stocks it. That is one ``no stock`` Error Log row per
-  order (~15-18/day) on the very channel this module's own history proves
-  nobody reads.
+* ``Nylon Inside bag`` was never purchased centrally, so until 2026-12-01 it
+  was dropped on EVERY order — one ``no stock`` Error Log row per order. Drops
+  now come from the branch first and are written once per item per day
+  (``_log_daily``), so an unstocked item shows as one row listing its orders.
 * Once ``Consumables - J`` runs low (covier 7000 on hand against ~89/day, so
   roughly late November 2026 at current volume) the clamp starts under-booking
   consumption silently. The order still ships with the consumables physically
@@ -150,6 +157,40 @@ def _log(title: str, message: str) -> None:
 		pass
 
 
+def _log_daily(title: str, header: str, line: str) -> None:
+	"""One Error Log row per *title* per day; each later call appends *line* to it.
+
+	A dropped consumable used to write one row per order — 552 identical
+	``no stock`` rows for ``Nylon Inside bag`` in 15 days, about 90% of the
+	production-area Error Log, burying the failures worth reading. The day's
+	first occurrence creates the row (*header* + *line*); the rest append their
+	*line*, so the row still lists every affected order for a catch-up entry.
+
+	Never raises: falls back to a plain :func:`_log` row if the lookup or the
+	append fails. Two orders racing the first write can produce two rows for
+	one day; that is acceptable, the point is dozens, not one per order.
+	"""
+	if frappe is None:  # pragma: no cover - import guard
+		return
+	title = str(title or "consumable_deduction")[:_ERROR_LOG_TITLE_MAX]
+	try:
+		today = frappe.utils.today()
+		existing = frappe.db.get_value(
+			"Error Log",
+			{"method": title, "creation": [">=", today]},
+			"name",
+		)
+		if existing:
+			frappe.db.sql(
+				"update `tabError Log` set error = concat(ifnull(error, ''), %s), seen = 0 where name = %s",
+				("\n" + str(line or ""), existing),
+			)
+			return
+	except Exception:
+		pass
+	_log(title, f"{header}\n\n{line}")
+
+
 _SMALL_GROUPS = {"Small"}
 _MEDIUM_GROUPS = {"Medium", "Meduim"}  # second spelling is a known data typo
 _LARGE_GROUPS = {"Large"}
@@ -211,6 +252,7 @@ def deduct_consumables_on_ofd(doc: Any, method: str | None = None) -> None:
 			invoice_name=doc.name,
 			company=company,
 			lines=requested,
+			branch_warehouse=_get_branch_warehouse(doc, company),
 		)
 
 		if not se_name:
@@ -337,17 +379,16 @@ def _requested_consumables(
 
 
 def _get_warehouse(item_code: str, company: str) -> str | None:
-	"""Resolve where THIS consumable actually lives — never the POS Profile warehouse.
+	"""The item's CENTRAL store — the fallback after the branch warehouse.
 
-	Why not the invoice's POS Profile / kanban-profile warehouse (the
-	pre-2026-09-06 behaviour): that resolves to a branch finished-goods store
-	(``Nasr city - J``, ``Dokki - J``, ``6th of october - J``), and confirmed
-	against production Stock Ledger Entries, those stores have received
-	**zero** Consumable-group stock in the site's entire history. Every one of
-	167 deduction attempts since 2026-08-26 therefore tried to issue stock
-	from a warehouse that never had any of it, and ERPNext's negative-stock
-	guard raised inside ``update_stock_ledger()`` before a single GL Entry was
-	posted — a 100% failure rate that ran silently for 11 days.
+	Since 2026-12-01 the shipping branch's own warehouse is tried first
+	(``_get_branch_warehouse``); this resolves where the rest comes from. It is
+	never the POS Profile warehouse itself. History: before 2026-09-06 the ONLY
+	source was the branch store, which at that time had received zero
+	Consumable-group stock, so all 167 deduction attempts since 2026-08-26
+	failed on negative stock — a 100% failure rate that ran silently for 11
+	days. Branch-first is safe now only because ``_build_coverable_lines``
+	takes no more than a Bin actually holds and falls back to this store.
 
 	Real consumable stock lives in ``Consumables - J``, which is exactly the
 	warehouse ``Jarz POS Settings.purchase_warehouse_routes`` already maps the
@@ -379,6 +420,39 @@ def _get_warehouse(item_code: str, company: str) -> str | None:
 		return None
 
 
+def _get_branch_warehouse(doc: Any, company: str) -> str | None:
+	"""The stock warehouse of the branch that ships this order, or ``None``.
+
+	Since late October 2026 the branches hold and count their own consumables
+	(weekly branch counts put covier, colored bags and Nylon Inside bags in
+	``Nasr city - J`` / ``Dokki - J`` / ``6th of october - J``, at real
+	valuation rates), while ``Consumables - J`` held what was left centrally.
+	Deducting only from the centre left the branch stock untouched by every
+	order and dropped ``Nylon Inside bag`` on every retail order (552 Error
+	Log rows in the 15 days to 2026-12-01) although Nasr City had 400 counted.
+
+	The branch is ``custom_kanban_profile`` (falling back to ``pos_profile``)
+	via ``get_invoice_branch`` — the operational branch after a transfer,
+	not the one frozen at submit. Never raises; a warehouse of another company
+	is refused rather than posted into.
+	"""
+	try:
+		from jarz_pos.utils.access_control import get_invoice_branch
+
+		branch = get_invoice_branch(doc)
+		if not branch:
+			return None
+		warehouse = str(frappe.db.get_value("POS Profile", branch, "warehouse") or "").strip()
+		if not warehouse:
+			return None
+		wh_company = str(frappe.db.get_value("Warehouse", warehouse, "company") or "").strip()
+		if company and wh_company != company:
+			return None
+		return warehouse
+	except Exception:
+		return None
+
+
 def _bin_actual_qty(item_code: str, warehouse: str) -> float:
 	"""Current on-hand qty for *item_code* in *warehouse*, or 0 on any failure."""
 	try:
@@ -388,23 +462,44 @@ def _bin_actual_qty(item_code: str, warehouse: str) -> float:
 		return 0.0
 
 
+def _fmt_qty(value: float) -> str:
+	return f"{float(value):g}"
+
+
+# Stock Entry Detail.qty is stored at 3 decimals while a Bin keeps 9. Quantities
+# are taken in whole thousandths, rounded DOWN against the Bin: a branch Bin of
+# 2.9996 issued as 2.9996 would be saved as 3.000 (more than the branch holds,
+# so negative stock fails the whole entry), and the 0.0004 remainder would make
+# a zero-qty row on the central store, which ERPNext also refuses.
+_QTY_STEP = 1000
+
+
+def _floor_qty(value: float) -> float:
+	return math.floor(float(value or 0) * _QTY_STEP + _CEIL_EPSILON) / _QTY_STEP
+
+
 def _build_coverable_lines(
 	company: str,
 	requested: list[tuple[str, float]],
 	*,
 	invoice_name: str,
+	branch_warehouse: str | None = None,
 ) -> list[dict[str, Any]]:
-	"""Resolve a warehouse and clamp each requested line to what stock can cover.
+	"""Take each requested line from the branch first, then the central store.
 
-	Deliberately does NOT enable ``allow_negative_stock`` and does NOT set a
-	branch valuation rate to force a post — branch valuation is 0.00, so
-	either would post a zero-value Stock Ledger Entry and book zero COGS:
-	silently wrong instead of loudly wrong. Instead, a line the warehouse
-	cannot (fully) cover is clamped or dropped here, before the Stock Entry is
-	ever built, so ``Nylon Inside bag`` (which has never carried a single Bin
-	row) cannot take the other two consumables down with it — ERPNext aborts
-	``make_sl_entries`` for the WHOLE document on the first row it cannot
-	post, so one uncoverable line previously meant zero SLEs for all three.
+	Sources, in order: the shipping branch's own warehouse (where the bags
+	physically are and are counted weekly — see ``_get_branch_warehouse``),
+	then the item's central store from ``_get_warehouse`` (``Consumables - J``
+	for consumables, ``Raw Material - J`` for ``B2B Carton``). One line may be
+	split across both: 5 bags with 3 at the branch issues 3 there and 2 from
+	the centre.
+
+	Deliberately does NOT enable ``allow_negative_stock`` and does NOT force a
+	valuation rate to post. Whatever neither source can cover is dropped here,
+	before the Stock Entry is ever built, so one unstocked item cannot take the
+	others down with it — ERPNext aborts ``make_sl_entries`` for the WHOLE
+	document on the first row it cannot post. Each drop is recorded on one
+	Error Log row per item per day (``_log_daily``), not one per order.
 	"""
 	lines: list[dict[str, Any]] = []
 	for item_code, qty in requested:
@@ -412,43 +507,50 @@ def _build_coverable_lines(
 		if qty <= 0:
 			continue
 
-		warehouse = _get_warehouse(item_code, company)
-		if not warehouse:
-			_log(
-				"consumable_deduction: warehouse unresolved",
-				f"Consumable deduction: no source warehouse resolved for {item_code} "
-				f"({invoice_name}); line dropped.",
+		central = _get_warehouse(item_code, company)
+		sources: list[str] = []
+		for warehouse in (branch_warehouse, central):
+			if warehouse and warehouse not in sources:
+				sources.append(warehouse)
+		if not sources:
+			_log_daily(
+				f"consumable_deduction: warehouse unresolved: {item_code}",
+				f"{item_code}: no source warehouse could be resolved (no branch warehouse and no "
+				f"purchase route); each line below is an order where it was not deducted.",
+				f"{invoice_name}: needed {_fmt_qty(qty)}",
 			)
 			continue
 
-		available = _bin_actual_qty(item_code, warehouse)
-		if available <= 0:
-			_log(
-				"consumable_deduction: no stock",
-				f"Consumable deduction: {item_code} has {available} on hand in "
-				f"{warehouse} for {invoice_name}; line dropped rather than "
-				f"blocking the other consumables.",
+		remaining = _floor_qty(qty)
+		seen: list[str] = []
+		uom = None
+		for warehouse in sources:
+			available = _floor_qty(_bin_actual_qty(item_code, warehouse))
+			seen.append(f"{_fmt_qty(available)} in {warehouse}")
+			if remaining <= 0 or available <= 0:
+				continue
+			take = min(remaining, available)
+			if uom is None:
+				uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
+			lines.append(
+				{
+					"item_code": item_code,
+					"qty": take,
+					"uom": uom,
+					"s_warehouse": warehouse,
+				}
 			)
-			continue
+			remaining = round(remaining - take, 3)
 
-		covered_qty = min(qty, available)
-		if covered_qty < qty:
-			_log(
-				"consumable_deduction: clamped to available stock",
-				f"Consumable deduction: {item_code} clamped to {covered_qty} "
-				f"(requested {qty}, {available} available in {warehouse}) for "
-				f"{invoice_name}.",
+		if remaining > 0:
+			kind = "no stock" if remaining >= qty else "short"
+			_log_daily(
+				f"consumable_deduction: {kind}: {item_code}",
+				f"{item_code} could not be fully deducted (branch first, then {central or 'no central store'}). "
+				f"Each line below is one order; stock it where the orders ship from.",
+				f"{invoice_name}: needed {_fmt_qty(qty)}, missing {_fmt_qty(remaining)} "
+				f"({', '.join(seen)})",
 			)
-
-		uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
-		lines.append(
-			{
-				"item_code": item_code,
-				"qty": covered_qty,
-				"uom": uom,
-				"s_warehouse": warehouse,
-			}
-		)
 	return lines
 
 
@@ -469,6 +571,7 @@ def _create_material_issue(
 	invoice_name: str,
 	company: str,
 	lines: Sequence[tuple[str, float]],
+	branch_warehouse: str | None = None,
 ) -> str | None:
 	"""Build, insert, and submit a Material Issue Stock Entry. Returns the SE name.
 
@@ -490,12 +593,17 @@ def _create_material_issue(
 	never mask the original error.
 	"""
 	requested = [(str(item_code), qty) for item_code, qty in (lines or [])]
-	lines = _build_coverable_lines(company, requested, invoice_name=invoice_name)
+	lines = _build_coverable_lines(
+		company,
+		requested,
+		invoice_name=invoice_name,
+		branch_warehouse=branch_warehouse,
+	)
 	if not lines:
-		_log(
+		_log_daily(
 			"consumable_deduction: nothing coverable",
-			f"Consumable deduction skipped for {invoice_name}: no requested line "
-			f"could be covered by available stock.",
+			"Orders where no consumable line could be covered by stock, so nothing was deducted:",
+			f"{invoice_name}: requested {', '.join(f'{c} x{_fmt_qty(q)}' for c, q in requested)}",
 		)
 		return None
 

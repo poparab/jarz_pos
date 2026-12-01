@@ -556,8 +556,8 @@ jobs:
             # and CI stayed green the whole time, because the only cover
             # (test_branch_fulfilment) asserts the OFD state is WRITTEN so the
             # hook fires -- never that the Stock Entry actually posts an SLE.
-            # These cases pin the source warehouse (the consumables store, NOT
-            # the branch POS warehouse, which has never stocked a consumable),
+            # These cases pin the source warehouses (since 2026-12-01: the
+            # shipping branch first, then the central consumables store),
             # the savepoint rollback that stops a failure leaving a submitted
             # orphan Stock Entry with zero GL, and the per-line coverage check
             # that keeps one uncoverable item from taking the others down with
