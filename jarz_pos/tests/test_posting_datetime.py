@@ -407,3 +407,83 @@ class TestFutureTimeGates(unittest.TestCase):
 		):
 			mock_frappe.throw.side_effect = AssertionError("must not throw")
 			manufacturing._assert_posting_date_allowed(datetime(2026, 9, 8, 0, 0, 0))
+
+
+class TestFutureClockSkewGrace(unittest.TestCase):
+	"""A tablet clock a little fast must not read as a future batch.
+
+	2026-11-30, production: the Start tab stamped a 7-line basket with the
+	device clock, 2.8 s ahead of the server, and every line was refused as
+	"posted in the future".  ``_resolve_scheduled_datetime`` reads a request at
+	most ``FUTURE_POSTING_GRACE`` ahead as the server's now; anything further
+	ahead is left as asked so the gate still refuses it.
+	"""
+
+	NOW = datetime(2026, 11, 30, 2, 57, 57, 202560)
+
+	def _resolve(self, value):
+		from jarz_pos.api import manufacturing
+
+		with patch.object(manufacturing, "_resolve_now_datetime", return_value=self.NOW):
+			return manufacturing._resolve_scheduled_datetime(value)
+
+	def test_the_production_incident_posts_at_server_now(self):
+		self.assertEqual(self.NOW, self._resolve("2026-11-30 02:58:00"))
+
+	def test_the_edge_of_the_grace_window_is_still_now(self):
+		from jarz_pos.api import manufacturing
+
+		edge = self.NOW + manufacturing.FUTURE_POSTING_GRACE
+		self.assertEqual(self.NOW, self._resolve(edge))
+
+	def test_beyond_the_grace_is_kept_and_still_refused(self):
+		"""The 2026-11-21 case: a tablet 24 minutes ahead."""
+		from jarz_pos.api import manufacturing
+
+		requested = datetime(2026, 11, 30, 3, 21, 0)
+		resolved = self._resolve(requested)
+		self.assertEqual(requested, resolved)
+
+		thrown = []
+
+		def fake_throw(msg, exc=None):
+			thrown.append(str(msg))
+			raise RuntimeError("thrown")
+
+		with (
+			patch("jarz_pos.api.manufacturing.frappe") as mock_frappe,
+			patch.object(manufacturing, "_resolve_now_datetime", return_value=self.NOW),
+			patch.object(manufacturing, "_resolve_user_roles", return_value=set()),
+		):
+			mock_frappe.throw.side_effect = fake_throw
+			with self.assertRaises(RuntimeError):
+				manufacturing._assert_posting_date_allowed(resolved)
+		self.assertIn("future", thrown[0].lower())
+
+	def test_a_clamped_request_passes_the_gate(self):
+		from jarz_pos.api import manufacturing
+
+		resolved = self._resolve("2026-11-30 02:58:00")
+		with (
+			patch("jarz_pos.api.manufacturing.frappe") as mock_frappe,
+			patch.object(manufacturing, "_resolve_now_datetime", return_value=self.NOW),
+			patch.object(manufacturing, "_resolve_user_roles", return_value=set()),
+		):
+			mock_frappe.throw.side_effect = AssertionError("must not throw")
+			manufacturing._assert_posting_date_allowed(resolved)
+
+	def test_past_and_present_requests_are_untouched(self):
+		past = datetime(2026, 11, 29, 16, 0, 0)
+		self.assertEqual(past, self._resolve(past))
+		self.assertEqual(self.NOW, self._resolve(self.NOW))
+
+	def test_an_empty_request_is_server_now(self):
+		self.assertEqual(self.NOW, self._resolve(None))
+		self.assertEqual(self.NOW, self._resolve(""))
+
+	def test_grace_across_midnight_lands_on_today(self):
+		from jarz_pos.api import manufacturing
+
+		late = datetime(2026, 11, 30, 23, 59, 40)
+		with patch.object(manufacturing, "_resolve_now_datetime", return_value=late):
+			self.assertEqual(late, manufacturing._resolve_scheduled_datetime("2026-12-01 00:00:30"))

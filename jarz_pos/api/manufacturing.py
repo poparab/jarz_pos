@@ -36,6 +36,9 @@ RUNNING_WORK_ORDER_STATUSES = ("Not Started", "In Process")
 QTY_TOLERANCE = 1e-9
 # A posting within this much of the server clock is "now", not backdated.
 BACKDATED_POSTING_SLACK = _timedelta_cls(minutes=1)
+# How far ahead of the server clock a requested posting moment may be and still
+# be read as "now" (device clock skew).  See ``_resolve_scheduled_datetime``.
+FUTURE_POSTING_GRACE = _timedelta_cls(minutes=2)
 # The floor board shows what is open now, not a history; a cap keeps a
 # misconfigured client from asking for the whole Work Order table.
 MAX_RUNNING_WORK_ORDERS = 200
@@ -212,9 +215,31 @@ def _get_bom_company(bom_name: str) -> str:
 
 
 def _resolve_scheduled_datetime(scheduled_at: Any):
-	if scheduled_at:
-		return get_datetime(scheduled_at)
-	return get_datetime(_resolve_now_datetime())
+	"""The batch's posting moment, with a tablet clock slightly ahead read as *now*.
+
+	The Start tab stamps an undated batch with the device clock, so a tablet a
+	few seconds fast asks for a moment the server has not reached yet and
+	``_assert_posting_date_allowed`` refused it: on 2026-11-30 a 7-line basket
+	was refused for being 2.8 s "in the future".  A request no more than
+	``FUTURE_POSTING_GRACE`` ahead of the server clock is that skew, not a
+	choice, so it posts at the server's now.  Anything further ahead is returned
+	as asked and still refused by the gate — the guard against a wrong tablet
+	date stays intact.
+	"""
+	if not scheduled_at:
+		return get_datetime(_resolve_now_datetime())
+	requested = get_datetime(scheduled_at)
+	try:
+		now_dt = get_datetime(_resolve_now_datetime())
+	except Exception:
+		return requested
+	if (
+		isinstance(requested, _datetime_cls)
+		and isinstance(now_dt, _datetime_cls)
+		and now_dt < requested <= now_dt + FUTURE_POSTING_GRACE
+	):
+		return now_dt
+	return requested
 
 
 # ── frappe / ERPNext resolvers ──────────────────────────────────────────
