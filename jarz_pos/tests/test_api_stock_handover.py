@@ -2077,16 +2077,101 @@ class TestFactorySendShortage(unittest.TestCase):
 			self.assertIsNone(svc.factory_send_shortage(FACTORY, DOKKI, [{"item_code": "X", "qty": 1}]))
 		read.assert_not_called()
 
-	def test_free_stock_is_the_bin_less_pending_sends(self):
-		with (
-			patch.object(
-				svc.frappe, "get_all", return_value=[{"item_code": "MOLTEN-L", "actual_qty": 30.0}]
-			),
-			patch.object(svc.frappe.db, "sql", return_value=[{"item_code": "MOLTEN-L", "qty": 12.0}]),
-		):
-			free = svc.factory_free_stock(FACTORY, ["MOLTEN-L", "LOTUS-L"])
-		self.assertEqual({"MOLTEN-L": 18.0, "LOTUS-L": 0.0}, free)
+	def test_free_stock_is_the_bin_less_what_the_factory_still_holds_for_others(self):
+		calls = []
 
+		def sql(query, params=None, as_dict=False):
+			calls.append(query)
+			return [{"item_code": "MOLTEN-L", "actual_qty": 30.0}]
+
+		promises = [
+			{"from": FACTORY, "to": DOKKI, "item_code": "MOLTEN-L", "qty": 12.0},
+			# A receipt against a transit send holds nobody's Bin.
+			{"from": None, "to": DOKKI, "item_code": "MOLTEN-L", "qty": 9.0},
+		]
+		with (
+			patch.object(svc.frappe.db, "sql", side_effect=sql),
+			patch.object(svc, "pending_promises", return_value=promises) as read,
+		):
+			free = svc.factory_free_stock(FACTORY, ["MOLTEN-L", "LOTUS-L"], for_update=True)
+		self.assertEqual({"MOLTEN-L": 18.0, "LOTUS-L": 0.0}, free)
+		# The Bin rows and the pending lines are both locking reads.
+		self.assertIn("FOR UPDATE", calls[0])
+		self.assertTrue(read.call_args.kwargs["for_update"])
+
+
+class TestPendingPromises(unittest.TestCase):
+	"""Which pending handover still holds whose Bin (review of 9df684b)."""
+
+	def _row(self, name, kind, side, from_wh, to_wh, transit="", qty=10.0, code="MANGO-M"):
+		return {
+			"name": name,
+			"kind": kind,
+			"declared_side": side,
+			"from_warehouse": from_wh,
+			"to_warehouse": to_wh,
+			"transit_entry": transit,
+			"item_code": code,
+			"remaining": qty,
+		}
+
+	def _read(self, rows, for_update=False):
+		captured = {}
+
+		def sql(query, params=None, as_dict=False):
+			captured["query"] = query
+			return rows
+
+		with patch.object(svc.frappe.db, "sql", side_effect=sql):
+			out = svc.pending_promises([FACTORY, DOKKI], [DOKKI, ZAMALEK], ["MANGO-M"], for_update=for_update)
+		return out, captured["query"]
+
+	def test_a_manager_send_holds_the_factory_bin_until_confirmed(self):
+		out, _q = self._read([self._row("H1", svc.DOC_KIND_HANDOVER, svc.SIDE_FROM, FACTORY, DOKKI)])
+		self.assertEqual([{"from": FACTORY, "to": DOKKI, "item_code": "MANGO-M", "qty": 10.0}], out)
+
+	def test_a_transit_send_and_its_pool_receipt_hold_no_bin(self):
+		# Production "sent out 30" (posted into transit at once); Dokki "received
+		# 30 from Factory" waits on the transit board.  The factory Bin already
+		# dropped: nothing may come off it again.  The receipt is still owed.
+		rows = [
+			self._row("D1", svc.DOC_KIND_DISPATCH, svc.SIDE_FROM, FACTORY, None, transit="MAT-STE-1", qty=30),
+			self._row("R1", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, FACTORY, DOKKI, qty=30),
+		]
+		out, _q = self._read(rows)
+		self.assertEqual([{"from": None, "to": DOKKI, "item_code": "MANGO-M", "qty": 30.0}], out)
+
+	def test_a_receipt_from_a_sender_with_no_open_send_holds_its_bin(self):
+		out, _q = self._read([self._row("R2", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, ZAMALEK, DOKKI)])
+		self.assertEqual([{"from": ZAMALEK, "to": DOKKI, "item_code": "MANGO-M", "qty": 10.0}], out)
+
+	def test_a_legacy_dispatch_holds_its_bin_once_not_again_through_its_receipts(self):
+		rows = [
+			self._row("D2", svc.DOC_KIND_DISPATCH, svc.SIDE_FROM, FACTORY, None, qty=20),
+			self._row("R3", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, FACTORY, DOKKI, qty=20),
+		]
+		out, _q = self._read(rows)
+		self.assertEqual(
+			[
+				{"from": FACTORY, "to": None, "item_code": "MANGO-M", "qty": 20.0},
+				{"from": None, "to": DOKKI, "item_code": "MANGO-M", "qty": 20.0},
+			],
+			out,
+		)
+
+	def test_an_unsourced_receipt_is_owed_but_holds_nobody(self):
+		out, _q = self._read([self._row("R4", svc.DOC_KIND_HANDOVER, svc.SIDE_TO, None, DOKKI)])
+		self.assertEqual([{"from": None, "to": DOKKI, "item_code": "MANGO-M", "qty": 10.0}], out)
+
+	def test_fully_matched_lines_are_dropped(self):
+		out, _q = self._read([self._row("H2", svc.DOC_KIND_HANDOVER, svc.SIDE_FROM, FACTORY, DOKKI, qty=0)])
+		self.assertEqual([], out)
+
+	def test_for_update_is_a_locking_read(self):
+		_out, query = self._read([], for_update=True)
+		self.assertIn("FOR UPDATE", query)
+		_out, query = self._read([])
+		self.assertNotIn("FOR UPDATE", query)
 
 if __name__ == "__main__":
 	unittest.main()

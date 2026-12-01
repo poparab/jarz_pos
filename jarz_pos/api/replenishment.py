@@ -549,11 +549,13 @@ def _resolve_reserved(
 	}
 
 
-#: Stands in for the sender of a pending handover whose stock was already
-#: posted into transit at declaration: those jars have left the sender's Bin,
-#: so they must not come off its free stock again, but they are still on their
-#: way to the branch.
+#: Stands in for the sender of a pending handover whose jars have already
+#: left the sender's Bin (a receipt against a transit send): they must not come
+#: off anyone's free stock again, but they are still on their way to the branch.
 PENDING_IN_TRANSIT = "__in_transit__"
+#: Stands in for the receiver of a pending send that names nobody yet (a legacy
+#: Dispatch): it still holds the sender's Bin but is owed to no branch.
+PENDING_UNASSIGNED = "__unassigned__"
 
 
 def _resolve_pending_moves(
@@ -561,17 +563,20 @@ def _resolve_pending_moves(
 	item_codes: Sequence[str],
 	source: str | None = None,
 ) -> dict[tuple[str, str, str], float]:
-	"""ONE query: jars already requested into a branch and not yet confirmed.
+	"""ONE query: jars on pending handovers into, or out of, a branch or the factory.
 
 	A pending Jarz Stock Handover moves no stock, so the Bins alone would keep
 	suggesting a move that has already been asked for.  Covers branch-to-branch
 	handovers and, when ``source`` is given, the factory's own sends: until a
 	branch confirms (Dokki took ten hours on 2026-11-30) those jars still sit in
-	the factory Bin, and without this the board offered them again.  Only what
-	is still to arrive counts (``qty`` less matched / written off / returned),
-	and a send already posted into transit is keyed to
-	:data:`PENDING_IN_TRANSIT` instead of its sender.  Keyed
-	``(from_warehouse, to_warehouse, item_code)``.  A failed read degrades to
+	the factory Bin, and without this the board offered them again.
+
+	Which handover holds whose Bin is decided once, by
+	``services.stock_handover.pending_promises`` -- the same reader
+	``submit_transfer`` refuses an over-send with, so the board never pre-fills
+	jars the server then refuses.  Keyed ``(from_warehouse, to_warehouse,
+	item_code)``, with :data:`PENDING_IN_TRANSIT` / :data:`PENDING_UNASSIGNED`
+	for a side that holds or is owed nothing.  A failed read degrades to
 	"nothing pending" rather than hiding the whole screen.
 	"""
 	warehouses = sorted({str(w) for w in warehouses if w})
@@ -581,34 +586,11 @@ def _resolve_pending_moves(
 	senders = sorted(set(warehouses) | ({str(source)} if source else set()))
 
 	try:
-		rows = frappe.db.sql(
-			"""
-            SELECT IF(IFNULL(h.transit_entry, '') = '', h.from_warehouse, %(in_transit)s)
-                       AS from_warehouse,
-                   h.to_warehouse AS to_warehouse,
-                   i.item_code AS item_code,
-                   SUM(GREATEST(
-                       IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
-                       - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0),
-                       0
-                   )) AS qty
-            FROM `tabJarz Stock Handover` h
-            JOIN `tabJarz Stock Handover Item` i
-              ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
-            WHERE h.status = 'Pending'
-              AND h.from_warehouse IN %(senders)s
-              AND h.to_warehouse IN %(warehouses)s
-              AND i.item_code IN %(codes)s
-            GROUP BY 1, h.to_warehouse, i.item_code
-            """,
-			{
-				"senders": senders,
-				"warehouses": warehouses,
-				"codes": item_codes,
-				"in_transit": PENDING_IN_TRANSIT,
-			},
-			as_dict=True,
-		)
+		# Imported here: the service imports ``api.transfer``, which is fine,
+		# but keeping the endpoint module importable without it is cheaper.
+		from jarz_pos.services import stock_handover as handover_service
+
+		promises = handover_service.pending_promises(senders, warehouses, item_codes)
 	except Exception:
 		_log_failure(
 			"JARZ Replenishment - pending handover read failed",
@@ -616,12 +598,15 @@ def _resolve_pending_moves(
 		)
 		return {}
 
-	return {
-		(str(row["from_warehouse"]), str(row["to_warehouse"]), str(row["item_code"])): plan.to_float(
-			row.get("qty"), 0.0
+	out: dict[tuple[str, str, str], float] = {}
+	for promise in promises or []:
+		key = (
+			str(promise.get("from") or PENDING_IN_TRANSIT),
+			str(promise.get("to") or PENDING_UNASSIGNED),
+			str(promise.get("item_code")),
 		)
-		for row in rows or []
-	}
+		out[key] = out.get(key, 0.0) + plan.to_float(promise.get("qty"), 0.0)
+	return out
 
 
 # ── Production round resolvers ──────────────────────────────────────────

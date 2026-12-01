@@ -188,6 +188,39 @@ class TestFillToEqualCover(unittest.TestCase):
 		self.assertEqual([3, 3, 4], sorted(first.values()))
 
 
+class TestPlanningRates(unittest.TestCase):
+	def test_real_rates_are_kept_where_a_branch_sells(self):
+		self.assertEqual({"a": 2.0, "b": 1.0}, plan.planning_rates({"a": 2, "b": 1}))
+
+	def test_a_branch_with_no_history_is_planned_on_a_quarter_of_the_average_seller(self):
+		# A new shop, or one that has not stocked the jar: not starved to zero.
+		self.assertEqual({"a": 4.0, "b": 2.0, "new": 0.75}, plan.planning_rates({"a": 4, "b": 2, "new": 0}))
+
+	def test_one_early_sale_does_not_pull_a_whole_batch(self):
+		# A new flavour sold once at one shop: levelled by count, not 60 to one.
+		self.assertEqual({"a": 1.0, "b": 1.0, "c": 1.0}, plan.planning_rates({"a": 0.018, "b": 0, "c": 0}))
+
+	def test_a_new_shop_is_not_drained_by_moves(self):
+		# Opening stock at a shop with no sales history stays there: it keeps
+		# its planned share instead of reading as infinite days of cover.
+		payload = plan.build_plan(
+			generated_on="",
+			company="Jarz",
+			source_warehouse="Finished Goods - J",
+			cover_days=14,
+			sales_days=14,
+			items=[{"item_code": "X", "item_name": "X", "item_group": "Large"}],
+			branches=[{"warehouse": "Old - J", "branch": "Old"}, {"warehouse": "New - J", "branch": "New"}],
+			source_available={"X": 0},
+			on_hand={("Old - J", "X"): 10, ("New - J", "X"): 12},
+			sold={("Old - J", "X"): 28},  # 2/day; New has sold nothing yet
+		)
+		# Level 22 / 2.5 = 8.8 days: Old needs 7.6, New keeps 4.4 -> 7 move,
+		# never all 12.
+		moves = [m["qty"] for m in payload["branch_moves"]]
+		self.assertEqual([7], moves)
+
+
 class TestPosProfileDecidesTheBranches(unittest.TestCase):
 	"""An enabled POS Profile's warehouse IS a branch, whatever it is called.
 
@@ -422,12 +455,16 @@ class TestBuildPlan(unittest.TestCase):
 		payload = self._plan()
 		nasr = self._row(payload, "Nasr city - J", "CHOC-L")
 		dokki = self._row(payload, "Dokki - J", "CHOC-L")
-		# 200 wanted, 100 in the factory.  Nasr (0 jars, 10/day) and Dokki (10
-		# jars, 5/day) both end on ~7.3 days: 73 + 27, the whole factory.
-		self.assertEqual((140, 73, 67), (nasr["suggested_qty"], nasr["send_now"], nasr["short_by"]))
-		self.assertEqual((60, 27, 33), (dokki["suggested_qty"], dokki["send_now"], dokki["short_by"]))
+		# 200 wanted, 100 in the factory.  Nasr (0 jars, 10/day), Dokki (10
+		# jars, 5/day) and 6th of October (5 jars, never sold it: planned on a
+		# quarter of the average seller, 1.875/day) all end on ~6.8 days:
+		# 68 + 24 + 8, the whole factory.
+		self.assertEqual((140, 68, 72), (nasr["suggested_qty"], nasr["send_now"], nasr["short_by"]))
+		self.assertEqual((60, 24, 36), (dokki["suggested_qty"], dokki["send_now"], dokki["short_by"]))
+		october = self._row(payload, "6th of october - J", "CHOC-L")
+		self.assertEqual((0, 8, 0), (october["suggested_qty"], october["send_now"], october["short_by"]))
 		self.assertEqual(100.0, nasr["available_at_source"])
-		self.assertEqual(100, sum(row["send_now"] for row in [nasr, dokki]))
+		self.assertEqual(100, sum(row["send_now"] for row in [nasr, dokki, october]))
 
 	def test_a_jar_the_factory_has_none_of_is_still_asked_for(self):
 		row = self._row(self._plan(), "Nasr city - J", "TIRA-M")
@@ -438,7 +475,7 @@ class TestBuildPlan(unittest.TestCase):
 		self.assertEqual(0, row["send_now"])
 		self.assertEqual(28, row["short_by"])
 
-	def test_a_branch_with_no_sales_history_asks_for_nothing(self):
+	def test_a_branch_with_no_sales_history_asks_for_nothing_but_gets_a_share(self):
 		payload = self._plan()
 		october = [b for b in payload["branches"] if b["warehouse"] == "6th of october - J"][0]
 		self.assertEqual("6th of october", october["branch"])
@@ -446,7 +483,8 @@ class TestBuildPlan(unittest.TestCase):
 			{
 				"items_below_cover": 0,
 				"total_suggested": 0.0,
-				"total_send_now": 0.0,
+				# Asks for nothing, but the factory is emptied: it gets a share.
+				"total_send_now": 8.0,
 				"negative_bins": 0,
 			},
 			october["summary"],
@@ -467,7 +505,7 @@ class TestBuildPlan(unittest.TestCase):
 			{
 				"items_below_cover": 2,  # both jars
 				"total_suggested": 168.0,  # 140 + 28
-				"total_send_now": 73.0,  # only the chocolate exists
+				"total_send_now": 68.0,  # only the chocolate exists
 				"negative_bins": 1,
 			},
 			nasr["summary"],
@@ -479,7 +517,7 @@ class TestBuildPlan(unittest.TestCase):
 		self.assertEqual(3, summary["items_below_cover"])
 		self.assertEqual(228.0, summary["total_suggested"])  # 140 + 28 + 60
 		self.assertEqual(100.0, summary["total_send_now"])
-		self.assertEqual(128.0, summary["total_short_by"])
+		self.assertEqual(136.0, summary["total_short_by"])  # 72 + 36 + 28
 		self.assertEqual(1, summary["negative_bins"])
 
 	def test_rows_are_ordered_by_what_to_send_first(self):
@@ -578,7 +616,9 @@ class TestBranchMoves(unittest.TestCase):
 		{"warehouse": "6th of october - J", "branch": "6th of october"},
 	]
 
-	def _plan(self, *, factory, on_hand, sold, pending=None, cover_days=14, sales_days=14):
+	def _plan(self, *, factory, on_hand, sold, pending=None, cover_days=14, sales_days=14, branches=None):
+		# Two shops unless a test needs the third: a shop with no history of the
+		# jar is planned a share of the factory's jars, which is its own test.
 		return plan.build_plan(
 			generated_on="2026-11-08 09:00:00",
 			company="Jarz",
@@ -586,7 +626,7 @@ class TestBranchMoves(unittest.TestCase):
 			cover_days=cover_days,
 			sales_days=sales_days,
 			items=self.ITEMS,
-			branches=self.BRANCHES,
+			branches=branches or self.BRANCHES[:2],
 			source_available={"LOTUS-L": factory},
 			on_hand=on_hand,
 			sold=sold,
@@ -641,6 +681,7 @@ class TestBranchMoves(unittest.TestCase):
 			factory=0,
 			cover_days=21,
 			sales_days=100,
+			branches=self.BRANCHES,
 			on_hand={
 				("6th of october - J", "LOTUS-L"): 15,
 				("Dokki - J", "LOTUS-L"): 22,
@@ -716,6 +757,7 @@ class TestBranchMoves(unittest.TestCase):
 	def test_the_biggest_shortfall_is_served_first_from_one_donor(self):
 		payload = self._plan(
 			factory=0,
+			branches=self.BRANCHES,
 			on_hand={
 				("Nasr city - J", "LOTUS-L"): 0,
 				("6th of october - J", "LOTUS-L"): 0,
@@ -724,11 +766,12 @@ class TestBranchMoves(unittest.TestCase):
 			sold={
 				("Nasr city - J", "LOTUS-L"): 14,  # 1/day
 				("6th of october - J", "LOTUS-L"): 7,  # 0.5/day
-				# Dokki never sold it: every jar is spare.
+				# Dokki never sold it: planned on a quarter of the average
+				# seller (0.19/day), it keeps ~12 days' worth -- 4 jars.
 			},
 		)
 		moves = [(m["to_warehouse"], m["qty"]) for m in payload["branch_moves"]]
-		self.assertEqual([("Nasr city - J", 13), ("6th of october - J", 6)], moves)
+		self.assertEqual([("Nasr city - J", 11), ("6th of october - J", 5)], moves)
 
 	def test_a_giver_never_gives_jars_still_on_their_way_to_it(self):
 		# Dokki holds 0 but has 30 coming from the factory: nothing to give.

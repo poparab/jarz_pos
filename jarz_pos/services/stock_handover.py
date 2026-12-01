@@ -1190,47 +1190,121 @@ def _insert_handover(
 	return doc
 
 
-def factory_free_stock(factory: str, item_codes: Iterable[str]) -> dict[str, float]:
-	"""Jars the factory can still promise, per item: Bin less pending sends.
+def pending_promises(
+	senders: Iterable[str],
+	receivers: Iterable[str],
+	item_codes: Iterable[str],
+	for_update: bool = False,
+) -> list[dict[str, Any]]:
+	"""Every pending handover line, read as "who still holds it, who is owed it".
 
-	A pending handover moves no stock until the branch confirms it, so the Bin
-	still counts jars already promised to another branch. A send already posted
-	into transit has left the Bin and is not taken off again.
+	Returns ``{"from", "to", "item_code", "qty"}`` rows, ``qty`` being what is
+	left on the line (``qty - matched - written off - returned``). ``from`` is
+	the warehouse whose Bin still holds the jars, or ``None`` when they already
+	left it; ``to`` is the branch they are owed to, or ``None`` when nobody is
+	named yet. The shapes, from the transit model in this module's docstring:
+
+	* a handover declared by the sending side (a manager's ``submit_transfer``,
+	  a branch-to-branch send): the jars are still in the sender's Bin and move
+	  on confirmation -- ``from`` and ``to`` both set;
+	* a transit send (Dispatch with ``transit_entry``): already posted into
+	  transit, no destination -- skipped, it holds nobody's Bin and owes nobody;
+	* a legacy (v2) Dispatch without a transit entry: still in the sender's
+	  Bin, no destination yet -- ``to`` is ``None``;
+	* a receipt ("I received", declared by the receiving side): owed to the
+	  receiver. It holds the named sender's Bin only when that sender has no
+	  open Dispatch at all; otherwise the jars are counted on the Dispatch (or
+	  are in transit), and counting them again would take them off twice.
+
+	``for_update`` locks the lines read, so a request that acts on the answer
+	sees every handover another request committed before it got the lock.
 	"""
+	senders = sorted({str(w) for w in senders or [] if w})
+	receivers = sorted({str(w) for w in receivers or [] if w})
 	codes = sorted({str(c) for c in item_codes or [] if c})
-	if not factory or not codes:
-		return {}
-	bins = frappe.get_all(
-		"Bin",
-		filters={"warehouse": factory, "item_code": ["in", codes]},
-		fields=["item_code", "actual_qty"],
-	)
-	free = {code: 0.0 for code in codes}
-	for row in bins:
-		free[str(_g(row, "item_code"))] = flt(_g(row, "actual_qty"))
-	pending = frappe.db.sql(
-		"""
-		SELECT i.item_code AS item_code,
-		       SUM(GREATEST(
-		           IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
-		           - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0),
-		           0
-		       )) AS qty
+	if not codes or not (senders or receivers):
+		return []
+	where_side = []
+	params: dict[str, Any] = {"status": STATUS_PENDING, "codes": codes}
+	if senders:
+		where_side.append("h.from_warehouse IN %(senders)s")
+		params["senders"] = senders
+	if receivers:
+		where_side.append("h.to_warehouse IN %(receivers)s")
+		params["receivers"] = receivers
+	rows = frappe.db.sql(
+		f"""
+		SELECT h.name AS name, h.kind AS kind, h.declared_side AS declared_side,
+		       h.from_warehouse AS from_warehouse, h.to_warehouse AS to_warehouse,
+		       IFNULL(h.transit_entry, '') AS transit_entry,
+		       i.item_code AS item_code,
+		       IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
+		           - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0) AS remaining
 		FROM `tabJarz Stock Handover` h
 		JOIN `tabJarz Stock Handover Item` i
 		  ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
 		WHERE h.status = %(status)s
-		  AND h.from_warehouse = %(factory)s
-		  AND IFNULL(h.transit_entry, '') = ''
+		  AND ({" OR ".join(where_side)})
 		  AND i.item_code IN %(codes)s
-		GROUP BY i.item_code
+		ORDER BY h.name, i.name
+		{"FOR UPDATE" if for_update else ""}
 		""",
-		{"status": STATUS_PENDING, "factory": factory, "codes": codes},
+		params,
 		as_dict=True,
 	)
-	for row in pending or []:
-		code = str(_g(row, "item_code"))
-		free[code] = free.get(code, 0.0) - flt(_g(row, "qty"))
+	dispatch_senders = {
+		str(_g(r, "from_warehouse")) for r in rows or [] if _g(r, "kind") == DOC_KIND_DISPATCH and _g(r, "from_warehouse")
+	}
+	out: list[dict[str, Any]] = []
+	for r in rows or []:
+		qty = max(0.0, flt(_g(r, "remaining")))
+		if qty <= _QTY_EPS:
+			continue
+		sender = str(_g(r, "from_warehouse") or "") or None
+		receiver = str(_g(r, "to_warehouse") or "") or None
+		if _g(r, "kind") == DOC_KIND_DISPATCH:
+			if _g(r, "transit_entry"):
+				continue
+			receiver = None
+		elif _g(r, "declared_side") == SIDE_TO and (not sender or sender in dispatch_senders):
+			sender = None
+		out.append({"from": sender, "to": receiver, "item_code": str(_g(r, "item_code")), "qty": qty})
+	return out
+
+
+def factory_free_stock(factory: str, item_codes: Iterable[str], for_update: bool = False) -> dict[str, float]:
+	"""Jars the factory can still promise, per item: Bin less pending promises.
+
+	A pending handover moves no stock until the branch confirms it, so the Bin
+	still counts jars already promised to another branch (see
+	:func:`pending_promises` for which handovers hold the factory's Bin).
+
+	``for_update`` takes the factory's Bin rows (in item order) and the pending
+	lines as locking reads. Two managers sending the factory's last 20 jars to
+	two branches at the same moment would otherwise each read "20 free" from
+	their own snapshot; with the lock the second waits for the first to commit
+	and then sees its handover.
+	"""
+	codes = sorted({str(c) for c in item_codes or [] if c})
+	if not factory or not codes:
+		return {}
+	bins = frappe.db.sql(
+		f"""
+		SELECT item_code, actual_qty FROM `tabBin`
+		WHERE warehouse = %(factory)s AND item_code IN %(codes)s
+		ORDER BY item_code
+		{"FOR UPDATE" if for_update else ""}
+		""",
+		{"factory": factory, "codes": codes},
+		as_dict=True,
+	)
+	free = {code: 0.0 for code in codes}
+	for row in bins or []:
+		free[str(_g(row, "item_code"))] = flt(_g(row, "actual_qty"))
+	for promise in pending_promises([factory], [], codes, for_update=for_update):
+		if promise["from"] == factory:
+			code = promise["item_code"]
+			free[code] = free.get(code, 0.0) - promise["qty"]
 	return free
 
 
@@ -1256,7 +1330,7 @@ def factory_send_shortage(
 	wanted = _normalize_lines(list(lines or []))
 	if not wanted:
 		return None
-	free = factory_free_stock(source_warehouse, wanted.keys())
+	free = factory_free_stock(source_warehouse, wanted.keys(), for_update=True)
 	meta = _item_meta(wanted.keys())
 	parts: list[str] = []
 	for code in sorted(wanted):

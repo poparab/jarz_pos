@@ -211,6 +211,37 @@ MIN_MOVE_JARS = 3
 MIN_MOVE_GAP_DAYS = 2
 
 
+#: Below this many jars a day across every branch, a jar's sales history is too
+#: thin to steer by (a new flavour sold twice in eight weeks): its jars are
+#: levelled by count instead, so one early sale does not pull the whole batch
+#: to one shop.
+MIN_HISTORY_RATE = 0.2
+
+#: A branch with no sales of a jar the other branches do sell is planned as if
+#: it sold this share of the average selling branch.  Without it a branch with
+#: no history -- a new shop, a jar it has not stocked yet -- would get none of
+#: the factory's jars and have every jar on its shelf suggested away.
+NO_HISTORY_RATE_SHARE = 0.25
+
+
+def planning_rates(rates: Mapping[str, Any]) -> dict[str, float]:
+	"""The jars/day each branch is planned on, from its real sales rate.
+
+	The real rate where a branch sells the jar; :data:`NO_HISTORY_RATE_SHARE` of
+	the average seller where it does not; and 1 for every branch when the jar
+	has under :data:`MIN_HISTORY_RATE` of sales across all of them (level by
+	count).  Only the plan uses these: the screen still shows the real rate.
+	"""
+	clean = {str(k): max(0.0, to_float(v, 0.0)) for k, v in (rates or {}).items()}
+	if not clean:
+		return {}
+	if sum(clean.values()) < MIN_HISTORY_RATE - QTY_EPSILON:
+		return {key: 1.0 for key in clean}
+	sellers = [rate for rate in clean.values() if rate > QTY_EPSILON]
+	floor = NO_HISTORY_RATE_SHARE * (sum(sellers) / len(sellers))
+	return {key: max(rate, floor) for key, rate in clean.items()}
+
+
 def fill_to_equal_cover(
 	entries: Mapping[str, Mapping[str, Any]],
 	available: Any,
@@ -505,10 +536,10 @@ def apply_allocation(
 
 	for code in item_codes:
 		available = countable(source_available.get(code))
+		present = {warehouse: rows[code] for warehouse, rows in rows_by_warehouse.items() if code in rows}
+		rates = planning_rates({warehouse: row["sells_per_day"] for warehouse, row in present.items()})
 		entries = {
-			warehouse: {"stock": level_stock(rows[code]), "rate": rows[code]["sells_per_day"]}
-			for warehouse, rows in rows_by_warehouse.items()
-			if code in rows
+			warehouse: {"stock": level_stock(row), "rate": rates[warehouse]} for warehouse, row in present.items()
 		}
 		granted = fill_to_equal_cover(entries, available)
 		for warehouse, rows in rows_by_warehouse.items():
@@ -556,20 +587,26 @@ def plan_branch_moves(
 	for code in item_codes:
 		present = {warehouse: rows[code] for warehouse, rows in rows_by_warehouse.items() if code in rows}
 		after: dict[str, float] = {}
-		rate: dict[str, float] = {}
+		real_rate: dict[str, float] = {}
 		for warehouse, row in present.items():
 			row["spare_qty"] = 0
 			after[warehouse] = level_stock(row) + int(row.get("send_now") or 0)
-			rate[warehouse] = max(0.0, to_float(row.get("sells_per_day"), 0.0))
+			real_rate[warehouse] = max(0.0, to_float(row.get("sells_per_day"), 0.0))
+		rate = planning_rates(real_rate)
+		# A shop that neither sells the jar nor holds any takes no part in
+		# levelling between shops: nobody would deliver its share, so counting
+		# it would only lower everyone else's level.
+		levelled = [w for w in present if real_rate[w] > QTY_EPSILON or after[w] > QTY_EPSILON]
 
-		total_rate = sum(rate.values())
-		total_stock = sum(max(0.0, qty) for qty in after.values())
+		total_rate = sum(rate[w] for w in levelled)
+		total_stock = sum(max(0.0, after[w]) for w in levelled)
 		if total_rate > QTY_EPSILON and total_stock > QTY_EPSILON:
 			level = total_stock / total_rate
 			days = {w: (after[w] / rate[w]) if rate[w] > QTY_EPSILON else math.inf for w in present}
 
 			capacity: dict[str, int] = {}
-			for warehouse, row in present.items():
+			for warehouse in levelled:
+				row = present[warehouse]
 				surplus = after[warehouse] - rate[warehouse] * level
 				give = min(int(math.floor(surplus + QTY_EPSILON)), whole_jars(physical_free(row)))
 				if give > 0:
@@ -577,8 +614,11 @@ def plan_branch_moves(
 					row["spare_qty"] = give
 
 			need: dict[str, int] = {}
-			for warehouse, row in present.items():
-				if rate[warehouse] <= QTY_EPSILON:
+			for warehouse in levelled:
+				row = present[warehouse]
+				# Only a shop that really sells the jar is topped up from
+				# another shop; one with no history is fed by the factory.
+				if real_rate[warehouse] <= QTY_EPSILON:
 					continue
 				if days[warehouse] >= int(row.get("target_days") or 0) - QTY_EPSILON:
 					continue
@@ -599,6 +639,9 @@ def plan_branch_moves(
 					need[to_wh] -= give
 					after[from_wh] -= give
 					after[to_wh] += give
+					# The gap guard is checked on the shelves as they now are.
+					for moved in (from_wh, to_wh):
+						days[moved] = after[moved] / rate[moved] if rate[moved] > QTY_EPSILON else math.inf
 					to_row = present[to_wh]
 					line = {
 						"item_code": code,
@@ -617,7 +660,7 @@ def plan_branch_moves(
 					moves.append(line)
 
 		for warehouse, row in present.items():
-			row["cover_after_days"] = days_of_cover(on_hand=after[warehouse], rate=rate[warehouse])
+			row["cover_after_days"] = days_of_cover(on_hand=after[warehouse], rate=real_rate[warehouse])
 	return moves
 
 
@@ -634,21 +677,22 @@ def summarise(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 def split_pending(
 	pending: Mapping[tuple[str, str, str], Any] | None,
 	source_warehouse: Any,
-) -> tuple[dict[str, int], dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+) -> tuple[dict[str, float], dict[tuple[str, str], float], dict[tuple[str, str], float]]:
 	"""Pending handovers -> (factory out per item, branch out, branch in).
 
 	``pending`` is keyed ``(from_warehouse, to_warehouse, item_code)``.  Jars on
 	a pending handover are still in the giver's Bin but already promised, so
 	they come off the giver (the factory's free pile, or a shop's spare) and
-	onto the receiver's ``incoming``.
+	onto the receiver's ``incoming``.  Kept exact (not whole jars) so the
+	board's free figure is the one ``submit_transfer`` checks against.
 	"""
 	source = str(source_warehouse or "").strip()
-	factory_out: dict[str, int] = {}
-	branch_out: dict[tuple[str, str], int] = {}
-	branch_in: dict[tuple[str, str], int] = {}
+	factory_out: dict[str, float] = {}
+	branch_out: dict[tuple[str, str], float] = {}
+	branch_in: dict[tuple[str, str], float] = {}
 	for (from_wh, to_wh, code), qty in (pending or {}).items():
-		jars = whole_jars(qty)
-		if jars <= 0:
+		jars = countable(qty)
+		if jars <= QTY_EPSILON:
 			continue
 		if source and from_wh == source:
 			factory_out[code] = factory_out.get(code, 0) + jars
