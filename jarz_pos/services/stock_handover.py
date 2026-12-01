@@ -1242,7 +1242,10 @@ def pending_promises(
 
 	The Dispatch cover is read for each receipt's sender and item whatever else
 	the caller asked about, so the answer for a jar never depends on which
-	other jars were in the request.
+	other jars were in the request. Cover goes to the sender's named receipts
+	in name order; an unsourced receipt names nobody and cannot take it, so
+	while one is open the free stock can read high until a manager matches it
+	on the transit board.
 
 	``for_update`` locks the lines read, so a request that acts on the answer
 	sees every handover another request committed before it got the lock.
@@ -1327,6 +1330,10 @@ def factory_free_stock(factory: str, item_codes: Iterable[str], for_update: bool
 		return {}
 	if for_update:
 		frappe.db.sql("SELECT name FROM `tabWarehouse` WHERE name = %s FOR UPDATE", (factory,))
+		# Then the factory's Dispatches in name order, before any other
+		# handover row: the scan below locks rows in index order, kinds mixed,
+		# and a branch confirming holds the Dispatches first (_lock_with_group).
+		_lock_dispatches(factory)
 	promises = pending_promises([factory], [], codes, for_update=for_update)
 	bins = frappe.db.sql(
 		f"""

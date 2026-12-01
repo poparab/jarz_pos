@@ -2115,13 +2115,14 @@ class TestFactorySendShortage(unittest.TestCase):
 
 		with (
 			patch.object(svc.frappe.db, "sql", side_effect=sql_logged),
+			patch.object(svc, "_lock_dispatches", side_effect=lambda src: order.append("dispatches") or []),
 			patch.object(svc, "pending_promises", side_effect=promises_read) as read,
 		):
 			free = svc.factory_free_stock(FACTORY, ["MOLTEN-L", "LOTUS-L"], for_update=True)
 		self.assertEqual({"MOLTEN-L": 18.0, "LOTUS-L": 0.0}, free)
-		# House lock order: the factory's own row, then handovers, Bin last --
-		# the order every confirm path takes, so no deadlock cycle.
-		self.assertEqual(["Warehouse", "handovers", "Bin"], order)
+		# House lock order: the factory's own row, its Dispatches, the other
+		# handovers, Bin last -- the order every confirm path takes.
+		self.assertEqual(["Warehouse", "dispatches", "handovers", "Bin"], order)
 		self.assertTrue(all("FOR UPDATE" in q for q in calls))
 		self.assertTrue(read.call_args.kwargs["for_update"])
 
