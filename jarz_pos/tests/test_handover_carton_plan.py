@@ -39,6 +39,7 @@ def _send(plan, branch=True, direct=0):
 		patch.object(transfer_api, "_record_transfer_claim"),
 		patch.object(transfer_api, "can_post_direct", return_value=True),
 		patch.object(svc, "touches_branch", return_value=branch),
+		patch.object(svc, "factory_send_shortage", return_value=None),
 		patch.object(svc, "create_manager_handover", return_value="HND-1") as create,
 		patch.object(transfer_api, "_build_material_transfer"),
 		patch.object(transfer_api, "_insert_and_submit_stock_entry"),

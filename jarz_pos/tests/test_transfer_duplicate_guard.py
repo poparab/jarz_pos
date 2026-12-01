@@ -83,6 +83,7 @@ class TestTransferDuplicateGuard(unittest.TestCase):
 	def test_pending_handover_is_guarded(self):
 		with (
 			patch.object(svc, "touches_branch", return_value=True),
+			patch.object(svc, "factory_send_shortage", return_value=None),
 			patch.object(svc, "create_manager_handover", return_value="HND-TEST-1") as create,
 		):
 			self.assertEqual(self._send()["handover"], "HND-TEST-1")

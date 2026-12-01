@@ -455,7 +455,7 @@ def get_branch_replenishment(
 	sold = _resolve_sales(branch_warehouses, item_codes, sales_days)
 
 	source_available = {code: stock.get((source, code), 0.0) for code in item_codes}
-	pending_moves = _resolve_pending_moves(branch_warehouses, item_codes)
+	pending_moves = _resolve_pending_moves(branch_warehouses, item_codes, source=source)
 	reserved = _resolve_reserved(branch_warehouses, item_codes)
 
 	return plan.build_plan(
@@ -549,14 +549,28 @@ def _resolve_reserved(
 	}
 
 
+#: Stands in for the sender of a pending handover whose stock was already
+#: posted into transit at declaration: those jars have left the sender's Bin,
+#: so they must not come off its free stock again, but they are still on their
+#: way to the branch.
+PENDING_IN_TRANSIT = "__in_transit__"
+
+
 def _resolve_pending_moves(
 	warehouses: Sequence[str],
 	item_codes: Sequence[str],
+	source: str | None = None,
 ) -> dict[tuple[str, str, str], float]:
-	"""ONE query: jars already requested branch-to-branch and not yet confirmed.
+	"""ONE query: jars already requested into a branch and not yet confirmed.
 
 	A pending Jarz Stock Handover moves no stock, so the Bins alone would keep
-	suggesting a move that has already been asked for.  Keyed
+	suggesting a move that has already been asked for.  Covers branch-to-branch
+	handovers and, when ``source`` is given, the factory's own sends: until a
+	branch confirms (Dokki took ten hours on 2026-11-30) those jars still sit in
+	the factory Bin, and without this the board offered them again.  Only what
+	is still to arrive counts (``qty`` less matched / written off / returned),
+	and a send already posted into transit is keyed to
+	:data:`PENDING_IN_TRANSIT` instead of its sender.  Keyed
 	``(from_warehouse, to_warehouse, item_code)``.  A failed read degrades to
 	"nothing pending" rather than hiding the whole screen.
 	"""
@@ -564,24 +578,35 @@ def _resolve_pending_moves(
 	item_codes = sorted({str(c) for c in item_codes if c})
 	if not warehouses or not item_codes:
 		return {}
+	senders = sorted(set(warehouses) | ({str(source)} if source else set()))
 
 	try:
 		rows = frappe.db.sql(
 			"""
-            SELECT h.from_warehouse AS from_warehouse,
+            SELECT IF(IFNULL(h.transit_entry, '') = '', h.from_warehouse, %(in_transit)s)
+                       AS from_warehouse,
                    h.to_warehouse AS to_warehouse,
                    i.item_code AS item_code,
-                   SUM(i.qty) AS qty
+                   SUM(GREATEST(
+                       IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
+                       - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0),
+                       0
+                   )) AS qty
             FROM `tabJarz Stock Handover` h
             JOIN `tabJarz Stock Handover Item` i
               ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
             WHERE h.status = 'Pending'
-              AND h.from_warehouse IN %(warehouses)s
+              AND h.from_warehouse IN %(senders)s
               AND h.to_warehouse IN %(warehouses)s
               AND i.item_code IN %(codes)s
-            GROUP BY h.from_warehouse, h.to_warehouse, i.item_code
+            GROUP BY 1, h.to_warehouse, i.item_code
             """,
-			{"warehouses": warehouses, "codes": item_codes},
+			{
+				"senders": senders,
+				"warehouses": warehouses,
+				"codes": item_codes,
+				"in_transit": PENDING_IN_TRANSIT,
+			},
 			as_dict=True,
 		)
 	except Exception:

@@ -1891,6 +1891,28 @@ class TestSubmitTransferRouting(unittest.TestCase):
 		claim = patch.object(transfer_api, "_claim_transfer", return_value=None)
 		claim.start()
 		self.addCleanup(claim.stop)
+		# The factory over-send check reads real Bins; routing is not about it.
+		enough = patch.object(svc, "factory_send_shortage", return_value=None)
+		enough.start()
+		self.addCleanup(enough.stop)
+
+	def test_a_factory_send_above_its_free_stock_is_refused(self):
+		with (
+			patch.object(transfer_api, "_ensure_transfer_access"),
+			patch.object(svc, "touches_branch", return_value=True),
+			patch.object(svc, "factory_send_shortage", return_value="The factory does not have enough"),
+			patch.object(svc, "create_manager_handover") as create,
+			patch.object(transfer_api, "_insert_and_submit_stock_entry") as post,
+		):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				transfer_api.submit_transfer(
+					source_warehouse=FACTORY,
+					target_warehouse=DOKKI,
+					lines=[{"item_code": "JAR-L", "qty": 16}],
+				)
+		self.assertIn("does not have enough", str(ctx.exception))
+		create.assert_not_called()
+		post.assert_not_called()
 
 	def test_transfer_touching_a_branch_becomes_a_pending_handover(self):
 		with (
@@ -2006,6 +2028,64 @@ class TestSubmitTransferRouting(unittest.TestCase):
 			self.assertFalse(svc.touches_branch(ZAMALEK, "Stores - J"))
 			self.assertFalse(svc.touches_branch("Waste - J", DOKKI))
 			self.assertFalse(svc.touches_branch("Stores - J", "Waste - J"))
+
+
+
+class TestFactorySendShortage(unittest.TestCase):
+	"""The factory never promises jars it does not have (2026-11-30: Molten Large -16)."""
+
+	def _check(self, lines, free, source=FACTORY, target=DOKKI):
+		with (
+			patch.object(svc, "_doctype_ready", return_value=True),
+			patch.object(svc, "_load_sides", return_value=_sides()),
+			patch.object(svc, "factory_free_stock", return_value=free) as read,
+			patch.object(svc, "_item_meta", return_value={"MOLTEN-L": {"item_name": "Molten Large"}}),
+		):
+			return svc.factory_send_shortage(source, target, lines), read
+
+	def test_a_send_within_free_stock_passes(self):
+		message, _read = self._check([{"item_code": "MOLTEN-L", "qty": 16}], {"MOLTEN-L": 16.0})
+		self.assertIsNone(message)
+
+	def test_a_send_above_free_stock_names_the_jar_and_the_numbers(self):
+		message, _read = self._check([{"item_code": "MOLTEN-L", "qty": 16}], {"MOLTEN-L": 0.0})
+		self.assertIn("Molten Large: 16 to send, 0 free", message)
+
+	def test_a_negative_factory_bin_reads_as_nothing_free(self):
+		message, _read = self._check([{"item_code": "MOLTEN-L", "qty": 1}], {"MOLTEN-L": -16.0})
+		self.assertIn("1 to send, 0 free", message)
+
+	def test_repeated_lines_are_summed_before_the_check(self):
+		lines = [{"item_code": "MOLTEN-L", "qty": 10}, {"item_code": "MOLTEN-L", "qty": 10}]
+		message, _read = self._check(lines, {"MOLTEN-L": 15.0})
+		self.assertIn("20 to send, 15 free", message)
+
+	def test_only_the_factory_to_branch_send_is_checked(self):
+		# A shop lending to a shop is never blocked: branch Bins go negative
+		# routinely while their sales are not yet booked.
+		message, read = self._check(
+			[{"item_code": "MOLTEN-L", "qty": 99}], {"MOLTEN-L": 0.0}, source=ZAMALEK, target=DOKKI
+		)
+		self.assertIsNone(message)
+		read.assert_not_called()
+
+	def test_nothing_is_checked_before_migrate(self):
+		with (
+			patch.object(svc, "_doctype_ready", return_value=False),
+			patch.object(svc, "factory_free_stock") as read,
+		):
+			self.assertIsNone(svc.factory_send_shortage(FACTORY, DOKKI, [{"item_code": "X", "qty": 1}]))
+		read.assert_not_called()
+
+	def test_free_stock_is_the_bin_less_pending_sends(self):
+		with (
+			patch.object(
+				svc.frappe, "get_all", return_value=[{"item_code": "MOLTEN-L", "actual_qty": 30.0}]
+			),
+			patch.object(svc.frappe.db, "sql", return_value=[{"item_code": "MOLTEN-L", "qty": 12.0}]),
+		):
+			free = svc.factory_free_stock(FACTORY, ["MOLTEN-L", "LOTUS-L"])
+		self.assertEqual({"MOLTEN-L": 18.0, "LOTUS-L": 0.0}, free)
 
 
 if __name__ == "__main__":

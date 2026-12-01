@@ -26,16 +26,20 @@ already shipped somewhere else:
   never demand: subtracting it would add a phantom hole on top of real sales
   and ship 55 jars nobody asked for.  It is floored to zero for the arithmetic
   and reported separately as ``stock_is_negative`` so somebody counts the shelf.
-* **The factory cannot send what it does not have.**  ``send_now`` is capped by
-  what is actually in the factory store and the remainder is stated as
-  ``short_by`` rather than quietly dropped — an unstated shortfall is how a
-  branch waits all day for jars that were never coming.
-* **A short supply is split proportionally, never first-come.**  See
-  :func:`allocate_proportionally`.
+* **The factory is always emptied, and it cannot send what it does not
+  have.**  Every free jar in the factory store goes out, even past a branch's
+  cover target (owner, 2026-12-01); a jar the factory does not have is never
+  planned, and what a branch still needs is stated as ``short_by`` rather than
+  quietly dropped.  Jars on a pending handover are already promised and are
+  not free.
+* **Branches end even, by days of cover.**  The factory's jars go to the
+  lowest shop first (:func:`fill_to_equal_cover`), and shop-to-shop moves then
+  level what the factory could not (:func:`plan_branch_moves`).
 """
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
@@ -197,65 +201,65 @@ def suggested_qty(*, rate: Any, cover_days: Any, on_hand: Any) -> int:
 
 # ── Allocation ──────────────────────────────────────────────────────────
 
+#: A shop-to-shop move smaller than this is not worth a trip.  Below it the
+#: plan leaves the two shelves as they are.
+MIN_MOVE_JARS = 3
 
-def allocate_proportionally(
-	demands: Mapping[str, Any],
+#: A move is only suggested between two shops whose cover differs by at least
+#: this many days.  Closer than that, the shops are already even enough and a
+#: van trip would only shuffle jars.
+MIN_MOVE_GAP_DAYS = 2
+
+
+def fill_to_equal_cover(
+	entries: Mapping[str, Mapping[str, Any]],
 	available: Any,
 ) -> dict[str, int]:
-	"""Split a short supply across branches in proportion to what each needs.
+	"""Hand out **every** jar in ``available`` so the branches end up even.
 
-	``demands`` is ``{warehouse: suggested_qty}``; the return is
-	``{warehouse: whole jars to send}``, summing to at most ``available``.
+	``entries`` is ``{warehouse: {"stock": jars it will hold, "rate": jars/day}}``;
+	the return is ``{warehouse: whole jars to send}`` and always sums to exactly
+	``whole_jars(available)``.
 
-	**Why proportional and not first-come.**  The obvious implementation walks
-	the branches in order and gives each one everything it asks for until the
-	pile runs out.  With a fixed branch order that is not a tie-break, it is a
-	policy: Nasr city sells 1,466 jars a month and 6th of october 418, so on
-	every single short day the first branch in the list would be filled and the
-	last one would get nothing — not less, *nothing* — and it would be the same
-	branch tomorrow and the day after.  A shop that is never restocked stops
-	selling, its velocity falls, and next week the arithmetic "proves" it needed
-	even less.  Proportional splitting gives every branch the same fraction of
-	what it asked for, so a shortage is shared instead of being paid entirely by
-	the smallest shop.
+	**The factory is always emptied** (owner, 2026-12-01): a jar left in the
+	factory store is a jar no customer can buy, so the whole pile goes out even
+	when that takes a branch past its cover target.  The 21-day target still
+	decides what a branch *needs* (``suggested_qty`` / ``short_by``); it no
+	longer caps what it is sent.
 
-	Whole jars only, by largest remainder: each branch takes ``floor`` of its
-	exact share and the leftover units go to the largest fractional remainders
-	(ties broken by the bigger demand, then by warehouse name so two calls on
-	the same data agree).  No branch is ever allocated more than it asked for.
+	**Lowest cover first, one jar at a time.**  Each jar goes to the branch with
+	the fewest days of cover at that moment (stock / sales rate).  That is
+	water-filling: the emptiest shop is raised first, then it and the next one
+	rise together, so every branch ends at the same number of days — the
+	proportional split it replaces gave a shop that started high just as big a
+	share as one that started empty (2026-11-30: Lotus Large went 30 / 4 / 2,
+	leaving Nasr City on 8 days and 6th of October on 17).
+
+	A branch that does not sell the jar receives none of it while another
+	branch does.  When **no** branch sells it (a new flavour), the jar counts
+	are levelled instead, so a new jar still reaches every shop.
 	"""
-	wanted: dict[str, int] = {
-		str(key): max(0, int(math.floor(to_float(value, 0.0) + QTY_EPSILON)))
-		for key, value in (demands or {}).items()
-	}
-	if not wanted:
-		return {}
-
+	keys = sorted(str(k) for k in (entries or {}))
+	out = {key: 0 for key in keys}
 	pool = whole_jars(available)
-	total = sum(wanted.values())
-	if pool <= 0 or total <= 0:
-		return {key: 0 for key in wanted}
-	if pool >= total:
-		# Everybody gets exactly what they asked for; nothing to ration.
-		return dict(wanted)
+	if not keys or pool <= 0:
+		return out
 
-	exact = {key: (qty * pool) / total for key, qty in wanted.items()}
-	out = {key: int(math.floor(share)) for key, share in exact.items()}
+	rate = {key: max(0.0, to_float((entries[key] or {}).get("rate"), 0.0)) for key in keys}
+	stock = {key: to_float((entries[key] or {}).get("stock"), 0.0) for key in keys}
+	if sum(rate.values()) <= QTY_EPSILON:
+		rate = {key: 1.0 for key in keys}
 
-	remaining = pool - sum(out.values())
-	# Largest-remainder guarantees ``remaining < len(wanted)``, so one pass
-	# distributes every leftover unit.
-	order = sorted(
-		wanted,
-		key=lambda key: (-(exact[key] - math.floor(exact[key])), -wanted[key], key),
-	)
-	for key in order:
-		if remaining <= 0:
-			break
-		if out[key] < wanted[key]:
-			out[key] += 1
-			remaining -= 1
-
+	heap = [
+		(stock[key] / rate[key], -rate[key], key)
+		for key in keys
+		if rate[key] > QTY_EPSILON
+	]
+	heapq.heapify(heap)
+	for _ in range(pool):
+		_cover, neg_rate, key = heapq.heappop(heap)
+		out[key] += 1
+		heapq.heappush(heap, ((stock[key] + out[key]) / rate[key], neg_rate, key))
 	return out
 
 
@@ -378,29 +382,42 @@ def build_branch_item_row(
 	sales_days: int,
 	cover_days: int,
 	reserved: Any = 0,
+	incoming: Any = 0,
+	outgoing: Any = 0,
 ) -> dict[str, Any]:
-	"""One jar, at one branch: what is there, what sells, what to send.
+	"""One jar, at one branch: what is there, what sells, what it needs.
 
 	``send_now`` / ``short_by`` / ``available_at_source`` are filled in later by
-	:func:`apply_allocation`, because what this branch can actually receive is
-	not knowable until every branch's demand for the same jar is known.
+	:func:`apply_allocation`, because what this branch receives is not knowable
+	until every branch's stock of the same jar is known.
 
 	``on_hand`` is the Bin.  ``reserved`` is the jars already sold on an invoice
 	whose Delivery Note has not posted yet: a POS invoice here never moves stock
 	(``update_stock=0``), the Delivery Note at dispatch does, so until then a sold
 	jar is still in the Bin.  Those jars belong to a customer, not to the shelf,
-	so the row's ``on_hand`` - the "Has" the screen shows and every figure
-	below - is the Bin minus them.  ``shelf_qty`` keeps the raw Bin.
+	so the row's ``on_hand`` - the "Has" the screen shows - is the Bin minus
+	them.  ``shelf_qty`` keeps the raw Bin.
+
+	``incoming`` is the jars already on a pending handover to this branch (from
+	the factory or another shop).  A pending handover moves no stock until the
+	branch confirms it, so without this the branch would be asked for the same
+	jars twice; they count towards what it needs, not towards "Has".
+	``outgoing`` is the mirror image: jars this branch has already been asked
+	to hand to another shop.  They are still on its shelf but no longer its.
 	"""
 	shelf_value = to_float(on_hand, 0.0)
 	reserved_value = max(0.0, to_float(reserved, 0.0))
+	incoming_value = max(0.0, to_float(incoming, 0.0))
+	outgoing_value = max(0.0, to_float(outgoing, 0.0))
 	on_hand_value = shelf_value - reserved_value
 	rate = sells_per_day(qty_sold=qty_sold, sales_days=sales_days)
 	# Same rule as :func:`suggested_qty`, against the free stock: jars already
 	# sold are owed on top of the cover target.  The negative floor applies to
 	# the Bin (a counting error), not to the reservation: a branch holding 3
 	# with 5 sold really is 2 jars short.
-	deficit = to_float(rate, 0.0) * to_float(cover_days, 0.0) - (countable(shelf_value) - reserved_value)
+	deficit = to_float(rate, 0.0) * to_float(cover_days, 0.0) - (
+		countable(shelf_value) - reserved_value + incoming_value - outgoing_value
+	)
 	suggested = 0 if deficit <= QTY_EPSILON else int(math.ceil(deficit - QTY_EPSILON))
 	return {
 		"item_code": str(item.get("item_code") or ""),
@@ -411,6 +428,8 @@ def build_branch_item_row(
 		"on_hand": on_hand_value,
 		"shelf_qty": shelf_value,
 		"reserved_qty": reserved_value,
+		"incoming_qty": incoming_value,
+		"outgoing_qty": outgoing_value,
 		# Reported, never subtracted.  This is the flag that says "go count
 		# this shelf", and it is the only place the raw negative does any work.
 		"stock_is_negative": shelf_value < 0,
@@ -424,7 +443,33 @@ def build_branch_item_row(
 		# Filled by :func:`plan_branch_moves` once the factory's share is known.
 		"spare_qty": 0,
 		"move_in": [],
+		"move_out": [],
+		"cover_after_days": None,
 	}
+
+
+def level_stock(row: Mapping[str, Any]) -> float:
+	"""What the branch will hold once what is already coming arrives.
+
+	Free shelf (negative Bin floored, sold-not-dispatched jars taken off) plus
+	pending handovers in, less pending handovers out.  This is the figure
+	every branch is evened out on.
+	"""
+	return physical_free(row) + max(0.0, to_float(row.get("incoming_qty"), 0.0))
+
+
+def physical_free(row: Mapping[str, Any]) -> float:
+	"""Jars on this shelf now that belong to nobody else.
+
+	The Bin (negative floored) less jars sold and not dispatched, less jars
+	already promised to another shop on a pending handover.  The only stock a
+	branch can give away: jars still on their way to it are not on the shelf.
+	"""
+	return (
+		countable(row.get("shelf_qty"))
+		- max(0.0, to_float(row.get("reserved_qty"), 0.0))
+		- max(0.0, to_float(row.get("outgoing_qty"), 0.0))
+	)
 
 
 def is_worth_showing(row: Mapping[str, Any]) -> bool:
@@ -432,13 +477,16 @@ def is_worth_showing(row: Mapping[str, Any]) -> bool:
 
 	Every jar crossed with every branch is mostly zeroes — an item a branch has
 	never stocked and never sold says nothing and would bury the rows that do.
-	A row survives when it needs stock, or has stock, or sells: anything an
-	operator could act on or query.
+	A row survives when it needs stock, has stock, sells, or is being sent or
+	moved something: anything an operator could act on or query.
 	"""
 	return bool(
 		int(row.get("suggested_qty") or 0) > 0
 		or to_float(row.get("on_hand"), 0.0) != 0.0
 		or to_float(row.get("sells_per_day"), 0.0) > 0
+		or int(row.get("send_now") or 0) > 0
+		or row.get("move_in")
+		or row.get("move_out")
 	)
 
 
@@ -449,19 +497,20 @@ def apply_allocation(
 	"""Fill ``available_at_source`` / ``send_now`` / ``short_by``, in place.
 
 	``rows_by_warehouse`` is ``{warehouse: {item_code: row}}``.  Allocation runs
-	once **per item across all branches**, which is the only level at which the
-	competition for a short pile is visible.
+	once **per item across all branches** — the only level at which "who is
+	lowest" is visible — and hands out the factory's whole stock of the jar
+	(see :func:`fill_to_equal_cover`).
 	"""
 	item_codes = {code for rows in rows_by_warehouse.values() for code in rows.keys()}
 
 	for code in item_codes:
 		available = countable(source_available.get(code))
-		demands = {
-			warehouse: rows[code]["suggested_qty"]
+		entries = {
+			warehouse: {"stock": level_stock(rows[code]), "rate": rows[code]["sells_per_day"]}
 			for warehouse, rows in rows_by_warehouse.items()
 			if code in rows
 		}
-		granted = allocate_proportionally(demands, available)
+		granted = fill_to_equal_cover(entries, available)
 		for warehouse, rows in rows_by_warehouse.items():
 			row = rows.get(code)
 			if row is None:
@@ -469,97 +518,106 @@ def apply_allocation(
 			send_now = int(granted.get(warehouse, 0))
 			row["available_at_source"] = available
 			row["send_now"] = send_now
-			# Stated, not hidden: the branch is told what is still owed to it.
+			# Stated, not hidden: what this branch still needs once the
+			# factory is empty.  That number is the signal to *produce*.
 			row["short_by"] = max(0, int(row["suggested_qty"]) - send_now)
-
-
-def spare_qty(row: Mapping[str, Any]) -> int:
-	"""Whole jars this branch can give away and still hold its own cover.
-
-	It keeps ``ceil(sells_per_day x target_days)`` — the same target the screen
-	fills every branch up to — and offers only what is above that.  A negative
-	or zero shelf has nothing to give.  A jar the branch has not sold at all in
-	the window keeps nothing back: it is exactly the stock worth moving to a
-	shop that does sell it.
-	"""
-	on_hand = to_float(row.get("on_hand"), 0.0)
-	if on_hand <= QTY_EPSILON:
-		return 0
-	rate = max(0.0, to_float(row.get("sells_per_day"), 0.0))
-	keep = math.ceil(rate * max(0, int(row.get("target_days") or 0)) - QTY_EPSILON)
-	return max(0, whole_jars(on_hand) - max(0, keep))
 
 
 def plan_branch_moves(
 	rows_by_warehouse: Mapping[str, Mapping[str, dict[str, Any]]],
 	labels: Mapping[str, str],
-	pending: Mapping[tuple[str, str, str], Any] | None = None,
 ) -> list[dict[str, Any]]:
-	"""Where the factory cannot cover a branch, which other branch can.
+	"""Even the branches out between themselves once the factory is empty.
 
-	Runs after :func:`apply_allocation`, so it only ever fills ``short_by`` —
-	the factory's own stock is always the first answer and a move between
-	shops is the fallback, never a substitute.  Per jar, the branch short by
-	the most is served first from the branch with the most to spare; that keeps
-	a move to as few vans as possible.  Fills ``spare_qty`` on every row and
-	``move_in`` on the receiving rows, in place, and returns the flat list.
+	Runs after :func:`apply_allocation`.  Per jar, every branch's stock after
+	the factory's load (``level_stock + send_now``) is compared on **days of
+	cover**, and jars move from the shops above the common level to the shops
+	below it until all are equal.  This replaces "a branch gives only what it
+	holds above its own 21-day target", which never moved a jar when every
+	shop was low (2026-11-30: Dokki on 13.8 days of Chocolate Hazelnut Large,
+	Nasr City on 4.1, and no move suggested).
 
-	``pending`` is the jars already asked for and not yet confirmed, keyed
-	``(from_warehouse, to_warehouse, item_code)``.  A pending handover moves no
-	stock, so without it the Bins look unchanged and the same move would be
-	suggested — and requested — again: the giver's spare is reduced by what it
-	has been asked for, and the receiver's need by what is already coming.
+	Three guards keep it to moves worth a trip:
+
+	* the receiver is below its cover target — a shop that already has enough
+	  is not topped up from another shop;
+	* the giver has at least :data:`MIN_MOVE_GAP_DAYS` more cover than the
+	  receiver;
+	* a move is at least :data:`MIN_MOVE_JARS` jars.
+
+	A giver only gives jars physically on its shelf now (:func:`physical_free`),
+	never jars still on their way to it.  The neediest receiver is served first, from the
+	giver with the most cover, which keeps a move to as few vans as possible.
+	Fills ``spare_qty``, ``move_in``, ``move_out`` and ``cover_after_days`` in
+	place and returns the flat list.
 	"""
-	pending_out: dict[tuple[str, str], int] = {}
-	pending_in: dict[tuple[str, str], int] = {}
-	for (from_wh, to_wh, code), qty in (pending or {}).items():
-		jars = whole_jars(qty)
-		if jars <= 0:
-			continue
-		pending_out[(from_wh, code)] = pending_out.get((from_wh, code), 0) + jars
-		pending_in[(to_wh, code)] = pending_in.get((to_wh, code), 0) + jars
-
 	moves: list[dict[str, Any]] = []
 	item_codes = sorted({code for rows in rows_by_warehouse.values() for code in rows})
 	for code in item_codes:
-		spare: dict[str, int] = {}
-		short: dict[str, int] = {}
-		for warehouse, rows in rows_by_warehouse.items():
-			row = rows.get(code)
-			if row is None:
-				continue
-			own_spare = spare_qty(row) if int(row.get("short_by") or 0) <= 0 else 0
-			row["spare_qty"] = max(0, own_spare - pending_out.get((warehouse, code), 0))
-			if row["spare_qty"] > 0:
-				spare[warehouse] = row["spare_qty"]
-			still_short = int(row.get("short_by") or 0) - pending_in.get((warehouse, code), 0)
-			if still_short > 0:
-				short[warehouse] = still_short
-		if not spare or not short:
-			continue
-		for to_wh in sorted(short, key=lambda w: (-short[w], w)):
-			need = short[to_wh]
-			for from_wh in sorted(spare, key=lambda w: (-spare[w], w)):
-				if need <= 0:
-					break
-				give = min(need, spare[from_wh])
-				if give <= 0:
+		present = {warehouse: rows[code] for warehouse, rows in rows_by_warehouse.items() if code in rows}
+		after: dict[str, float] = {}
+		rate: dict[str, float] = {}
+		for warehouse, row in present.items():
+			row["spare_qty"] = 0
+			after[warehouse] = level_stock(row) + int(row.get("send_now") or 0)
+			rate[warehouse] = max(0.0, to_float(row.get("sells_per_day"), 0.0))
+
+		total_rate = sum(rate.values())
+		total_stock = sum(max(0.0, qty) for qty in after.values())
+		if total_rate > QTY_EPSILON and total_stock > QTY_EPSILON:
+			level = total_stock / total_rate
+			days = {w: (after[w] / rate[w]) if rate[w] > QTY_EPSILON else math.inf for w in present}
+
+			capacity: dict[str, int] = {}
+			for warehouse, row in present.items():
+				surplus = after[warehouse] - rate[warehouse] * level
+				give = min(int(math.floor(surplus + QTY_EPSILON)), whole_jars(physical_free(row)))
+				if give > 0:
+					capacity[warehouse] = give
+					row["spare_qty"] = give
+
+			need: dict[str, int] = {}
+			for warehouse, row in present.items():
+				if rate[warehouse] <= QTY_EPSILON:
 					continue
-				spare[from_wh] -= give
-				need -= give
-				row = rows_by_warehouse[to_wh][code]
-				line = {
-					"item_code": code,
-					"item_name": row.get("item_name") or code,
-					"jar_size": row.get("jar_size") or "",
-					"from_warehouse": from_wh,
-					"from_branch": labels.get(from_wh) or strip_abbr(from_wh),
-					"to_warehouse": to_wh,
-					"to_branch": labels.get(to_wh) or strip_abbr(to_wh),
-					"qty": give,
-				}
-				row["move_in"].append({k: line[k] for k in ("from_warehouse", "from_branch", "qty")})
-				moves.append(line)
+				if days[warehouse] >= int(row.get("target_days") or 0) - QTY_EPSILON:
+					continue
+				gap = int(math.floor(rate[warehouse] * level - after[warehouse] + QTY_EPSILON))
+				if gap > 0:
+					need[warehouse] = gap
+
+			for to_wh in sorted(need, key=lambda w: (days[w], -need[w], w)):
+				for from_wh in sorted(capacity, key=lambda w: (-days[w], w)):
+					if need[to_wh] <= 0:
+						break
+					if days[from_wh] - days[to_wh] < MIN_MOVE_GAP_DAYS - QTY_EPSILON:
+						break
+					give = min(need[to_wh], capacity[from_wh])
+					if give < MIN_MOVE_JARS:
+						continue
+					capacity[from_wh] -= give
+					need[to_wh] -= give
+					after[from_wh] -= give
+					after[to_wh] += give
+					to_row = present[to_wh]
+					line = {
+						"item_code": code,
+						"item_name": to_row.get("item_name") or code,
+						"jar_size": to_row.get("jar_size") or "",
+						"from_warehouse": from_wh,
+						"from_branch": labels.get(from_wh) or strip_abbr(from_wh),
+						"to_warehouse": to_wh,
+						"to_branch": labels.get(to_wh) or strip_abbr(to_wh),
+						"qty": give,
+					}
+					to_row["move_in"].append({k: line[k] for k in ("from_warehouse", "from_branch", "qty")})
+					present[from_wh]["move_out"].append(
+						{"to_warehouse": to_wh, "to_branch": line["to_branch"], "qty": give}
+					)
+					moves.append(line)
+
+		for warehouse, row in present.items():
+			row["cover_after_days"] = days_of_cover(on_hand=after[warehouse], rate=rate[warehouse])
 	return moves
 
 
@@ -571,6 +629,33 @@ def summarise(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 		"total_send_now": float(sum(int(row.get("send_now") or 0) for row in rows)),
 		"negative_bins": sum(1 for row in rows if row.get("stock_is_negative")),
 	}
+
+
+def split_pending(
+	pending: Mapping[tuple[str, str, str], Any] | None,
+	source_warehouse: Any,
+) -> tuple[dict[str, int], dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+	"""Pending handovers -> (factory out per item, branch out, branch in).
+
+	``pending`` is keyed ``(from_warehouse, to_warehouse, item_code)``.  Jars on
+	a pending handover are still in the giver's Bin but already promised, so
+	they come off the giver (the factory's free pile, or a shop's spare) and
+	onto the receiver's ``incoming``.
+	"""
+	source = str(source_warehouse or "").strip()
+	factory_out: dict[str, int] = {}
+	branch_out: dict[tuple[str, str], int] = {}
+	branch_in: dict[tuple[str, str], int] = {}
+	for (from_wh, to_wh, code), qty in (pending or {}).items():
+		jars = whole_jars(qty)
+		if jars <= 0:
+			continue
+		if source and from_wh == source:
+			factory_out[code] = factory_out.get(code, 0) + jars
+		else:
+			branch_out[(from_wh, code)] = branch_out.get((from_wh, code), 0) + jars
+		branch_in[(to_wh, code)] = branch_in.get((to_wh, code), 0) + jars
+	return factory_out, branch_out, branch_in
 
 
 def build_plan(
@@ -593,6 +678,8 @@ def build_plan(
 
 	``on_hand`` and ``sold`` are keyed ``(warehouse, item_code)`` — the two
 	batched reads in ``api/replenishment.py`` produce exactly that shape.
+	``pending_moves`` is every pending handover into a branch, from the factory
+	or from another branch (see :func:`split_pending`).
 
 	Every ``send_now`` line is directly the shape
 	``jarz_pos.api.transfer.submit_transfer`` expects
@@ -600,6 +687,14 @@ def build_plan(
 	straight to the existing write path rather than growing a second one.
 	"""
 	catalogue = [item for item in (items or []) if str(item.get("item_code") or "").strip()]
+	factory_out, branch_out, branch_in = split_pending(pending_moves, source_warehouse)
+
+	# The factory's free pile: its Bin less what pending handovers already
+	# promised.  A negative Bin is floored, never treated as stock.
+	free_at_source = {
+		str(code): max(0.0, countable(qty) - factory_out.get(str(code), 0))
+		for code, qty in (source_available or {}).items()
+	}
 
 	rows_by_warehouse: dict[str, dict[str, dict[str, Any]]] = {}
 	for branch in branches or []:
@@ -614,18 +709,20 @@ def build_plan(
 				sales_days=sales_days,
 				cover_days=cover_days,
 				reserved=(reserved or {}).get((warehouse, str(item["item_code"]))),
+				incoming=branch_in.get((warehouse, str(item["item_code"]))),
+				outgoing=branch_out.get((warehouse, str(item["item_code"]))),
 			)
 			for item in catalogue
 		}
 
-	apply_allocation(rows_by_warehouse, source_available or {})
+	apply_allocation(rows_by_warehouse, free_at_source)
 	labels = {
 		str(b.get("warehouse") or "").strip(): str(b.get("branch") or "").strip()
 		or strip_abbr(b.get("warehouse"))
 		for b in branches or []
 		if str(b.get("warehouse") or "").strip()
 	}
-	branch_moves = plan_branch_moves(rows_by_warehouse, labels, pending_moves)
+	branch_moves = plan_branch_moves(rows_by_warehouse, labels)
 
 	branch_payloads: list[dict[str, Any]] = []
 	for branch in branches or []:
@@ -635,6 +732,7 @@ def build_plan(
 		rows = [row for row in rows_by_warehouse.get(warehouse, {}).values() if is_worth_showing(row)]
 		rows.sort(
 			key=lambda row: (
+				-int(row.get("send_now") or 0),
 				-int(row.get("suggested_qty") or 0),
 				-to_float(row.get("sells_per_day"), 0.0),
 				str(row.get("item_name") or ""),
@@ -653,6 +751,14 @@ def build_plan(
 	summary = summarise(every_row)
 	summary["branches"] = len(branch_payloads)
 	summary["total_short_by"] = float(sum(int(row.get("short_by") or 0) for row in every_row))
+	# Jars no branch was given.  Zero whenever there is at least one branch:
+	# the factory is always emptied.
+	sent: dict[str, int] = {}
+	for row in every_row:
+		sent[row["item_code"]] = sent.get(row["item_code"], 0) + int(row.get("send_now") or 0)
+	summary["left_in_factory"] = float(
+		sum(max(0, whole_jars(qty) - sent.get(code, 0)) for code, qty in free_at_source.items())
+	)
 
 	return {
 		"generated_on": generated_on,
@@ -661,13 +767,16 @@ def build_plan(
 		"sales_days": int(sales_days),
 		"source": {
 			"warehouse": source_warehouse,
-			"available": {str(code): countable(qty) for code, qty in (source_available or {}).items()},
+			# Free jars: the Bin less pending handovers out of the factory.
+			"available": {str(code): qty for code, qty in free_at_source.items()},
+			"pending_out": {str(code): float(qty) for code, qty in factory_out.items()},
 		},
 		"branches": branch_payloads,
-		# Shop-to-shop moves that close what the factory cannot.  Suggestions:
-		# each one is sent through ``submit_transfer`` as a pending handover the
-		# receiving branch confirms, the same path every branch transfer takes.
-		# Moves already requested and still pending are not suggested again.
+		# Shop-to-shop moves that even the branches out once the factory is
+		# empty.  Suggestions: each one is sent through ``submit_transfer`` as a
+		# pending handover the receiving branch confirms, the same path every
+		# branch transfer takes.  Moves already requested and still pending are
+		# not suggested again.
 		"branch_moves": branch_moves,
 		"summary": summary,
 		"notice": notice,

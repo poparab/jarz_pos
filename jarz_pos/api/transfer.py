@@ -433,6 +433,13 @@ def submit_transfer(
 			frappe.PermissionError,
 		)
 
+	# The factory never sends what it does not have: on this site ERPNext allows
+	# negative stock, so an over-send posts and leaves the factory Bin negative.
+	if branch:
+		shortage = handover_service.factory_send_shortage(source_warehouse, target_warehouse, cleaned)
+		if shortage:
+			frappe.throw(shortage)
+
 	# A repeat tap while the server is slow must not move the stock twice
 	# (or open a second pending handover for the same goods).
 	claim = _claim_transfer(source_warehouse, target_warehouse, cleaned)

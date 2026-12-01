@@ -131,60 +131,61 @@ class TestDaysOfCover(unittest.TestCase):
 		self.assertEqual(0.0, plan.days_of_cover(on_hand=-55, rate=10.0))
 
 
-class TestAllocateProportionally(unittest.TestCase):
-	def test_everyone_is_filled_when_the_factory_has_enough(self):
-		self.assertEqual(
-			{"nasr": 140, "dokki": 60},
-			plan.allocate_proportionally({"nasr": 140, "dokki": 60}, 500),
+class TestFillToEqualCover(unittest.TestCase):
+	"""The factory is always emptied, lowest cover first."""
+
+	def _fill(self, entries, available):
+		return plan.fill_to_equal_cover(
+			{k: {"stock": s, "rate": r} for k, (s, r) in entries.items()}, available
 		)
 
-	def test_short_supply_is_split_in_proportion_to_demand(self):
-		self.assertEqual(
-			{"nasr": 70, "dokki": 30},
-			plan.allocate_proportionally({"nasr": 140, "dokki": 60}, 100),
+	def test_every_jar_leaves_the_factory_even_past_the_target(self):
+		# 500 jars for two shops that need far less: all 500 still go out.
+		granted = self._fill({"nasr": (0, 10), "dokki": (0, 5)}, 500)
+		self.assertEqual(500, sum(granted.values()))
+
+	def test_branches_end_on_the_same_days_of_cover(self):
+		# 10/day and 5/day, both empty, 150 jars: 100 + 50 -> 10 days each.
+		self.assertEqual({"dokki": 50, "nasr": 100}, self._fill({"nasr": (0, 10), "dokki": (0, 5)}, 150))
+
+	def test_the_emptiest_shop_is_raised_first(self):
+		# 2026-11-30 Lotus Large: Nasr City on 0.8 days, the others on 10-13.
+		# The proportional split sent 30 / 4 / 2; levelling sends Nasr all 36.
+		granted = self._fill(
+			{"nasr": (3, 3.89), "dokki": (10, 1.02), "october": (7, 0.54)}, 36
 		)
+		self.assertEqual({"dokki": 0, "nasr": 36, "october": 0}, granted)
 
-	def test_first_come_would_starve_the_smallest_branch(self):
-		# The contrast this rule exists for: walking the branches in order and
-		# filling each one would hand Nasr city all 100 and 6th of october
-		# nothing -- every day, because the order never changes.
-		granted = plan.allocate_proportionally({"nasr": 140, "dokki": 60, "october": 40}, 100)
-		self.assertEqual(100, sum(granted.values()))
-		self.assertTrue(all(qty > 0 for qty in granted.values()), granted)
-		self.assertGreater(granted["nasr"], granted["dokki"])
-		self.assertGreater(granted["dokki"], granted["october"])
+	def test_a_shop_already_above_the_level_gets_nothing(self):
+		granted = self._fill({"nasr": (0, 10), "dokki": (100, 5)}, 90)
+		self.assertEqual({"dokki": 0, "nasr": 90}, granted)
 
-	def test_leftover_units_go_to_the_largest_remainder(self):
-		# 10 and 5 out of 7: exact shares 4.667 and 2.333 -> 4 and 2, and the
-		# spare jar goes to the bigger remainder.
-		self.assertEqual({"a": 5, "b": 2}, plan.allocate_proportionally({"a": 10, "b": 5}, 7))
+	def test_a_negative_level_is_filled_first(self):
+		# Sold more than it holds: owed jars come before anyone's cover.
+		granted = self._fill({"a": (-4, 1), "b": (0, 1)}, 4)
+		self.assertEqual({"a": 4, "b": 0}, granted)
 
-	def test_nobody_is_allocated_more_than_they_asked_for(self):
-		granted = plan.allocate_proportionally({"a": 1, "b": 1, "c": 1}, 99)
-		self.assertEqual({"a": 1, "b": 1, "c": 1}, granted)
+	def test_a_shop_that_does_not_sell_it_gets_none_while_another_does(self):
+		self.assertEqual({"a": 0, "b": 20}, self._fill({"a": (0, 0), "b": (0, 2)}, 20))
+
+	def test_a_jar_nobody_sells_yet_is_levelled_by_count(self):
+		# A new flavour: no sales anywhere, still reaches every shop evenly.
+		self.assertEqual({"a": 4, "b": 4, "c": 4}, self._fill({"a": (0, 0), "b": (0, 0), "c": (0, 0)}, 12))
 
 	def test_half_jars_are_not_shipped(self):
-		# A Bin holding 7.9 can send 7 countable jars, not 7.9.
-		self.assertEqual(7, sum(plan.allocate_proportionally({"a": 5, "b": 5}, 7.9).values()))
+		self.assertEqual(7, sum(self._fill({"a": (0, 1), "b": (0, 1)}, 7.9).values()))
 
-	def test_an_empty_factory_grants_nothing_but_still_answers(self):
-		self.assertEqual(
-			{"nasr": 0, "dokki": 0},
-			plan.allocate_proportionally({"nasr": 140, "dokki": 60}, 0),
-		)
-
-	def test_a_negative_source_bin_is_treated_as_empty(self):
-		self.assertEqual({"nasr": 0}, plan.allocate_proportionally({"nasr": 10}, -12))
-
-	def test_no_demand_allocates_nothing(self):
-		self.assertEqual({"a": 0, "b": 0}, plan.allocate_proportionally({"a": 0, "b": 0}, 50))
+	def test_an_empty_or_negative_factory_grants_nothing(self):
+		self.assertEqual({"a": 0, "b": 0}, self._fill({"a": (0, 1), "b": (0, 1)}, 0))
+		self.assertEqual({"a": 0}, self._fill({"a": (0, 1)}, -12))
 
 	def test_allocation_is_deterministic(self):
-		demands = {"a": 7, "b": 7, "c": 7}
-		first = plan.allocate_proportionally(demands, 10)
+		entries = {"a": (0, 1), "b": (0, 1), "c": (0, 1)}
+		first = self._fill(entries, 10)
 		for _ in range(5):
-			self.assertEqual(first, plan.allocate_proportionally(demands, 10))
+			self.assertEqual(first, self._fill(entries, 10))
 		self.assertEqual(10, sum(first.values()))
+		self.assertEqual([3, 3, 4], sorted(first.values()))
 
 
 class TestPosProfileDecidesTheBranches(unittest.TestCase):
@@ -392,6 +393,10 @@ class TestBuildPlan(unittest.TestCase):
 				"jar_size",
 				"spare_qty",
 				"move_in",
+				"move_out",
+				"incoming_qty",
+				"outgoing_qty",
+				"cover_after_days",
 			},
 			set(row),
 		)
@@ -413,13 +418,14 @@ class TestBuildPlan(unittest.TestCase):
 		# 5/day x 14 = 70, less the 10 on the shelf.
 		self.assertEqual(60, self._row(payload, "Dokki - J", "CHOC-L")["suggested_qty"])
 
-	def test_short_supply_is_split_proportionally_and_the_shortfall_is_stated(self):
+	def test_short_supply_evens_out_the_cover_and_the_shortfall_is_stated(self):
 		payload = self._plan()
 		nasr = self._row(payload, "Nasr city - J", "CHOC-L")
 		dokki = self._row(payload, "Dokki - J", "CHOC-L")
-		# 200 wanted, 100 in the factory -> half each, in proportion.
-		self.assertEqual((140, 70, 70), (nasr["suggested_qty"], nasr["send_now"], nasr["short_by"]))
-		self.assertEqual((60, 30, 30), (dokki["suggested_qty"], dokki["send_now"], dokki["short_by"]))
+		# 200 wanted, 100 in the factory.  Nasr (0 jars, 10/day) and Dokki (10
+		# jars, 5/day) both end on ~7.3 days: 73 + 27, the whole factory.
+		self.assertEqual((140, 73, 67), (nasr["suggested_qty"], nasr["send_now"], nasr["short_by"]))
+		self.assertEqual((60, 27, 33), (dokki["suggested_qty"], dokki["send_now"], dokki["short_by"]))
 		self.assertEqual(100.0, nasr["available_at_source"])
 		self.assertEqual(100, sum(row["send_now"] for row in [nasr, dokki]))
 
@@ -461,7 +467,7 @@ class TestBuildPlan(unittest.TestCase):
 			{
 				"items_below_cover": 2,  # both jars
 				"total_suggested": 168.0,  # 140 + 28
-				"total_send_now": 70.0,  # only the chocolate exists
+				"total_send_now": 73.0,  # only the chocolate exists
 				"negative_bins": 1,
 			},
 			nasr["summary"],
@@ -546,10 +552,10 @@ class TestReservedJars(unittest.TestCase):
 		self.assertEqual(-59.0, row["on_hand"])
 		self.assertEqual(144, row["suggested_qty"])
 
-	def test_spare_is_counted_from_free_stock(self):
-		# Sells 1/day, keeps 14; 40 on the shelf with 20 sold -> 6 spare, not 26.
-		row = self._row(on_hand=40, reserved=20, sold=30)
-		self.assertEqual(6, plan.spare_qty(row))
+	def test_jars_sold_and_not_dispatched_are_not_the_shelf_to_give(self):
+		self.assertEqual(20.0, plan.physical_free({"shelf_qty": 40, "reserved_qty": 20}))
+		self.assertEqual(14.0, plan.physical_free({"shelf_qty": 40, "reserved_qty": 20, "outgoing_qty": 6}))
+		self.assertEqual(-4.0, plan.physical_free({"shelf_qty": -55, "reserved_qty": 4}))
 
 
 class TestJarSize(unittest.TestCase):
@@ -562,32 +568,8 @@ class TestJarSize(unittest.TestCase):
 		self.assertEqual("", plan.jar_size(None))
 
 
-class TestSpareQty(unittest.TestCase):
-	def test_keeps_its_own_cover_and_offers_the_rest(self):
-		# 2/day x 14 days = 28 kept; 40 on the shelf -> 12 to spare.
-		row = {"on_hand": 40, "sells_per_day": 2, "target_days": 14}
-		self.assertEqual(12, plan.spare_qty(row))
-
-	def test_a_branch_below_its_own_cover_has_nothing_to_give(self):
-		row = {"on_hand": 20, "sells_per_day": 2, "target_days": 14}
-		self.assertEqual(0, plan.spare_qty(row))
-
-	def test_negative_shelf_has_nothing_to_give(self):
-		row = {"on_hand": -5, "sells_per_day": 0, "target_days": 14}
-		self.assertEqual(0, plan.spare_qty(row))
-
-	def test_a_jar_that_never_sells_here_is_all_spare(self):
-		row = {"on_hand": 9, "sells_per_day": 0, "target_days": 14}
-		self.assertEqual(9, plan.spare_qty(row))
-
-	def test_fractional_rate_rounds_the_kept_cover_up(self):
-		# 0.5/day x 15 = 7.5 -> keeps 8, gives 2 of 10.
-		row = {"on_hand": 10, "sells_per_day": 0.5, "target_days": 15}
-		self.assertEqual(2, plan.spare_qty(row))
-
-
 class TestBranchMoves(unittest.TestCase):
-	"""Shop-to-shop moves only ever fill what the factory could not."""
+	"""Once the factory is empty, shops even each other out on days of cover."""
 
 	ITEMS = [{"item_code": "LOTUS-L", "item_name": "Lotus Large", "stock_uom": "Nos", "item_group": "Large"}]
 	BRANCHES = [
@@ -596,13 +578,13 @@ class TestBranchMoves(unittest.TestCase):
 		{"warehouse": "6th of october - J", "branch": "6th of october"},
 	]
 
-	def _plan(self, *, factory, on_hand, sold, pending=None):
+	def _plan(self, *, factory, on_hand, sold, pending=None, cover_days=14, sales_days=14):
 		return plan.build_plan(
 			generated_on="2026-11-08 09:00:00",
 			company="Jarz",
 			source_warehouse="Finished Goods - J",
-			cover_days=14,
-			sales_days=14,
+			cover_days=cover_days,
+			sales_days=sales_days,
 			items=self.ITEMS,
 			branches=self.BRANCHES,
 			source_available={"LOTUS-L": factory},
@@ -611,28 +593,6 @@ class TestBranchMoves(unittest.TestCase):
 			pending_moves=pending,
 		)
 
-	def test_a_requested_move_is_not_suggested_again(self):
-		# Same shop pair as below; 16 already requested and still pending.
-		payload = self._plan(
-			factory=0,
-			on_hand={("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30},
-			sold={("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14},
-			pending={("Dokki - J", "Nasr city - J", "LOTUS-L"): 16},
-		)
-		self.assertEqual([], payload["branch_moves"])
-		self.assertEqual(0, self._row(payload, "Dokki - J")["spare_qty"])
-		self.assertEqual(40, self._row(payload, "Nasr city - J")["short_by"])
-
-	def test_a_partly_requested_move_suggests_only_the_rest(self):
-		payload = self._plan(
-			factory=0,
-			on_hand={("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30},
-			sold={("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14},
-			pending={("Dokki - J", "Nasr city - J", "LOTUS-L"): 10},
-		)
-		self.assertEqual([6], [m["qty"] for m in payload["branch_moves"]])
-		self.assertEqual(6, self._row(payload, "Dokki - J")["spare_qty"])
-
 	def _row(self, payload, warehouse):
 		for branch in payload["branches"]:
 			if branch["warehouse"] == warehouse:
@@ -640,14 +600,14 @@ class TestBranchMoves(unittest.TestCase):
 					return row
 		return None
 
-	def test_factory_short_is_filled_from_the_branch_with_spare(self):
-		payload = self._plan(
-			factory=0,
-			# Nasr City sells 3/day and holds 2 -> needs 40.  Dokki sells
-			# 1/day and holds 30 -> keeps 14, spares 16.
-			on_hand={("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30},
-			sold={("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14},
-		)
+	# Nasr City sells 3/day and holds 2; Dokki sells 1/day and holds 30.
+	# 32 jars over 4/day is 8 days each: Nasr needs 24, Dokki keeps 8.
+	NASR_LOW = {("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30}
+	SOLD = {("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14}
+
+	def test_a_low_shop_gives_to_a_lower_one_until_both_are_even(self):
+		# The old rule kept Dokki's own 14 days first and moved only 16.
+		payload = self._plan(factory=0, on_hand=self.NASR_LOW, sold=self.SOLD)
 		self.assertEqual(
 			[
 				{
@@ -658,35 +618,100 @@ class TestBranchMoves(unittest.TestCase):
 					"from_branch": "Dokki",
 					"to_warehouse": "Nasr city - J",
 					"to_branch": "Nasr city",
-					"qty": 16,
+					"qty": 22,
 				}
 			],
 			payload["branch_moves"],
 		)
 		nasr = self._row(payload, "Nasr city - J")
+		dokki = self._row(payload, "Dokki - J")
 		self.assertEqual(40, nasr["short_by"])  # still the factory's number
+		self.assertEqual([{"from_warehouse": "Dokki - J", "from_branch": "Dokki", "qty": 22}], nasr["move_in"])
 		self.assertEqual(
-			[{"from_warehouse": "Dokki - J", "from_branch": "Dokki", "qty": 16}], nasr["move_in"]
+			[{"to_warehouse": "Nasr city - J", "to_branch": "Nasr city", "qty": 22}], dokki["move_out"]
 		)
-		self.assertEqual(16, self._row(payload, "Dokki - J")["spare_qty"])
+		self.assertEqual(22, dokki["spare_qty"])
+		self.assertEqual(8.0, nasr["cover_after_days"])
+		self.assertEqual(8.0, dokki["cover_after_days"])
 
-	def test_no_move_when_the_factory_covers_it(self):
+	def test_every_shop_low_still_moves_real_data(self):
+		# 2026-12-01 Chocolate Hazelnut Large, nothing in the factory:
+		# 6th of October 11.5 days, Dokki 13.8, Nasr City 4.1 -> was no move.
 		payload = self._plan(
-			factory=100,
-			on_hand={("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30},
-			sold={("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14},
+			factory=0,
+			cover_days=21,
+			sales_days=100,
+			on_hand={
+				("6th of october - J", "LOTUS-L"): 15,
+				("Dokki - J", "LOTUS-L"): 22,
+				("Nasr city - J", "LOTUS-L"): 22,
+			},
+			sold={
+				("6th of october - J", "LOTUS-L"): 130,
+				("Dokki - J", "LOTUS-L"): 159,
+				("Nasr city - J", "LOTUS-L"): 534,
+			},
+		)
+		moves = {m["from_warehouse"]: m["qty"] for m in payload["branch_moves"]}
+		self.assertEqual({"Dokki - J": 10, "6th of october - J": 5}, moves)
+		self.assertTrue(all(m["to_warehouse"] == "Nasr city - J" for m in payload["branch_moves"]))
+
+	def test_a_requested_move_is_not_suggested_again(self):
+		# 22 already requested and still pending: the shops are even once it lands.
+		payload = self._plan(
+			factory=0,
+			on_hand=self.NASR_LOW,
+			sold=self.SOLD,
+			pending={("Dokki - J", "Nasr city - J", "LOTUS-L"): 22},
 		)
 		self.assertEqual([], payload["branch_moves"])
-		self.assertEqual([], self._row(payload, "Nasr city - J")["move_in"])
+		self.assertEqual(22.0, self._row(payload, "Nasr city - J")["incoming_qty"])
+		self.assertEqual(22.0, self._row(payload, "Dokki - J")["outgoing_qty"])
+		self.assertEqual(0, self._row(payload, "Dokki - J")["spare_qty"])
 
-	def test_a_move_never_exceeds_what_is_short(self):
+	def test_a_partly_requested_move_suggests_only_the_rest(self):
 		payload = self._plan(
-			factory=35,
-			on_hand={("Nasr city - J", "LOTUS-L"): 2, ("Dokki - J", "LOTUS-L"): 30},
-			sold={("Nasr city - J", "LOTUS-L"): 42, ("Dokki - J", "LOTUS-L"): 14},
+			factory=0,
+			on_hand=self.NASR_LOW,
+			sold=self.SOLD,
+			pending={("Dokki - J", "Nasr city - J", "LOTUS-L"): 10},
 		)
-		# Factory sends 35 of 40; Dokki covers only the last 5.
-		self.assertEqual(5, sum(m["qty"] for m in payload["branch_moves"]))
+		self.assertEqual([12], [m["qty"] for m in payload["branch_moves"]])
+
+	def test_the_factory_goes_first_and_moves_level_the_rest(self):
+		payload = self._plan(factory=35, on_hand=self.NASR_LOW, sold=self.SOLD)
+		# All 35 go to the empty shop (Dokki is on 30 days already)...
+		self.assertEqual(35, self._row(payload, "Nasr city - J")["send_now"])
+		self.assertEqual(0, self._row(payload, "Dokki - J")["send_now"])
+		# ...then Nasr on 12.3 days < 14 takes 13 from Dokki: both ~16.8.
+		self.assertEqual([13], [m["qty"] for m in payload["branch_moves"]])
+
+	def test_no_move_into_a_shop_that_already_has_its_cover(self):
+		payload = self._plan(factory=100, on_hand=self.NASR_LOW, sold=self.SOLD)
+		# The factory alone lifts both above 14 days: no shop-to-shop trip.
+		self.assertEqual([], payload["branch_moves"])
+		self.assertEqual(
+			100, sum(self._row(payload, w)["send_now"] for w in ("Nasr city - J", "Dokki - J"))
+		)
+
+	def test_a_move_below_the_minimum_is_not_suggested(self):
+		# Nasr 3/day holds 9 (3 days), Dokki 1/day holds 5 (5 days): level
+		# 3.5 days -> a 1-jar move.  Not worth a van.
+		payload = self._plan(
+			factory=0,
+			on_hand={("Nasr city - J", "LOTUS-L"): 9, ("Dokki - J", "LOTUS-L"): 5},
+			sold=self.SOLD,
+		)
+		self.assertEqual([], payload["branch_moves"])
+
+	def test_shops_already_close_are_left_alone(self):
+		# 30/day each on 5 and 6.5 days: a 22-jar move, but only a 1.5-day gap.
+		payload = self._plan(
+			factory=0,
+			on_hand={("Nasr city - J", "LOTUS-L"): 150, ("Dokki - J", "LOTUS-L"): 195},
+			sold={("Nasr city - J", "LOTUS-L"): 420, ("Dokki - J", "LOTUS-L"): 420},
+		)
+		self.assertEqual([], payload["branch_moves"])
 
 	def test_the_biggest_shortfall_is_served_first_from_one_donor(self):
 		payload = self._plan(
@@ -697,13 +722,79 @@ class TestBranchMoves(unittest.TestCase):
 				("Dokki - J", "LOTUS-L"): 20,
 			},
 			sold={
-				("Nasr city - J", "LOTUS-L"): 14,  # needs 14
-				("6th of october - J", "LOTUS-L"): 7,  # needs 7
-				# Dokki never sold it: all 20 spare.
+				("Nasr city - J", "LOTUS-L"): 14,  # 1/day
+				("6th of october - J", "LOTUS-L"): 7,  # 0.5/day
+				# Dokki never sold it: every jar is spare.
 			},
 		)
-		moves = {m["to_warehouse"]: m["qty"] for m in payload["branch_moves"]}
-		self.assertEqual({"Nasr city - J": 14, "6th of october - J": 6}, moves)
+		moves = [(m["to_warehouse"], m["qty"]) for m in payload["branch_moves"]]
+		self.assertEqual([("Nasr city - J", 13), ("6th of october - J", 6)], moves)
+
+	def test_a_giver_never_gives_jars_still_on_their_way_to_it(self):
+		# Dokki holds 0 but has 30 coming from the factory: nothing to give.
+		payload = self._plan(
+			factory=0,
+			on_hand={("Nasr city - J", "LOTUS-L"): 0, ("Dokki - J", "LOTUS-L"): 0},
+			sold=self.SOLD,
+			pending={("Finished Goods - J", "Dokki - J", "LOTUS-L"): 30},
+		)
+		self.assertEqual([], payload["branch_moves"])
+
+
+class TestFactoryIsAlwaysEmptied(unittest.TestCase):
+	ITEMS = [{"item_code": "MANGO-M", "item_name": "Mango Medium", "stock_uom": "Nos", "item_group": "Medium"}]
+	BRANCHES = [
+		{"warehouse": "Nasr city - J", "branch": "Nasr city"},
+		{"warehouse": "Dokki - J", "branch": "Dokki"},
+	]
+
+	def _plan(self, **kwargs):
+		params = dict(
+			generated_on="",
+			company="Jarz",
+			source_warehouse="Finished Goods - J",
+			cover_days=21,
+			sales_days=10,
+			items=self.ITEMS,
+			branches=self.BRANCHES,
+			source_available={"MANGO-M": 60},
+			on_hand={("Nasr city - J", "MANGO-M"): 50, ("Dokki - J", "MANGO-M"): 50},
+			sold={("Nasr city - J", "MANGO-M"): 20, ("Dokki - J", "MANGO-M"): 10},
+		)
+		params.update(kwargs)
+		return plan.build_plan(**params)
+
+	def _send(self, payload):
+		return {
+			branch["warehouse"]: sum(r["send_now"] for r in branch["items"]) for branch in payload["branches"]
+		}
+
+	def test_jars_go_out_even_when_every_shop_is_above_target(self):
+		# Both shops are on 25-50 days against a 21-day target: before, all 60
+		# stayed in the factory.  Now every jar goes, the faster seller first.
+		payload = self._plan()
+		self.assertEqual(60, sum(self._send(payload).values()))
+		self.assertEqual(0.0, payload["summary"]["left_in_factory"])
+		self.assertEqual(0, payload["summary"]["items_below_cover"])
+
+	def test_pending_factory_sends_are_not_free_and_count_as_incoming(self):
+		payload = self._plan(pending_moves={("Finished Goods - J", "Nasr city - J", "MANGO-M"): 40})
+		self.assertEqual({"MANGO-M": 20.0}, payload["source"]["available"])
+		self.assertEqual({"MANGO-M": 40.0}, payload["source"]["pending_out"])
+		self.assertEqual(20, sum(self._send(payload).values()))
+		nasr = payload["branches"][0]["items"][0]
+		self.assertEqual(40.0, nasr["incoming_qty"])
+		self.assertEqual(50.0, nasr["on_hand"])  # "Has" is the shelf, not what is coming
+
+	def test_a_send_already_in_transit_does_not_come_off_the_factory(self):
+		payload = self._plan(pending_moves={("__in_transit__", "Nasr city - J", "MANGO-M"): 40})
+		self.assertEqual({"MANGO-M": 60.0}, payload["source"]["available"])
+		self.assertEqual(40.0, payload["branches"][0]["items"][0]["incoming_qty"])
+
+	def test_a_shop_with_nothing_to_show_still_lists_what_it_is_sent(self):
+		# A new jar nobody has stocked or sold: still split, and still listed.
+		payload = self._plan(on_hand={}, sold={}, source_available={"MANGO-M": 10})
+		self.assertEqual({"Nasr city - J": 5, "Dokki - J": 5}, self._send(payload))
 
 
 class TestCoerceDays(unittest.TestCase):
@@ -835,7 +926,7 @@ class TestEndpoint(unittest.TestCase):
 				("Nasr city - J", "CHOC-L"): 300.0,
 				("Dokki - J", "CHOC-L"): 150.0,
 			},
-			"_resolve_pending_moves": lambda warehouses, codes: {},
+			"_resolve_pending_moves": lambda warehouses, codes, source=None: {},
 			"_resolve_reserved": lambda warehouses, codes: {},
 			"_generated_on": lambda: "2026-09-10 09:00:00",
 		}

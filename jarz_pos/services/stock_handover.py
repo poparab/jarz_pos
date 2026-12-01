@@ -1190,6 +1190,91 @@ def _insert_handover(
 	return doc
 
 
+def factory_free_stock(factory: str, item_codes: Iterable[str]) -> dict[str, float]:
+	"""Jars the factory can still promise, per item: Bin less pending sends.
+
+	A pending handover moves no stock until the branch confirms it, so the Bin
+	still counts jars already promised to another branch. A send already posted
+	into transit has left the Bin and is not taken off again.
+	"""
+	codes = sorted({str(c) for c in item_codes or [] if c})
+	if not factory or not codes:
+		return {}
+	bins = frappe.get_all(
+		"Bin",
+		filters={"warehouse": factory, "item_code": ["in", codes]},
+		fields=["item_code", "actual_qty"],
+	)
+	free = {code: 0.0 for code in codes}
+	for row in bins:
+		free[str(_g(row, "item_code"))] = flt(_g(row, "actual_qty"))
+	pending = frappe.db.sql(
+		"""
+		SELECT i.item_code AS item_code,
+		       SUM(GREATEST(
+		           IFNULL(i.qty, 0) - IFNULL(i.matched_qty, 0)
+		           - IFNULL(i.written_off_qty, 0) - IFNULL(i.returned_qty, 0),
+		           0
+		       )) AS qty
+		FROM `tabJarz Stock Handover` h
+		JOIN `tabJarz Stock Handover Item` i
+		  ON i.parent = h.name AND i.parenttype = 'Jarz Stock Handover'
+		WHERE h.status = %(status)s
+		  AND h.from_warehouse = %(factory)s
+		  AND IFNULL(h.transit_entry, '') = ''
+		  AND i.item_code IN %(codes)s
+		GROUP BY i.item_code
+		""",
+		{"status": STATUS_PENDING, "factory": factory, "codes": codes},
+		as_dict=True,
+	)
+	for row in pending or []:
+		code = str(_g(row, "item_code"))
+		free[code] = free.get(code, 0.0) - flt(_g(row, "qty"))
+	return free
+
+
+def factory_send_shortage(
+	source_warehouse: str,
+	target_warehouse: str,
+	lines: Sequence[dict[str, Any]],
+) -> str | None:
+	"""Why a factory -> branch send asks for more than the factory has, or None.
+
+	ERPNext on this site allows negative stock, so a send the factory cannot
+	cover is posted anyway and leaves a negative factory Bin (2026-11-30: 16
+	Molten Large sent to Dokki from a factory holding none, Bin -16). Only the
+	factory -> branch send is checked: branches go negative routinely while
+	their sales are not yet booked, and a shop lending to a shop must not be
+	blocked on that. ``None`` before ``bench migrate`` or for any other pair.
+	"""
+	if not _doctype_ready():
+		return None
+	sides = _load_sides()
+	if not (sides.is_factory(source_warehouse) and sides.is_branch(target_warehouse)):
+		return None
+	wanted = _normalize_lines(list(lines or []))
+	if not wanted:
+		return None
+	free = factory_free_stock(source_warehouse, wanted.keys())
+	meta = _item_meta(wanted.keys())
+	parts: list[str] = []
+	for code in sorted(wanted):
+		qty = flt(wanted[code])
+		available = max(0.0, flt(free.get(code)))
+		if qty > available + _QTY_EPS:
+			name = (meta.get(code) or {}).get("item_name") or code
+			parts.append(
+				_("{0}: {1} to send, {2} free").format(name, _fmt_qty(qty), _fmt_qty(available))
+			)
+	if not parts:
+		return None
+	return _(
+		"The factory does not have enough to send this. {0}. Book the production first, or lower "
+		"the quantities. Jars already on a pending handover are not free."
+	).format("; ".join(parts))
+
+
 def touches_branch(source_warehouse: str, target_warehouse: str) -> bool:
 	"""True when a manager transfer must become a pending handover.
 
