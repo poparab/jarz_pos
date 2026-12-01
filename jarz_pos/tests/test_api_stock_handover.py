@@ -8,6 +8,7 @@ rules, the manager match of a sender's whole batch -- is exercised against
 plain objects.
 """
 
+import json
 import types
 import unittest
 from datetime import datetime
@@ -2251,6 +2252,256 @@ class TestPendingPromises(unittest.TestCase):
 		self.assertIn("FOR UPDATE", query)
 		_out, query = self._read([])
 		self.assertNotIn("FOR UPDATE", query)
+
+class TestHandoverHistory(unittest.TestCase):
+	def _version(self, owner, creation, **data):
+		payload = {"changed": [], "added": [], "removed": [], "row_changed": []}
+		payload.update(data)
+		return {"owner": owner, "creation": creation, "data": json.dumps(payload)}
+
+	def _row(self, code, qty, declared=None, name=None):
+		return {
+			"name": name or f"row-{code}",
+			"item_code": code,
+			"item_name": code,
+			"stock_uom": "Nos",
+			"qty": qty,
+			"declared_qty": qty if declared is None else declared,
+		}
+
+	def _history(self, doc, versions, actor=None, users=None):
+		users = users or {
+			"reem@jarz.test": "Reem",
+			"hassan@jarz.test": "Hassan",
+			"kareem@jarz.test": "Kareem",
+			"manager@jarz.test": "Mona",
+		}
+		with (
+			patch.object(svc, "_build_actor", return_value=actor or _manager_actor()),
+			patch.object(svc.frappe, "get_doc", return_value=doc),
+			patch.object(svc.frappe, "get_all", return_value=versions),
+			patch.object(svc, "_user_names", return_value=users),
+			patch.object(svc, "_item_meta", side_effect=_item_meta),
+		):
+			return svc.handover_history(doc.name)
+
+	def _doc(self, items, **extra):
+		extra.setdefault("name", "HND-2026-00025")
+		extra.setdefault("declared_at", "2026-11-30 14:09:12")
+		return _pending("reem@jarz.test", extra.pop("declared_side", svc.SIDE_FROM), items=items, **extra)
+
+	def test_added_line_then_confirmed_is_the_production_shape(self):
+		doc = self._doc(
+			[self._row("Molten Large", 16.0, declared=0.0, name="n2"), self._row("Mango Large", 13.0, name="n3")],
+			status=svc.STATUS_CONFIRMED,
+			awaiting_side=svc.SIDE_FROM,
+		)
+		versions = [
+			self._version(
+				"hassan@jarz.test",
+				"2026-11-30 16:44:41",
+				changed=[["awaiting_side", "To", "From"], ["was_changed", 0, 1]],
+				removed=[["items", self._row("Mango Large", 13.0, name="o1")]],
+				added=[
+					["items", self._row("Molten Large", 16.0, declared=0.0, name="n2")],
+					["items", self._row("Mango Large", 13.0, name="n3")],
+				],
+			),
+			self._version(
+				"kareem@jarz.test", "2026-12-01 00:29:22", changed=[["status", "Pending", "Confirmed"]]
+			),
+		]
+		out = self._history(doc, versions)
+		self.assertTrue(out["complete"])
+		self.assertEqual("Factory", out["from_label"])
+		self.assertEqual("Dokki", out["to_label"])
+		self.assertEqual("Reem", out["declared"]["by_name"])
+		self.assertEqual("Factory", out["declared"]["side_label"])
+		self.assertEqual([("Mango Large", 13.0)], [(i["item_code"], i["qty"]) for i in out["declared"]["items"]])
+		self.assertEqual(["changed", "confirmed"], [e["type"] for e in out["events"]])
+		changed, confirmed = out["events"]
+		self.assertEqual(("Hassan", "Dokki", "2026-11-30 16:44:41"), (changed["by_name"], changed["side_label"], changed["at"]))
+		self.assertEqual(
+			[{"item_code": "Molten Large", "item_name": "Molten Large", "stock_uom": "Nos", "before": None, "after": 16.0}],
+			changed["lines"],
+		)
+		self.assertEqual(("Kareem", "Factory", []), (confirmed["by_name"], confirmed["side_label"], confirmed["lines"]))
+		self.assertEqual(
+			[("Mango Large", 13.0, 13.0), ("Molten Large", None, 16.0)],
+			[(f["item_code"], f["declared"], f["final"]) for f in out["final"]],
+		)
+
+	def test_a_removed_line_shows_after_null(self):
+		doc = self._doc(
+			[self._row("Mango Large", 10.0, declared=13.0, name="n1")],
+			awaiting_side=svc.SIDE_FROM,
+			was_changed=1,
+		)
+		versions = [
+			self._version(
+				"hassan@jarz.test",
+				"2026-11-30 16:44:41",
+				changed=[["awaiting_side", "To", "From"]],
+				removed=[
+					["items", self._row("Mango Large", 13.0, name="o1")],
+					["items", self._row("Pistachio Medium", 2.0, name="o2")],
+				],
+				added=[["items", self._row("Mango Large", 10.0, declared=13.0, name="n1")]],
+			)
+		]
+		out = self._history(doc, versions)
+		self.assertEqual(
+			[("Mango Large", 13.0), ("Pistachio Medium", 2.0)],
+			[(i["item_code"], i["qty"]) for i in out["declared"]["items"]],
+		)
+		self.assertEqual(
+			[("Mango Large", 13.0, 10.0), ("Pistachio Medium", 2.0, None)],
+			[(ln["item_code"], ln["before"], ln["after"]) for ln in out["events"][0]["lines"]],
+		)
+		self.assertEqual(
+			[("Mango Large", 13.0, 10.0), ("Pistachio Medium", 2.0, None)],
+			[(f["item_code"], f["declared"], f["final"]) for f in out["final"]],
+		)
+
+	def test_two_rounds_where_b_changes_it_back(self):
+		doc = self._doc(
+			[self._row("Mango Large", 13.0, name="n2")], awaiting_side=svc.SIDE_TO, was_changed=1
+		)
+		versions = [
+			self._version(
+				"hassan@jarz.test",
+				"2026-11-30 16:00:00",
+				changed=[["awaiting_side", "To", "From"]],
+				removed=[["items", self._row("Mango Large", 13.0, name="o0")]],
+				added=[["items", self._row("Mango Large", 10.0, declared=13.0, name="n1")]],
+			),
+			self._version(
+				"reem@jarz.test",
+				"2026-11-30 17:00:00",
+				changed=[["awaiting_side", "From", "To"]],
+				removed=[["items", self._row("Mango Large", 10.0, declared=13.0, name="n1")]],
+				added=[["items", self._row("Mango Large", 13.0, name="n2")]],
+			),
+		]
+		out = self._history(doc, versions)
+		self.assertEqual(13.0, out["declared"]["items"][0]["qty"])
+		first, second = out["events"]
+		self.assertEqual(("Hassan", "Dokki", 13.0, 10.0), (first["by_name"], first["side_label"], first["lines"][0]["before"], first["lines"][0]["after"]))
+		self.assertEqual(("Reem", "Factory", 10.0, 13.0), (second["by_name"], second["side_label"], second["lines"][0]["before"], second["lines"][0]["after"]))
+		self.assertEqual((13.0, 13.0), (out["final"][0]["declared"], out["final"][0]["final"]))
+
+	def test_a_manager_transit_correction_is_a_corrected_event_then_confirmed(self):
+		doc = self._doc(
+			[self._row("Mango Large", 8.0, declared=10.0, name="r1")],
+			status=svc.STATUS_CONFIRMED,
+			from_warehouse=None,
+			declared_side=svc.SIDE_TO,
+			awaiting_side=svc.SIDE_FROM,
+			was_changed=1,
+		)
+		versions = [
+			self._version(
+				"manager@jarz.test",
+				"2026-12-01 09:00:00",
+				changed=[["status", "Pending", "Confirmed"], ["was_changed", 0, 1]],
+				row_changed=[["items", 1, "r1", [["qty", 10.0, 8.0], ["matched_qty", 0, 8.0]]]],
+			)
+		]
+		out = self._history(doc, versions)
+		self.assertEqual(["corrected", "confirmed"], [e["type"] for e in out["events"]])
+		corrected = out["events"][0]
+		self.assertEqual(("Mona", svc.MANAGER_LABEL), (corrected["by_name"], corrected["side_label"]))
+		self.assertEqual((10.0, 8.0), (corrected["lines"][0]["before"], corrected["lines"][0]["after"]))
+		self.assertEqual("Mona", out["events"][1]["by_name"])
+		self.assertTrue(out["complete"])
+
+	def test_matched_qty_only_row_changes_are_ignored(self):
+		doc = self._doc([self._row("Mango Large", 13.0, name="r1")])
+		versions = [
+			self._version(
+				"manager@jarz.test",
+				"2026-12-01 09:00:00",
+				row_changed=[
+					["items", 1, "r1", [["matched_qty", 0, 13.0], ["written_off_qty", 0, 1.0], ["returned_qty", 0, 1.0]]]
+				],
+			)
+		]
+		out = self._history(doc, versions)
+		self.assertEqual([], out["events"])
+		self.assertTrue(out["complete"])
+		self.assertEqual(13.0, out["declared"]["items"][0]["qty"])
+
+	def test_rejected_carries_the_reason_and_the_awaiting_side(self):
+		doc = self._doc(
+			[self._row("Mango Large", 13.0)],
+			status=svc.STATUS_REJECTED,
+			reject_reason="Wrong count",
+		)
+		versions = [
+			self._version("hassan@jarz.test", "2026-11-30 16:00:00", changed=[["status", "Pending", "Rejected"]])
+		]
+		out = self._history(doc, versions)
+		self.assertEqual(1, len(out["events"]))
+		event = out["events"][0]
+		self.assertEqual(("rejected", "Hassan", "Dokki", "Wrong count"), (event["type"], event["by_name"], event["side_label"], event["reason"]))
+
+	def test_malformed_and_empty_versions_are_skipped(self):
+		doc = self._doc([self._row("Mango Large", 13.0)])
+		versions = [
+			{"owner": "x", "creation": "2026-11-30 10:00:00", "data": "{not json"},
+			{"owner": "x", "creation": "2026-11-30 10:01:00", "data": None},
+			{"owner": "x", "creation": "2026-11-30 10:02:00", "data": json.dumps({"added": [["items"], 5]})},
+			self._version("hassan@jarz.test", "2026-11-30 10:03:00", changed=[["modified", "a", "b"]]),
+		]
+		out = self._history(doc, versions)
+		self.assertEqual([], out["events"])
+		self.assertTrue(out["complete"])
+
+	def test_without_versions_it_falls_back_to_declared_qty_and_is_incomplete(self):
+		doc = self._doc(
+			[self._row("Mango Large", 10.0, declared=13.0), self._row("Molten Large", 4.0, declared=0.0)],
+			was_changed=1,
+			awaiting_side=svc.SIDE_FROM,
+			last_proposed_by="hassan@jarz.test",
+			last_proposed_at="2026-11-30 16:44:41",
+		)
+		out = self._history(doc, [])
+		self.assertFalse(out["complete"])
+		self.assertEqual([("Mango Large", 13.0)], [(i["item_code"], i["qty"]) for i in out["declared"]["items"]])
+		self.assertEqual(1, len(out["events"]))
+		event = out["events"][0]
+		self.assertEqual(("changed", "Hassan", "Dokki", "2026-11-30 16:44:41"), (event["type"], event["by_name"], event["side_label"], event["at"]))
+		self.assertEqual(
+			[("Mango Large", 13.0, 10.0), ("Molten Large", None, 4.0)],
+			[(ln["item_code"], ln["before"], ln["after"]) for ln in event["lines"]],
+		)
+
+	def test_an_untouched_handover_without_versions_is_complete(self):
+		out = self._history(self._doc([self._row("Mango Large", 13.0)]), [])
+		self.assertTrue(out["complete"])
+		self.assertEqual([], out["events"])
+
+	def test_an_actor_whose_scope_excludes_both_sides_is_refused(self):
+		doc = self._doc([self._row("Mango Large", 13.0)], from_warehouse=FACTORY, to_warehouse=DOKKI)
+		with self.assertRaises(frappe.PermissionError):
+			self._history(doc, [], actor=_branch_actor(user="zam@jarz.test", profile="Zamalek"))
+
+	def test_a_party_to_the_handover_may_read_it(self):
+		doc = self._doc([self._row("Mango Large", 13.0)])
+		out = self._history(doc, [], actor=_branch_actor())
+		self.assertEqual("HND-2026-00025", out["name"])
+
+	def test_a_scope_of_none_sees_everything(self):
+		actor = _manager_actor()
+		self.assertIsNone(actor.my_scope())
+		doc = self._doc([self._row("Mango Large", 13.0)], from_warehouse=ZAMALEK, to_warehouse=DOKKI)
+		self.assertEqual("Zamalek", self._history(doc, [], actor=actor)["from_label"])
+
+	def test_the_api_wrapper_delegates(self):
+		with patch.object(handover_api.service, "handover_history", return_value={"ok": 1}) as fn:
+			self.assertEqual({"ok": 1}, handover_api.get_handover_history("HND-1", pos_profile="Dokki"))
+		fn.assert_called_once_with("HND-1", pos_profile="Dokki")
+
 
 if __name__ == "__main__":
 	unittest.main()

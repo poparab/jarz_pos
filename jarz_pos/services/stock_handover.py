@@ -2120,6 +2120,294 @@ def list_handovers(
 	return out
 
 
+# ---------------------------------------------------------------------------
+# Edit history (read-only; rebuilt from the document's Versions)
+# ---------------------------------------------------------------------------
+
+_HISTORY_EPS = 1e-9
+_STATUS_EVENTS = {
+	STATUS_CONFIRMED: EVENT_CONFIRMED,
+	STATUS_REJECTED: EVENT_REJECTED,
+	STATUS_CANCELLED: EVENT_CANCELLED,
+}
+EVENT_CORRECTED = "corrected"
+
+
+def _as_list(value: Any) -> list[Any]:
+	return value if isinstance(value, (list, tuple)) else []
+
+
+def _parse_version(raw: Any) -> dict[str, Any] | None:
+	"""One Version row as ``{owner, at, added, removed, qty_changes, fields}``; ``None`` if unreadable."""
+	data = _g(raw, "data")
+	if isinstance(data, (str, bytes)):
+		try:
+			data = json.loads(data)
+		except Exception:
+			return None
+	if not isinstance(data, dict):
+		return None
+	added: list[dict[str, Any]] = []
+	removed: list[dict[str, Any]] = []
+	for target, key in ((added, "added"), (removed, "removed")):
+		for entry in _as_list(data.get(key)):
+			entry = _as_list(entry)
+			if len(entry) >= 2 and entry[0] == "items" and isinstance(entry[1], dict):
+				if entry[1].get("item_code"):
+					target.append(entry[1])
+	qty_changes: list[tuple[str, float]] = []  # (row name, old qty)
+	for entry in _as_list(data.get("row_changed")):
+		entry = _as_list(entry)
+		if len(entry) < 4 or entry[0] != "items":
+			continue
+		for change in _as_list(entry[3]):
+			change = _as_list(change)
+			if len(change) >= 3 and change[0] == "qty" and entry[2]:
+				qty_changes.append((str(entry[2]), flt(change[1])))
+	fields: dict[str, tuple[Any, Any]] = {}
+	for change in _as_list(data.get("changed")):
+		change = _as_list(change)
+		if len(change) >= 3 and isinstance(change[0], str):
+			fields[change[0]] = (change[1], change[2])
+	return {
+		"owner": _g(raw, "owner"),
+		"at": _g(raw, "creation"),
+		"added": added,
+		"removed": removed,
+		"qty_changes": qty_changes,
+		"fields": fields,
+	}
+
+
+def _undo_version(state: dict[str, float], v: dict[str, Any], row_code: dict[str, str]) -> dict[str, float]:
+	"""The item quantities as they were just before version *v* (``state`` = just after it)."""
+	before = dict(state)
+	for row in v["added"]:
+		before.pop(row["item_code"], None)
+	restored: dict[str, float] = {}
+	for row in v["removed"]:
+		code = row["item_code"]
+		restored[code] = restored.get(code, 0.0) + flt(row.get("qty"))
+	before.update(restored)
+	for row_name, old_qty in v["qty_changes"]:
+		code = row_code.get(row_name)
+		if code:
+			before[code] = old_qty
+	return before
+
+
+def _diff_lines(
+	before: dict[str, float], after: dict[str, float]
+) -> list[tuple[str, float | None, float | None]]:
+	lines: list[tuple[str, float | None, float | None]] = []
+	for code in list(after) + [c for c in before if c not in after]:
+		b, a = before.get(code), after.get(code)
+		if b is None or a is None or abs(b - a) > _HISTORY_EPS:
+			lines.append((code, b, a))
+	return lines
+
+
+def handover_history(name: str, pos_profile: str | None = None) -> dict[str, Any]:
+	"""Before/after per item for every edit made to a handover, rebuilt from its Versions.
+
+	Starts from the current items and undoes the Versions newest to oldest to get the
+	declared state, then walks them oldest to newest, one event per quantity edit or
+	closing status change. Read-only.
+	"""
+	doc = frappe.get_doc(DOCTYPE, name)
+	actor = _build_actor(pos_profile)
+	sides = actor.sides
+	from_wh = _g(doc, "from_warehouse") or None
+	to_wh = _g(doc, "to_warehouse") or None
+	scope = actor.my_scope()
+	if scope is not None and from_wh not in scope and to_wh not in scope:
+		_refuse_side(actor, from_wh or to_wh or "", _("see the history of this handover"))
+
+	current_rows = list(_g(doc, "items") or [])
+	current: dict[str, float] = {}
+	row_code: dict[str, str] = {}
+	meta: dict[str, dict[str, Any]] = {}
+
+	def remember(row: Any) -> None:
+		code = _g(row, "item_code")
+		if not code:
+			return
+		if _g(row, "name"):
+			row_code[str(_g(row, "name"))] = code
+		known = meta.setdefault(code, {})
+		for key in ("item_name", "stock_uom"):
+			if not known.get(key) and _g(row, key):
+				known[key] = _g(row, key)
+
+	for row in current_rows:
+		remember(row)
+		code = _g(row, "item_code")
+		if code:
+			current[code] = round(current.get(code, 0.0) + flt(_g(row, "qty")), QTY_DP)
+
+	raw_versions = frappe.get_all(
+		"Version",
+		filters={"ref_doctype": DOCTYPE, "docname": name},
+		fields=["owner", "creation", "data"],
+		order_by="creation asc",
+	)
+	versions: list[dict[str, Any]] = []
+	for raw in raw_versions or []:
+		parsed = _parse_version(raw)
+		if parsed:
+			versions.append(parsed)
+			for row in parsed["added"] + parsed["removed"]:
+				remember(row)
+
+	# states[i] = quantities just before version i; states[-1] = now.
+	states: list[dict[str, float]] = [dict(current)]
+	for v in reversed(versions):
+		states.insert(0, _undo_version(states[0], v, row_code))
+
+	touches_items = any(v["added"] or v["removed"] or v["qty_changes"] for v in versions)
+	complete = True
+	declared_state = states[0]
+	fallback_lines: list[tuple[str, float | None, float | None]] = []
+	if not touches_items:
+		declared_by_row = {
+			_g(r, "item_code"): flt(_g(r, "declared_qty")) for r in current_rows if _g(r, "item_code")
+		}
+		if cint(_g(doc, "was_changed")) or any(
+			abs(declared_by_row.get(c, 0.0) - q) > _HISTORY_EPS for c, q in current.items()
+		):
+			complete = False
+			declared_state = {c: d for c, d in declared_by_row.items() if d > 0}
+			fallback_lines = _diff_lines(declared_state, current)
+
+	declared_side = _g(doc, "declared_side")
+	awaiting: str | None = (
+		SIDE_MANAGER if _is_dispatch(doc) else (_other_side(declared_side) if declared_side else None)
+	)
+
+	def side_label(side: str | None) -> str | None:
+		if side == SIDE_MANAGER:
+			return MANAGER_LABEL
+		wh = _side_warehouse(doc, side)
+		return sides.label(wh) if wh else None
+
+	last_by = _g(doc, "last_proposed_by")
+	declared_by = _g(doc, "declared_by")
+	names = _user_names([v["owner"] for v in versions] + [declared_by, last_by])
+
+	def who(user: Any) -> str | None:
+		return names.get(user, user) if user else None
+
+	events: list[dict[str, Any]] = []
+	if fallback_lines:
+		now_awaiting = _g(doc, "awaiting_side")
+		proposer = _other_side(now_awaiting) if now_awaiting in (SIDE_FROM, SIDE_TO) else None
+		events.append(
+			{
+				"type": EVENT_CHANGED,
+				"by_name": who(last_by),
+				"side_label": side_label(proposer),
+				"at": _iso(_g(doc, "last_proposed_at")),
+				"reason": None,
+				"lines": fallback_lines,
+			}
+		)
+
+	for i, v in enumerate(versions):
+		fields = v["fields"]
+		old_awaiting, new_awaiting = fields.get("awaiting_side", (None, None))
+		acting = old_awaiting or awaiting
+		if new_awaiting:
+			awaiting = new_awaiting
+		by_name = who(v["owner"])
+		at = _iso(v["at"])
+		lines = _diff_lines(states[i], states[i + 1])
+		if lines:
+			corrected = not v["added"] and not v["removed"]
+			events.append(
+				{
+					"type": EVENT_CORRECTED if corrected else EVENT_CHANGED,
+					"by_name": by_name,
+					"side_label": MANAGER_LABEL if corrected else side_label(acting),
+					"at": at,
+					"reason": None,
+					"lines": lines,
+				}
+			)
+		status = fields.get("status", (None, None))[1]
+		if status in _STATUS_EVENTS:
+			if status == STATUS_CANCELLED:
+				acted_side = _other_side(acting) if acting in (SIDE_FROM, SIDE_TO) else None
+			else:
+				acted_side = acting
+			events.append(
+				{
+					"type": _STATUS_EVENTS[status],
+					"by_name": by_name,
+					"side_label": side_label(acted_side),
+					"at": at,
+					"reason": (_g(doc, "reject_reason") or None) if status == STATUS_REJECTED else None,
+					"lines": [],
+				}
+			)
+
+	codes: list[str] = []
+	for state in states + [declared_state]:
+		for code in state:
+			if code not in codes:
+				codes.append(code)
+	missing = [c for c in codes if not (meta.get(c, {}).get("item_name") and meta.get(c, {}).get("stock_uom"))]
+	if missing:
+		try:
+			item_rows = _item_meta(missing)
+		except Exception:
+			item_rows = {}
+		for code in missing:
+			known = meta.setdefault(code, {})
+			item = item_rows.get(code) or {}
+			known["item_name"] = known.get("item_name") or item.get("item_name")
+			known["stock_uom"] = known.get("stock_uom") or item.get("stock_uom")
+
+	def item_name(code: str) -> str:
+		return meta.get(code, {}).get("item_name") or code
+
+	def ident(code: str) -> dict[str, Any]:
+		return {
+			"item_code": code,
+			"item_name": item_name(code),
+			"stock_uom": meta.get(code, {}).get("stock_uom") or DEFAULT_UOM,
+		}
+
+	for ev in events:
+		ev["lines"] = [
+			{**ident(c), "before": None if b is None else flt(b), "after": None if a is None else flt(a)}
+			for c, b, a in ev["lines"]
+		]
+
+	return {
+		"name": _g(doc, "name") or name,
+		"status": _g(doc, "status"),
+		"kind": _kind(doc),
+		"from_label": sides.label(from_wh) if from_wh else UNKNOWN_SENDER_LABEL,
+		"to_label": sides.label(to_wh) if to_wh else None,
+		"complete": complete,
+		"declared": {
+			"by_name": who(declared_by),
+			"side_label": side_label(declared_side) if declared_side in (SIDE_FROM, SIDE_TO) else None,
+			"at": _iso(_g(doc, "declared_at")),
+			"items": [{**ident(c), "qty": flt(q)} for c, q in declared_state.items()],
+		},
+		"events": events,
+		"final": [
+			{
+				**ident(c),
+				"declared": None if c not in declared_state else flt(declared_state[c]),
+				"final": None if c not in current else flt(current[c]),
+			}
+			for c in sorted(codes, key=lambda c: (item_name(c).lower(), c))
+		],
+	}
+
+
 def respond(
 	name: str,
 	action: str,

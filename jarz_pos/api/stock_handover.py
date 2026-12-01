@@ -71,6 +71,12 @@ def list_handovers(
 	return service.list_handovers(my_warehouse=my_warehouse, pos_profile=pos_profile, limit=limit)
 
 
+@frappe.whitelist(methods=["GET", "POST"])
+def get_handover_history(name: str, pos_profile: str | None = None) -> dict[str, Any]:
+	"""Before/after per item of every edit made to a handover (``declared``, ``events``, ``final``)."""
+	return service.handover_history(name, pos_profile=pos_profile)
+
+
 @frappe.whitelist(methods=["POST"])
 def respond(
 	name: str,
