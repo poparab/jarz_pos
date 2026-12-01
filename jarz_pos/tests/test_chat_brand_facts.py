@@ -861,8 +861,36 @@ class RegistryAlignmentTest(unittest.TestCase):
 			("a fat-free dessert", "fat content"),
 			("قليل الدسم", "fat content"),
 			("Mango خالي من الدهون", "fat content"),
+			# «لو فات» as "low fat": after a product word, or written as one word.
+			("بنستخدم كريمة لو فات", "fat content"),
+			("Mango لو فات متوفر؟", "fat content"),
+			("الجبنة لوفات", "fat content"),
+			# The cream wordings still warn without «ال», and «كل ... طبيعي» about what goes in.
+			("كريم طبيعي", "natural cream or cream cheese"),
+			("كريمة فريش", "natural cream or cream cheese"),
+			("كل حاجة فيها طبيعي", "natural cream or cream cheese"),
+			("كل المكونات طبيعية", "natural cream or cream cheese"),
+			("كل اللي بنستخدمه في الحلويات طبيعي", "natural cream or cream cheese"),
 		):
 			self.assertIn(
+				f"claim not approved ({label}): remove it or a team member must confirm",
+				d.claim_warnings(text, ALL_TOPICS, CALORIES),
+				text,
+			)
+		# Everyday Egyptian wording that only looks like a claim (review of a393da8):
+		# «لو فات» = "if ... passes", «كريم/كريمة» = a name, «طبيعي» = "normal".
+		for text, label in (
+			("لو فات ميعاد التوصيل كلمنا", "fat content"),
+			("الكريمة لو فات عليها يوم برا التلاجة هتبوظ", "fat content"),
+			("Mango لو فات عليه يومين", "fat content"),
+			("يا كريم الطلب هيوصل فريش", "natural cream or cream cheese"),
+			("يا كريمة الأوردر هيوصل طازة", "natural cream or cream cheese"),
+			("كريم الطلب هيوصل فريش", "natural cream or cream cheese"),
+			("كل حاجة هتوصل طبيعي", "natural cream or cream cheese"),
+			("كل حاجة تمام وطبيعي", "natural cream or cream cheese"),
+			("كل اللي حصل طبيعي", "natural cream or cream cheese"),
+		):
+			self.assertNotIn(
 				f"claim not approved ({label}): remove it or a team member must confirm",
 				d.claim_warnings(text, ALL_TOPICS, CALORIES),
 				text,

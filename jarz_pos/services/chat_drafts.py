@@ -1806,11 +1806,23 @@ CLAIM_TOPICS: list[tuple[str, re.Pattern, str]] = [
 			r"\bcream(?:\s*cheese)?\s+(?:is|we\s+use\s+is)\s+(?:all\s+|100%\s+)?(?:natural|real|pure)\b|"
 			r"\beverything\s+(?:we\s+use|in\s+it|inside)\s+is\s+(?:all\s+)?natural\b|"
 			r"\ball\s+(?:of\s+)?(?:our|the)\s+ingredients\s+are\s+(?:all\s+)?natural\b|"
-			rf"(?<![{_ARABIC_LETTERS}])(?:[وبلكف]?ال|[وبلكف])?(?:كريم\s*تشيز|كريمة|كريمه|كريم\s*شانتيه|كريم)"
+			# «كريم» / «كريمة» are also names (Karim, Karima): not after «يا», and a bare
+			# «كريم» (no «ال», «تشيز» or «شانتيه») only with the adjective right after it,
+			# so «يا كريم الطلب هيوصل فريش» passes.
+			rf"(?<![{_ARABIC_LETTERS}])(?<!يا )(?:(?:[وبلكف]?ال|[وبلكف])?(?:كريم\s*تشيز|كريمة|كريمه|كريم\s*شانتيه)"
+			rf"|[وبلكف]?الكريم)(?![{_ARABIC_LETTERS}])"
 			rf"(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}\s+(?:ال)?(?:طبيعي|طبيعية|طبيعيه|طبيعى|فريش|طازة|طازجة|حقيقي|حقيقية)"
 			rf"(?![{_ARABIC_LETTERS}])|"
-			rf"(?<![{_ARABIC_LETTERS}])كل\s+(?:اللي|الي|إللي|المكونات|حاجة|حاجه)(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}"
-			rf"\s+(?:طبيعي|طبيعية|طبيعيه|طبيعى)(?![{_ARABIC_LETTERS}])",
+			rf"(?<![{_ARABIC_LETTERS}])(?<!يا )[وبلكف]?كريم\s+(?:طبيعي|طبيعية|طبيعيه|طبيعى|فريش|طازة|طازجة|حقيقي|حقيقية)"
+			rf"(?![{_ARABIC_LETTERS}])|"
+			# In Egyptian «طبيعي» is also "normal": «كل حاجة هتوصل طبيعي» is not a claim.
+			# Only the ingredients, or «كل اللي/حاجة» with a word about what goes in.
+			rf"(?<![{_ARABIC_LETTERS}])كل\s+(?:ال)?(?:مكونات|خامات|مكوناتنا|خاماتنا)(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}"
+			rf"\s+(?:طبيعي|طبيعية|طبيعيه|طبيعى)(?![{_ARABIC_LETTERS}])|"
+			rf"(?<![{_ARABIC_LETTERS}])كل\s+(?:اللي|الي|إللي|حاجة|حاجه)\s+"
+			rf"(?:بنستخدمه|بنستخدمها|بنستعمله|بنستعملها|بنحطه|بنحطها|فيها|فيه|جواها|جواه|جوه|داخل|داخله|داخلة"
+			rf"|مستخدم|مستخدمة|مستخدمه)(?![{_ARABIC_LETTERS}])"
+			rf"(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}\s+(?:طبيعي|طبيعية|طبيعيه|طبيعى)(?![{_ARABIC_LETTERS}])",
 			"Natural cream cheese",
 		),
 		(
@@ -1857,8 +1869,14 @@ HELD_CLAIMS: list[tuple[str, re.Pattern]] = [
 				"دهونه قليلة",
 				"قليل الدهون",
 				"قليلة الدهون",
-				"لو فات",
-			),
+				"لوفات",
+			)
+			# «لو فات» is also "if ... passes" (لو فات ميعاد التوصيل كلمنا): only after a
+			# product word, and not when time or «عليه» follows.
+			+ rf"|(?<![{_ARABIC_LETTERS}])(?<!يا )(?:(?:[وبلكف]?ال)?(?:كريمة|كريمه|كريم|جبنة|جبنه|لبن|حليب|زبدة|زبده"
+			rf"|زبادي|منتج|نسخة|نسخه)|[A-Za-z]+)(?:\s+[{_ARABIC_LETTERS}]+){{0,2}}\s+لو\s+فات(?![{_ARABIC_LETTERS}])"
+			rf"(?!\s+(?:عليه|عليها|عليهم|عليك|عليكي|عليكم|علي|على|عن|من|ال[{_ARABIC_LETTERS}]+|\d|يوم|يومين|ايام|أيام"
+			rf"|ساعة|ساعه|ساعتين|ساعات|وقت|شهر|اسبوع|أسبوع|معاد|ميعاد)(?![{_ARABIC_LETTERS}]))",
 		),
 	]
 ]
