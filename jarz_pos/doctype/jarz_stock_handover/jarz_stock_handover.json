@@ -37,7 +37,8 @@
   "carton_plan",
   "client_request_id",
   "transit_warehouse",
-  "transit_entry"
+  "transit_entry",
+  "actor_log"
  ],
  "fields": [
   {
@@ -285,11 +286,19 @@
    "options": "Stock Entry",
    "read_only": 1,
    "search_index": 1
+  },
+  {
+   "description": "Who acted for which side (JSON list of user, side, action, at, as_test). One person may act for only one side of a handover.",
+   "fieldname": "actor_log",
+   "fieldtype": "Long Text",
+   "hidden": 1,
+   "label": "Actor Log",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-21 12:00:00.000000",
+ "modified": "2026-12-02 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Stock Handover",

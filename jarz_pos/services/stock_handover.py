@@ -17,8 +17,17 @@ Sides are warehouses:
 * the **factory** is the Company's ``default_fg_warehouse``; the production team
   (``ROLES.PRODUCTION_EXECUTE``) and managers (``ROLES.STOCK_TRANSFER``) act for it;
 * a **branch** is any warehouse an enabled POS Profile sells from; a user acts
-  for it with their OWN open shift (POS Opening Entry) on a POS Profile they are
-  assigned to whose warehouse it is -- or as a manager.
+  for it ONLY with their OWN open shift (POS Opening Entry) on a POS Profile they
+  are assigned to whose warehouse it is. The manager role grants no branch side
+  (Feature: handover-one-side): managers see every handover, but a row awaiting a
+  branch is that branch's to answer.
+
+One person, one side: a user who acted for one side of a handover (declared it,
+changed it, confirmed / rejected / cancelled it) can never act for its OTHER side
+(``actor_log``, see :func:`_acted_sides`). A ``JARZ Side Tester`` may pass
+``act_as`` (the factory or one branch warehouse) to act as exactly that side;
+under a switch the one-side rules are skipped and every action is logged
+``as_test``.
 
 Branch users never send their own warehouse as a free choice nor a date: the
 branch side is derived from ``pos_profile`` + the open shift and checked against
@@ -157,6 +166,17 @@ _TRANSIT_NOTE_PREFIX = "Transit: "
 _TRANSIT_UPDATE_APP = "Update the app to match transit sends."
 _CONFIDENCES = ("high", "medium", "low")
 
+#: ``act_as`` value meaning "my real roles" (the same as sending nothing).
+ACT_AS_MANAGER = "manager"
+KIND_MANAGER = "manager"
+
+#: ``action`` of an ``actor_log`` entry (one per one-to-one action).
+ACTION_DECLARE = "declare"
+ACTION_CHANGE = "change"
+ACTION_CONFIRM = "confirm"
+ACTION_REJECT = "reject"
+ACTION_CANCEL = "cancel"
+
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -234,6 +254,14 @@ def _has_carton_plan_column() -> bool:
 	"""False between deploy and ``bench migrate`` (the column is not there yet)."""
 	try:
 		return bool(frappe.db.has_column(DOCTYPE, "carton_plan"))
+	except Exception:
+		return False
+
+
+def _has_actor_log_column() -> bool:
+	"""False between deploy and ``bench migrate`` (the column is not there yet)."""
+	try:
+		return bool(frappe.db.has_column(DOCTYPE, "actor_log"))
 	except Exception:
 		return False
 
@@ -378,6 +406,7 @@ class _Actor:
 		assigned_profiles: Iterable[str],
 		open_profiles: Iterable[str],
 		pos_profile: str | None = None,
+		act_as: str | None = None,
 	):
 		self.user = user
 		self.roles = set(roles or [])
@@ -391,6 +420,11 @@ class _Actor:
 		self.assigned_profiles = set(assigned_profiles or [])
 		self.open_profiles = set(open_profiles or [])
 		self.pos_profile = (pos_profile or "").strip() or None
+		self.can_switch_side = ROLES.JARZ_SIDE_TESTER in self.roles
+		#: The side a tester switched to (a warehouse) and its kind; ``None`` = real roles.
+		self.acting_warehouse: str | None = None
+		self.acting_kind: str | None = None
+		self._apply_switch(act_as)
 		# warehouse -> the POS Profile the user's own open shift covers it with.
 		# With ``pos_profile`` given only that profile counts; without it, every
 		# profile the user has an open shift on.
@@ -402,14 +436,71 @@ class _Actor:
 				if warehouse:
 					self.shift_warehouses.setdefault(warehouse, profile)
 
+	def _apply_switch(self, act_as: str | None) -> None:
+		"""Narrow this actor to ONE side for a ``JARZ Side Tester`` (``act_as``), or throw.
+
+		``"manager"`` (or nothing) keeps the real roles. The factory warehouse acts
+		only as the factory; a branch warehouse acts only as that branch, exactly like
+		staff with an open shift on its first enabled POS Profile (or on the
+		*pos_profile* passed, when that profile is one of the branch's).
+		"""
+		key = str(act_as or "").strip()
+		if not key or key.lower() == ACT_AS_MANAGER:
+			return
+		if not self.can_switch_side:
+			frappe.throw(
+				_("Not permitted: only a {0} can act as another side.").format(ROLES.JARZ_SIDE_TESTER),
+				frappe.PermissionError,
+			)
+		sides = self.sides
+		if sides.is_factory(key):
+			self.acting_kind = KIND_FACTORY
+			self.is_production = True
+			self.assigned_profiles = set()
+			self.open_profiles = set()
+			self.pos_profile = None
+		elif sides.is_branch(key):
+			profiles = sides.branch_profiles.get(key) or []
+			profile = self.pos_profile if self.pos_profile in profiles else profiles[0]
+			self.acting_kind = KIND_BRANCH
+			self.is_production = False
+			self.assigned_profiles = {profile}
+			self.open_profiles = {profile}
+			self.pos_profile = profile
+		else:
+			frappe.throw(_("Unknown side to act as: {0}. Pick the Factory or a branch.").format(key))
+		self.acting_warehouse = key
+		self.is_manager = False
+		self.can_direct = False
+
+	@property
+	def switched(self) -> bool:
+		"""True while a tester acts as one side (the one-side rules are skipped, actions logged as tests)."""
+		return bool(self.acting_warehouse)
+
+	def acting_as(self) -> dict[str, Any] | None:
+		if not self.acting_warehouse:
+			return None
+		return {
+			"key": self.acting_warehouse,
+			"label": self.sides.label(self.acting_warehouse),
+			"kind": self.acting_kind,
+		}
+
 	def can_act_for(self, warehouse: str | None) -> bool:
+		"""Factory: production or management. Branch: ONLY the user's own open shift there.
+
+		The manager role grants no branch side (owner, 2026-12-02, after HND-2026-00028).
+		A warehouse that is neither (a disabled branch, a removed side) stays the
+		managers' to answer, as its pushes already go to them.
+		"""
 		if not warehouse:
 			return False
-		if self.is_manager:
+		if self.sides.is_factory(warehouse) and (self.is_production or self.is_manager):
 			return True
-		if self.is_production and self.sides.is_factory(warehouse):
+		if warehouse in self.shift_warehouses:
 			return True
-		return warehouse in self.shift_warehouses
+		return self.is_manager and not self.sides.is_known(warehouse)
 
 	def my_scope(self) -> set[str] | None:
 		"""The warehouses this user acts for; ``None`` = every side (manager)."""
@@ -421,7 +512,7 @@ class _Actor:
 		return scope
 
 
-def _build_actor(pos_profile: str | None = None) -> _Actor:
+def _build_actor(pos_profile: str | None = None, act_as: str | None = None) -> _Actor:
 	user = frappe.session.user
 	sides = _load_sides()
 	return _Actor(
@@ -431,7 +522,194 @@ def _build_actor(pos_profile: str | None = None) -> _Actor:
 		assigned_profiles=get_user_pos_profiles(user),
 		open_profiles=_open_shift_profiles(user),
 		pos_profile=pos_profile,
+		act_as=act_as,
 	)
+
+
+def _switch_options(sides: _Sides) -> list[dict[str, Any]]:
+	"""What a ``JARZ Side Tester`` may switch to: real roles, the factory, each branch."""
+	options: list[dict[str, Any]] = [{"key": ACT_AS_MANAGER, "label": MANAGER_LABEL, "kind": KIND_MANAGER}]
+	if sides.factory:
+		options.append({"key": sides.factory, "label": FACTORY_LABEL, "kind": KIND_FACTORY})
+	for warehouse in sides.branch_warehouses():
+		options.append({"key": warehouse, "label": sides.label(warehouse), "kind": KIND_BRANCH})
+	return options
+
+
+# ---------------------------------------------------------------------------
+# One person, one side (actor_log)
+# ---------------------------------------------------------------------------
+
+
+def _parse_actor_log(raw: Any) -> list[dict[str, Any]]:
+	"""The ``actor_log`` entries (a JSON list of dicts); anything unreadable is ``[]``."""
+	if not raw:
+		return []
+	entries = raw
+	if isinstance(raw, str):
+		try:
+			entries = json.loads(raw)
+		except Exception:
+			return []
+	if not isinstance(entries, list):
+		return []
+	return [e for e in entries if isinstance(e, dict)]
+
+
+def _append_actor_log(doc: Any, actor: _Actor, side: str | None, action: str) -> None:
+	"""Record that *actor* acted for *side* of *doc* (saved with the doc's next save)."""
+	entries = _parse_actor_log(_g(doc, "actor_log"))
+	entries.append(
+		{
+			"user": actor.user,
+			"side": side if side in (SIDE_FROM, SIDE_TO) else None,
+			"action": action,
+			"at": _iso(_now()),
+			"as_test": bool(actor.switched),
+		}
+	)
+	doc.actor_log = json.dumps(entries, separators=(",", ":"))
+
+
+def _declare_log(user: str, side: str, as_test: bool) -> str:
+	"""The ``actor_log`` a new handover starts with: its declarer acting for *side*."""
+	entry = {
+		"user": user,
+		"side": side,
+		"action": ACTION_DECLARE,
+		"at": _iso(_now()),
+		"as_test": bool(as_test),
+	}
+	return json.dumps([entry], separators=(",", ":"))
+
+
+def _acted_sides(row: Any, user: str | None) -> set[str]:
+	"""The sides (``From`` / ``To``) *user* has acted for on *row*.
+
+	Read off ``actor_log``, together with what the row itself still says (so a row
+	declared before the log existed is covered): its declarer acted for
+	``declared_side``; while Pending, its latest proposer acted for the side
+	opposite ``awaiting_side``.
+	"""
+	if not user:
+		return set()
+	acted = {
+		e.get("side")
+		for e in _parse_actor_log(_g(row, "actor_log"))
+		if e.get("user") == user and e.get("side") in (SIDE_FROM, SIDE_TO)
+	}
+	declared_side = _g(row, "declared_side")
+	if _g(row, "declared_by") == user and declared_side in (SIDE_FROM, SIDE_TO):
+		acted.add(declared_side)
+	awaiting = _g(row, "awaiting_side")
+	if (
+		_g(row, "status") == STATUS_PENDING
+		and _g(row, "last_proposed_by") == user
+		and awaiting in (SIDE_FROM, SIDE_TO)
+	):
+		acted.add(_other_side(awaiting))
+	return acted
+
+
+def _acted_for_other_side(row: Any, actor: _Actor, side: str | None) -> bool:
+	"""True when *actor* already acted for the side opposite *side* (never under a tester switch)."""
+	if actor.switched or side not in (SIDE_FROM, SIDE_TO):
+		return False
+	return _other_side(side) in _acted_sides(row, actor.user)
+
+
+def _refuse_other_side(row: Any, actor: _Actor, side: str | None, what: str) -> None:
+	"""Throw when *actor* would act for *side* after acting for the other side of *row*."""
+	if not _acted_for_other_side(row, actor, side):
+		return
+	other_wh = _side_warehouse(row, _other_side(side))
+	frappe.throw(
+		_(
+			"You already acted for {0} on this handover, so you cannot {1} it for {2}. "
+			"One person acts for one side only."
+		).format(
+			actor.sides.label(other_wh) if other_wh else UNKNOWN_SENDER_LABEL,
+			what,
+			actor.sides.label(_side_warehouse(row, side)),
+		),
+		frappe.PermissionError,
+	)
+
+
+def _test_actions(row: Any, names: dict[str, str], sides: _Sides) -> list[dict[str, Any]]:
+	"""The ``as_test`` entries of *row*'s ``actor_log``, labelled for the app."""
+	out: list[dict[str, Any]] = []
+	for e in _parse_actor_log(_g(row, "actor_log")):
+		if not e.get("as_test"):
+			continue
+		user = e.get("user")
+		side = e.get("side")
+		warehouse = _side_warehouse(row, side)
+		out.append(
+			{
+				"user_name": names.get(user, user) if user else None,
+				"side_label": sides.label(warehouse) if warehouse else None,
+				"action": e.get("action"),
+				"at": e.get("at"),
+			}
+		)
+	return out
+
+
+def _test_log_users(rows: Iterable[Any]) -> list[str]:
+	return [
+		e.get("user")
+		for row in rows
+		for e in _parse_actor_log(_g(row, "actor_log"))
+		if e.get("as_test") and e.get("user")
+	]
+
+
+def _on_shift_by_warehouse(sides: _Sides) -> dict[str, list[str]]:
+	"""Branch warehouse -> full names of the users with an open shift on one of its POS Profiles.
+
+	ONE query for a whole list call (open, submitted POS Opening Entries joined to
+	User). A failure is logged and reads as nobody on shift.
+	"""
+	try:
+		rows = frappe.db.sql(
+			"""
+			SELECT poe.pos_profile AS pos_profile, poe.user AS user,
+			       IFNULL(NULLIF(u.full_name, ''), poe.user) AS full_name
+			FROM `tabPOS Opening Entry` poe
+			LEFT JOIN `tabUser` u ON u.name = poe.user
+			WHERE poe.docstatus = 1 AND poe.status = %(status)s
+			ORDER BY full_name
+			""",
+			{"status": "Open"},
+			as_dict=True,
+		)
+	except Exception:
+		_safe_log("stock_handover: on-shift lookup failed")
+		return {}
+	out: dict[str, list[str]] = {}
+	for r in rows or []:
+		warehouse = sides.profile_warehouse.get(str(_g(r, "pos_profile") or "").strip())
+		user = _g(r, "user")
+		if not warehouse or not user or user == "Guest":
+			continue
+		name = str(_g(r, "full_name") or user)
+		names = out.setdefault(warehouse, [])
+		if name not in names:
+			names.append(name)
+	return out
+
+
+def _awaiting_branch(row: Any, sides: _Sides, dispatch_sources: Iterable[str]) -> str | None:
+	"""The branch warehouse a Pending one-to-one row is waiting on, else ``None``."""
+	if _g(row, "status") != STATUS_PENDING or _is_dispatch(row):
+		return None
+	if _group_source(row, dispatch_sources) or (_is_receipt(row) and not _g(row, "from_warehouse")):
+		return None
+	warehouse = _side_warehouse(row, _g(row, "awaiting_side"))
+	if sides.is_branch(warehouse) and not sides.is_factory(warehouse):
+		return warehouse
+	return None
 
 
 def _require_branch_profile(actor: _Actor, pos_profile: str, my_warehouse: str) -> None:
@@ -726,26 +1004,37 @@ def _can_cancel(row: Any, items: Sequence[Any], actor: _Actor) -> bool:
 		return False
 	if _is_changed(row, items):
 		return False
-	return actor.can_act_for(_side_warehouse(row, declared_side))
+	declared_wh = _side_warehouse(row, declared_side)
+	if not actor.can_act_for(declared_wh):
+		return False
+	# Cancelling acts for the DECLARED side. A manager may still withdraw a factory
+	# send before the branch answers; a branch-declared row is out of reach anyway,
+	# since a manager no longer acts for a branch (rule 1).
+	return not _acted_for_other_side(row, actor, declared_side)
 
 
 def _can_respond(row: Any, actor: _Actor, group_source: str | None = None) -> bool:
 	if _g(row, "status") != STATUS_PENDING:
 		return False
-	if _g(row, "last_proposed_by") == actor.user:
-		return False
+	own_latest = _g(row, "last_proposed_by") == actor.user
 	if _is_transit_send(row):
 		# Its stock is in transit: the transit board returns or writes it off.
 		return False
 	if _is_dispatch(row):
 		# The only answer a Dispatch takes through ``respond`` is a manager's reject.
-		return actor.is_manager
+		return bool(actor.is_manager) and not own_latest
 	if group_source:
 		return False
 	if _is_receipt(row) and not _g(row, "from_warehouse"):
 		# Unsourced: a manager matches it on the transit board.
 		return False
-	return actor.can_act_for(_side_warehouse(row, _g(row, "awaiting_side")))
+	if own_latest and not actor.switched:
+		# Nobody answers their own latest proposal (a tester under a switch may).
+		return False
+	awaiting = _g(row, "awaiting_side")
+	if not actor.can_act_for(_side_warehouse(row, awaiting)):
+		return False
+	return not _acted_for_other_side(row, actor, awaiting)
 
 
 def _serialize(
@@ -754,8 +1043,17 @@ def _serialize(
 	actor: _Actor,
 	names: dict[str, str],
 	dispatch_sources: Iterable[str] = (),
+	on_shift: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
+	"""One handover for the app.
+
+	``awaiting_on_shift``: who is on shift at the branch a Pending one-to-one row
+	waits on (from *on_shift*, built once per list call); ``test_actions``: the
+	``as_test`` entries of its ``actor_log``.
+	"""
 	sides = actor.sides
+	dispatch_sources = set(dispatch_sources or ())
+	awaiting_branch = _awaiting_branch(row, sides, dispatch_sources)
 	from_wh = _g(row, "from_warehouse") or None
 	to_wh = _g(row, "to_warehouse") or None
 	dispatch = _is_dispatch(row)
@@ -792,6 +1090,8 @@ def _serialize(
 		"reject_reason": _g(row, "reject_reason") or None,
 		"match_note": _g(row, "match_note") or None,
 		"carton_plan": _parse_carton_plan(_g(row, "carton_plan")),
+		"awaiting_on_shift": list((on_shift or {}).get(awaiting_branch, [])) if awaiting_branch else [],
+		"test_actions": _test_actions(row, names, sides),
 		"items": [
 			{
 				"item_code": _g(i, "item_code"),
@@ -807,10 +1107,13 @@ def _serialize(
 
 def _serialize_doc(doc: Any, actor: _Actor, dispatch_sources: Iterable[str] | None = None) -> dict[str, Any]:
 	items = list(_g(doc, "items") or [])
-	names = _user_names([_g(doc, "declared_by"), _g(doc, "last_proposed_by")])
+	names = _user_names([_g(doc, "declared_by"), _g(doc, "last_proposed_by")] + _test_log_users([doc]))
 	if dispatch_sources is None:
 		dispatch_sources = _pending_dispatch_sources()
-	return _serialize(doc, items, actor, names, dispatch_sources)
+	on_shift = (
+		_on_shift_by_warehouse(actor.sides) if _awaiting_branch(doc, actor.sides, dispatch_sources) else None
+	)
+	return _serialize(doc, items, actor, names, dispatch_sources, on_shift)
 
 
 # ---------------------------------------------------------------------------
@@ -1156,10 +1459,14 @@ def _insert_handover(
 	client_request_id: str | None = None,
 	transit_warehouse: str | None = None,
 	carton_plan: str | None = None,
+	as_test: bool = False,
 ) -> Any:
 	now = _now()
 	dispatch = kind == DOC_KIND_DISPATCH
-	payload: dict[str, Any] = {}
+	payload: dict[str, Any] = {
+		# One person, one side: the declarer acted for the declaring side.
+		"actor_log": _declare_log(user, declared_side, as_test),
+	}
 	if transit_warehouse:
 		payload["transit_warehouse"] = transit_warehouse
 	if carton_plan and _has_carton_plan_column():
@@ -1710,15 +2017,16 @@ def _lock_with_group(name: str) -> tuple[Any, bool]:
 # ---------------------------------------------------------------------------
 
 
-def get_context(pos_profile: str | None = None) -> dict[str, Any]:
-	actor = _build_actor(pos_profile)
+def get_context(pos_profile: str | None = None, act_as: str | None = None) -> dict[str, Any]:
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	my_sides: list[dict[str, Any]] = []
 
 	profile = actor.pos_profile
 	if profile:
 		warehouse = sides.profile_warehouse.get(profile)
-		if warehouse and (actor.is_manager or actor.shift_warehouses.get(warehouse) == profile):
+		# A branch side needs the user's own open shift there; the manager role grants none.
+		if warehouse and actor.shift_warehouses.get(warehouse) == profile:
 			my_sides.append(
 				{"warehouse": warehouse, "label": profile, "kind": KIND_BRANCH, "pos_profile": profile}
 			)
@@ -1745,10 +2053,14 @@ def get_context(pos_profile: str | None = None) -> dict[str, Any]:
 		"counterparts": counterparts,
 		"can_manage": actor.is_manager,
 		# Same set ``transfer.can_post_direct`` checks; the app shows the
-		# "post now" switch from this flag.
-		"can_post_direct": bool(set(actor.roles) & ROLES.STOCK_TRANSFER_DIRECT),
+		# "post now" switch from this flag. Never while a tester acts as one side.
+		"can_post_direct": bool(set(actor.roles) & ROLES.STOCK_TRANSFER_DIRECT) and not actor.switched,
 		# Managers approve receipts against transit sends on the transit board.
 		"can_match_transit": actor.is_manager,
+		# Tester switch (``act_as``): JARZ Side Tester only.
+		"can_switch_side": actor.can_switch_side,
+		"acting_as": actor.acting_as(),
+		"switch_options": _switch_options(sides) if actor.can_switch_side else [],
 	}
 
 
@@ -1779,20 +2091,22 @@ def list_items(
 	counterpart_warehouse: str | None = None,
 	search: str | None = None,
 	direction: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""Items a side may hand over.
 
 	With no counterpart: the "sent out" set (all jar groups); with ``direction="in"``
 	also everything any known side may hand to *my_warehouse* (an unsourced receipt
-	accepts exactly this union, see :func:`declare`).
+	accepts exactly this union, see :func:`declare`). A manager (not switched) may
+	read the list for any side: it carries no stock numbers and records nothing.
 	"""
-	actor = _build_actor()
+	actor = _build_actor(None, act_as)
 	counterpart = (counterpart_warehouse or "").strip()
 	if counterpart:
 		my_warehouse, counterpart = _validate_pair(actor, my_warehouse, counterpart)
 	else:
 		my_warehouse = _validate_side(actor, my_warehouse)
-	if not actor.can_act_for(my_warehouse):
+	if not (actor.can_act_for(my_warehouse) or actor.is_manager):
 		_refuse_side(actor, my_warehouse, _("record a stock handover"))
 	if counterpart:
 		codes = _allowed_item_codes(my_warehouse, counterpart, actor.sides)
@@ -1808,13 +2122,12 @@ def _declaring_source(actor: _Actor, my_warehouse: str) -> tuple[str, str | None
 	sides = actor.sides
 	if sides.is_factory(my_warehouse) and (actor.is_production or actor.is_manager):
 		return (SOURCE_FACTORY if actor.is_production else SOURCE_MANAGER), None
-	if actor.pos_profile and not actor.is_manager:
+	if actor.pos_profile:
+		# A branch side only from the user's own open shift there -- managers included.
 		_require_branch_profile(actor, actor.pos_profile, my_warehouse)
 		return SOURCE_BRANCH, actor.pos_profile
 	if actor.is_manager:
-		if actor.pos_profile and actor.shift_warehouses.get(my_warehouse) == actor.pos_profile:
-			return SOURCE_BRANCH, actor.pos_profile
-		return SOURCE_MANAGER, None
+		_refuse_side(actor, my_warehouse, _("record a stock handover"))
 	if sides.is_factory(my_warehouse):
 		frappe.throw(
 			_("Not permitted: only the production team can record a handover for the Factory."),
@@ -1835,6 +2148,7 @@ def declare(
 	lines: Any = None,
 	pos_profile: str | None = None,
 	client_request_id: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""Declare a movement.
 
@@ -1849,7 +2163,7 @@ def declare(
 	*client_request_id* makes a repeated declare (a double tap) return the row the
 	first one created.
 	"""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 
 	direction = (direction or "").strip().lower()
@@ -1915,6 +2229,7 @@ def declare(
 			user=actor.user,
 			pos_profile=used_profile,
 			client_request_id=request_id,
+			as_test=actor.switched,
 		)
 	else:
 		# Resolve the transit warehouse BEFORE inserting: no transit, no send.
@@ -1930,6 +2245,7 @@ def declare(
 			kind=DOC_KIND_DISPATCH,
 			client_request_id=request_id,
 			transit_warehouse=transit,
+			as_test=actor.switched,
 		)
 		# Sender -> transit, now. A failure throws and the whole request (the
 		# Dispatch insert included) is rolled back: nothing is recorded.
@@ -1998,6 +2314,8 @@ def _list_fields() -> list[str]:
 	]
 	if _has_carton_plan_column():
 		fields.append("carton_plan")
+	if _has_actor_log_column():
+		fields.append("actor_log")
 	return fields
 
 
@@ -2005,8 +2323,9 @@ def list_handovers(
 	my_warehouse: str | None = None,
 	pos_profile: str | None = None,
 	limit: Any = 30,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	limit = max(1, min(cint(limit) or 30, 200))
 	empty: dict[str, Any] = {
 		"waiting_for_me": [],
@@ -2019,7 +2338,8 @@ def list_handovers(
 	my_warehouse = (my_warehouse or "").strip() or None
 	scope: set[str] | None
 	if my_warehouse:
-		if not actor.can_act_for(my_warehouse):
+		# Managers still SEE every side's handovers (they answer none of a branch's).
+		if not (actor.can_act_for(my_warehouse) or actor.is_manager):
 			_refuse_side(actor, my_warehouse, _("see its stock handovers"))
 		scope = {my_warehouse}
 	else:
@@ -2079,9 +2399,17 @@ def list_handovers(
 	names = [r.get("name") for r in rows + group_rows if r.get("name")]
 	items_by_parent = _load_items(list(dict.fromkeys(names)))
 	user_names = _user_names(
-		[r.get("declared_by") for r in rows + group_rows] + [r.get("last_proposed_by") for r in rows]
+		[r.get("declared_by") for r in rows + group_rows]
+		+ [r.get("last_proposed_by") for r in rows]
+		+ _test_log_users(rows)
 	)
 	dispatch_sources = _pending_dispatch_sources()
+	# Who is on shift at each branch: ONE query for the whole list, only when a row waits on a branch.
+	on_shift = (
+		_on_shift_by_warehouse(actor.sides)
+		if any(_awaiting_branch(r, actor.sides, dispatch_sources) for r in pending)
+		else {}
+	)
 
 	out: dict[str, Any] = {
 		"waiting_for_me": [],
@@ -2095,13 +2423,26 @@ def list_handovers(
 			# Answered by a manager's match (batch or transit board), never one-to-one.
 			bucket = "waiting_for_them"
 		else:
-			awaiting_wh = _side_warehouse(row, row.get("awaiting_side"))
+			awaiting = row.get("awaiting_side")
+			awaiting_wh = _side_warehouse(row, awaiting)
 			in_scope = scope is None or awaiting_wh in scope
-			mine = in_scope and actor.can_act_for(awaiting_wh) and row.get("last_proposed_by") != actor.user
+			mine = (
+				in_scope
+				and actor.can_act_for(awaiting_wh)
+				and (actor.switched or row.get("last_proposed_by") != actor.user)
+				and not _acted_for_other_side(row, actor, awaiting)
+			)
 			bucket = "waiting_for_me" if mine else "waiting_for_them"
 		if len(out[bucket]) < limit:
 			out[bucket].append(
-				_serialize(row, items_by_parent.get(row.get("name"), []), actor, user_names, dispatch_sources)
+				_serialize(
+					row,
+					items_by_parent.get(row.get("name"), []),
+					actor,
+					user_names,
+					dispatch_sources,
+					on_shift,
+				)
 			)
 	for row in recent:
 		out["recent"].append(_serialize(row, items_by_parent.get(row.get("name"), []), actor, user_names))
@@ -2207,7 +2548,7 @@ def _diff_lines(
 	return lines
 
 
-def handover_history(name: str, pos_profile: str | None = None) -> dict[str, Any]:
+def handover_history(name: str, pos_profile: str | None = None, act_as: str | None = None) -> dict[str, Any]:
 	"""Before/after per item for every edit made to a handover, rebuilt from its Versions.
 
 	Starts from the current items and undoes the Versions newest to oldest to get the
@@ -2215,7 +2556,7 @@ def handover_history(name: str, pos_profile: str | None = None) -> dict[str, Any
 	closing status change. Read-only.
 	"""
 	doc = frappe.get_doc(DOCTYPE, name)
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	from_wh = _g(doc, "from_warehouse") or None
 	to_wh = _g(doc, "to_warehouse") or None
@@ -2414,12 +2755,13 @@ def respond(
 	lines: Any = None,
 	reason: str | None = None,
 	pos_profile: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	action = (action or "").strip().lower()
 	if action not in ("confirm", "change", "reject"):
 		frappe.throw(_("action must be confirm, change or reject"))
 
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	doc, group_locked = _lock_with_group(name)
 
@@ -2442,16 +2784,19 @@ def respond(
 	awaiting_wh = _side_warehouse(doc, awaiting_side)
 	if not actor.can_act_for(awaiting_wh):
 		_refuse_side(actor, awaiting_wh, _("answer this handover"))
-	if doc.last_proposed_by == actor.user:
+	if doc.last_proposed_by == actor.user and not actor.switched:
 		frappe.throw(
 			_("You made the latest proposal on this handover, so the other side has to answer it."),
 			frappe.PermissionError,
 		)
+	_refuse_other_side(doc, actor, awaiting_side, _("answer"))
 
 	if action == "confirm":
+		_append_actor_log(doc, actor, awaiting_side, ACTION_CONFIRM)
 		_confirm(doc, actor.user, sides)
 		_enqueue_push(doc.name, EVENT_CONFIRMED, actor.user)
 	elif action == "reject":
+		_append_actor_log(doc, actor, awaiting_side, ACTION_REJECT)
 		now = _now()
 		doc.status = STATUS_REJECTED
 		doc.rejected_by = actor.user
@@ -2476,6 +2821,7 @@ def respond(
 		doc.set("items", [])
 		for child in _item_child_rows(merged, declared=declared):
 			doc.append("items", child)
+		_append_actor_log(doc, actor, awaiting_side, ACTION_CHANGE)
 		doc.awaiting_side = _other_side(awaiting_side)
 		doc.last_proposed_by = actor.user
 		doc.last_proposed_at = _now()
@@ -2511,8 +2857,8 @@ def _respond_dispatch(doc: Any, actor: _Actor, action: str, reason: str | None) 
 	return {"ok": True, "handover": _serialize_doc(doc, actor)}
 
 
-def cancel(name: str, pos_profile: str | None = None) -> dict[str, Any]:
-	actor = _build_actor(pos_profile)
+def cancel(name: str, pos_profile: str | None = None, act_as: str | None = None) -> dict[str, Any]:
+	actor = _build_actor(pos_profile, act_as)
 	doc, group_locked = _lock_with_group(name)
 	if doc.status != STATUS_PENDING:
 		frappe.throw(_("This handover is already {0}.").format(_(doc.status)))
@@ -2525,9 +2871,11 @@ def cancel(name: str, pos_profile: str | None = None) -> dict[str, Any]:
 		frappe.throw(
 			_("The other side has already changed this handover; answer it instead of cancelling."),
 		)
+	_refuse_other_side(doc, actor, doc.declared_side, _("cancel"))
 	source = doc.from_warehouse
 	dispatch = _is_dispatch(doc)
 	grouped = bool(_group_source(doc, {source} if group_locked else set()))
+	_append_actor_log(doc, actor, doc.declared_side, ACTION_CANCEL)
 	doc.status = STATUS_CANCELLED
 	doc.cancelled_by = actor.user
 	doc.cancelled_at = _now()
@@ -2559,6 +2907,9 @@ def _cancel_transit_send(doc: Any, actor: _Actor) -> dict[str, Any]:
 	sides = actor.sides
 	entry = doc.transit_entry
 	_post_or_explain(lambda: _cancel_stock_entry(entry), None, sides, doc.name)
+	if doc.declared_by == actor.user:
+		# Its declarer withdrawing it acts for the sending side; a manager's cancel is a manager tool.
+		_append_actor_log(doc, actor, SIDE_FROM, ACTION_CANCEL)
 	doc.status = STATUS_CANCELLED
 	doc.cancelled_by = actor.user
 	doc.cancelled_at = _now()
@@ -2794,6 +3145,7 @@ def confirm_match(
 	lines: Any,
 	note: str | None = None,
 	pos_profile: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""A manager approves a sender's whole batch: ONE Material Transfer splitting it.
 
@@ -2801,7 +3153,7 @@ def confirm_match(
 	Nothing is posted unless, per item, ``sent`` equals the sum of its splits; the
 	manager may edit ``sent``, any receiver's quantity, or add a destination.
 	"""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	if not actor.is_manager:
 		frappe.throw(_("Only a manager can match a sent-out batch."), frappe.PermissionError)
@@ -3162,9 +3514,9 @@ def _transit_affinity(targets: Iterable[str], sides: _Sides) -> dict[tuple[str, 
 		return {}
 
 
-def get_transit_board(pos_profile: str | None = None) -> dict[str, Any]:
+def get_transit_board(pos_profile: str | None = None, act_as: str | None = None) -> dict[str, Any]:
 	"""Every open send and every pool receipt, with the matcher's suggestions. Managers only."""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	_require_transit_manager(actor)
 
@@ -3412,13 +3764,14 @@ def approve_receipt(
 	note: str | None = None,
 	version: str | None = None,
 	pos_profile: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""A manager approves a pool receipt: ONE Material Transfer into the receiver.
 
 	Rows: transit -> receiver per send allocation, sender -> receiver per direct
 	allocation. Lock order: the referenced sends (name order), then the receipt.
 	"""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	_require_transit_manager(actor)
 	receipt_name = str(receipt or "").strip()
@@ -3644,9 +3997,11 @@ def approve_receipt(
 	return {"ok": True, "stock_entry": stock_entry, "receipt": doc.name, "closed_sends": closed}
 
 
-def reject_receipt(receipt: str, reason: str | None = None, pos_profile: str | None = None) -> dict[str, Any]:
+def reject_receipt(
+	receipt: str, reason: str | None = None, pos_profile: str | None = None, act_as: str | None = None
+) -> dict[str, Any]:
 	"""A manager rejects a pool receipt (nothing arrived from any send). Nothing posts."""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	_require_transit_manager(actor)
 	name = str(receipt or "").strip()
 	if not name:
@@ -3676,10 +4031,15 @@ def reject_receipt(receipt: str, reason: str | None = None, pos_profile: str | N
 
 
 def _settle_send(
-	dispatch: str, lines: Any, reason: str | None, mode: str, pos_profile: str | None
+	dispatch: str,
+	lines: Any,
+	reason: str | None,
+	mode: str,
+	pos_profile: str | None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""Write off (``mode="write_off"``) or return (``"return"``) part of a send's remaining stock."""
-	actor = _build_actor(pos_profile)
+	actor = _build_actor(pos_profile, act_as)
 	sides = actor.sides
 	_require_transit_manager(actor)
 	reason_text = str(reason or "").strip()[:1000]
@@ -3799,17 +4159,25 @@ def _post_write_off(
 
 
 def write_off_transit(
-	dispatch: str, lines: Any, reason: str | None = None, pos_profile: str | None = None
+	dispatch: str,
+	lines: Any,
+	reason: str | None = None,
+	pos_profile: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""Write off part of a send as lost (Material Issue from transit). Reason required."""
-	return _settle_send(dispatch, lines, reason, "write_off", pos_profile)
+	return _settle_send(dispatch, lines, reason, "write_off", pos_profile, act_as=act_as)
 
 
 def return_to_sender(
-	dispatch: str, lines: Any, reason: str | None = None, pos_profile: str | None = None
+	dispatch: str,
+	lines: Any,
+	reason: str | None = None,
+	pos_profile: str | None = None,
+	act_as: str | None = None,
 ) -> dict[str, Any]:
 	"""Move part of a send back from transit to its sender (Material Transfer)."""
-	return _settle_send(dispatch, lines, reason, "return", pos_profile)
+	return _settle_send(dispatch, lines, reason, "return", pos_profile, act_as=act_as)
 
 
 # ---------------------------------------------------------------------------
@@ -3824,13 +4192,41 @@ def _manager_recipients() -> list[str]:
 	return [u for u in _get_users_with_roles(sorted(ROLES.STOCK_TRANSFER)) if u and u != "Guest"]
 
 
+def _open_shift_users(profiles: Sequence[str]) -> list[str]:
+	"""Users with an open, submitted POS Opening Entry on any of *profiles*."""
+	wanted = sorted({p for p in profiles or [] if p})
+	if not wanted:
+		return []
+	rows = frappe.get_all(
+		"POS Opening Entry",
+		filters={"status": "Open", "docstatus": 1, "pos_profile": ["in", wanted]},
+		pluck="user",
+	)
+	return sorted({str(u) for u in rows or [] if u and u != "Guest"})
+
+
+def _branch_recipients(warehouse: str, sides: _Sides) -> list[str]:
+	"""Whoever is on shift at the branch; with nobody on shift, its assigned users who are not managers.
+
+	The manager role grants no branch side, so a manager is told only through their own shift.
+	"""
+	from jarz_pos.api.notifications import _get_users_with_roles
+
+	profiles = sides.branch_profiles.get(warehouse, [])
+	on_shift = _open_shift_users(profiles)
+	if on_shift:
+		return on_shift
+	managers = set(_get_users_with_roles(sorted(ROLES.STOCK_TRANSFER)))
+	return [u for u in get_users_for_pos_profiles(profiles) if u not in managers]
+
+
 def _side_recipients(warehouse: str | None, sides: _Sides) -> list[str]:
-	"""Branch: users of the POS Profiles stocking from it. Factory: the production team."""
+	"""Branch: :func:`_branch_recipients`. Factory: the production team."""
 	from jarz_pos.api.notifications import _get_users_with_roles
 
 	users: list[str] = []
 	if sides.is_branch(warehouse):
-		users.extend(get_users_for_pos_profiles(sides.branch_profiles.get(warehouse, [])))
+		users.extend(_branch_recipients(warehouse, sides))
 	if sides.is_factory(warehouse):
 		users.extend(_get_users_with_roles(sorted(ROLES.PRODUCTION_EXECUTE)))
 	if not users and warehouse and not sides.is_known(warehouse):

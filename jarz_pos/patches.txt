@@ -95,3 +95,6 @@ jarz_pos.Patches.v1_9.registry_alignment_nov_2026
 # Brand instructions: the sentence telling the model to write flavours in Arabic script now says English
 # script (owner, 28 Nov 2026). Only rewritten while it still reads as before. Re-runnable.
 jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names
+# Stock handover one person, one side (owner, 2 Dec 2026): the JARZ Side Tester role that may switch the
+# Stock Transfer screen to act as one side for testing. Created only, assigned to nobody. Idempotent.
+jarz_pos.Patches.v1_9.create_side_tester_role

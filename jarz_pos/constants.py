@@ -62,6 +62,11 @@ class ROLES:
 	ADMINISTRATOR = "Administrator"
 	SYSTEM_MANAGER = "System Manager"
 	PRODUCTION_OPERATOR = "Production Operator"
+	#: May switch the Stock Transfer screen to act as ONE handover side (the
+	#: factory or a single branch) for testing: ``act_as`` on every
+	#: ``api.stock_handover`` endpoint. Created by a migrate patch and assigned to
+	#: nobody in code; every action taken under a switch is labelled ``as_test``.
+	JARZ_SIDE_TESTER = "JARZ Side Tester"
 
 	# JARZ Manager is a member of all four operational sets below. It was in
 	# none of them, while the mobile drawer gated Cash Transfer, Stock Transfer,
