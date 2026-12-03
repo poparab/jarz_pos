@@ -292,6 +292,13 @@ class PostprocessTest(unittest.TestCase):
 		}
 		self.assertIsNone(a.postprocess(raw, ctx(is_manager=True))["draft"]["pos_profile"])
 
+	def test_production_midnight_means_now(self):
+		# Staging 2026-12-03: "عملنا 40 برطمان مانجو" came back as today 00:00:00.
+		self.assertIsNone(a.production_when("2026-12-03 00:00:00", "2026-12-03"))
+		self.assertIsNone(a.production_when("", "2026-12-03"))
+		self.assertEqual(a.production_when("2026-12-02T00:00", "2026-12-03"), "2026-12-02 12:00:00")
+		self.assertEqual(a.production_when("2026-12-03 09:30", "2026-12-03"), "2026-12-03 09:30:00")
+
 	def test_production_bom_and_duplicate_warning(self):
 		raw = {
 			"kind": "production",

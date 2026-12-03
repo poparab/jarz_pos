@@ -560,7 +560,24 @@ def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -
 	codes = [ln["item_code"] for ln in lines if ln["item_code"]]
 	for code in sorted(ctx["made_today"](codes)) if codes else []:
 		warnings.append(f"{code} was already manufactured today")
-	return {"posting_datetime": _datetime(sec.get("posting_datetime")), "lines": lines}
+	return {"posting_datetime": production_when(sec.get("posting_datetime"), ctx["today"]), "lines": lines}
+
+
+def production_when(value: Any, today_: str) -> str | None:
+	"""The production moment, or ``None`` for "now". Pure.
+
+	The model writes midnight when no time was said ("عملنا 40 مانجو" ->
+	``today 00:00:00``); posting that backdates the stock entries to the start of
+	the day, before the materials were there. Midnight today or any moment
+	today with no real time means now; midnight on an earlier day means midday.
+	"""
+	when = _datetime(value)
+	if not when:
+		return None
+	day, time_ = when.split(" ", 1)
+	if time_ == "00:00:00":
+		return None if day >= today_ else f"{day} 12:00:00"
+	return when
 
 
 def _count(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
