@@ -1708,65 +1708,66 @@ def _confirm_expense(draft: dict[str, Any]) -> dict[str, Any]:
 	return {"doctype": "Jarz Expense Request", "name": name, "result": res, "message": f"Expense {name}"}
 
 
-def _confirm_production(draft: dict[str, Any], produced_before: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-	"""``produced_before``: lines an earlier, partly failed attempt of this request already
-	produced (``produce_now`` commits each line). A retry skips each of them once, so it can
-	never post the same production twice."""
+def _confirm_production(
+	draft: dict[str, Any],
+	produced_before: list[dict[str, Any]] | None = None,
+	checkpoint: Any = None,
+) -> dict[str, Any]:
+	"""Produce each line with its own ``produce_now`` call.
+
+	``produce_now`` commits every line, so nothing here can be rolled back. Two guards keep
+	a retry from producing anything twice:
+	- ``produced_before`` (what earlier attempts made) is subtracted per item, so a line
+	  whose qty was raised from 10 to 12 after 10 went through produces only 2 more;
+	- ``checkpoint(done)`` is called after every line that went through, and the caller
+	  commits it, so even a killed worker leaves an exact record behind.
+	"""
 	lines = _need_lines(draft, "qty")
 	earlier = [dict(p) for p in (produced_before or [])]
-	pending = list(earlier)
-	sent = []
+	left: dict[str, float] = {}
+	for p in earlier:
+		left[p["item_code"]] = left.get(p["item_code"], 0.0) + _num(p.get("qty"))
+	todo = []
 	for n, ln in enumerate(lines, 1):
 		if not ln.get("bom_name"):
 			_invalid(_("Line {0}: this item has no BOM").format(n))
-		twin = next(
-			(
-				p
-				for p in pending
-				if p.get("item_code") == ln["item_code"] and abs(_num(p.get("qty")) - _num(ln.get("qty"))) < 1e-9
-			),
-			None,
-		)
-		if twin is not None:
-			pending.remove(twin)
-			continue
-		sent.append(
-			{
-				"item_code": ln["item_code"],
-				"bom_name": ln["bom_name"],
-				"item_qty": _num(ln.get("qty")),
-				"scheduled_at": draft.get("posting_datetime") or None,
-			}
-		)
-	if not sent:
-		first = earlier[0].get("work_order") if earlier else None
-		return {
-			"doctype": "Work Order",
-			"name": first,
-			"result": {"results": [{"ok": True, **p} for p in earlier]},
-			"message": f"{len(earlier)} work order(s) produced",
-		}
-	res = _target("manufacturing", "produce_now")(lines=sent, strict_basket=1)
-	results = (res or {}).get("results") or []
-	bad = [r for r in results if not r.get("ok")]
-	# produce_now commits each line, so what went through stays even when another line fails.
-	done = earlier + [
-		{"item_code": line["item_code"], "qty": line["item_qty"], "work_order": r.get("work_order")}
-		for line, r in zip(sent, results)
-		if r.get("ok")
-	]
-	if bad or not results:
-		errors = "; ".join(str(r.get("error") or "failed") for r in bad) or "No production result"
+		qty = _num(ln.get("qty"))
+		made = min(qty, left.get(ln["item_code"], 0.0))
+		if made:
+			left[ln["item_code"]] -= made
+		rest = round(qty - made, 6)
+		if rest > 1e-9:
+			todo.append(
+				{
+					"item_code": ln["item_code"],
+					"bom_name": ln["bom_name"],
+					"item_qty": rest,
+					"scheduled_at": draft.get("posting_datetime") or None,
+				}
+			)
+	done = list(earlier)
+	errors = []
+	produce = _target("manufacturing", "produce_now") if todo else None
+	for line in todo:
+		res = produce(lines=[line], strict_basket=1)
+		r = ((res or {}).get("results") or [{}])[0]
+		if r.get("ok"):
+			done.append({"item_code": line["item_code"], "qty": line["item_qty"], "work_order": r.get("work_order")})
+			if checkpoint:
+				checkpoint(done)
+		else:
+			errors.append(str(r.get("error") or "No production result"))
+	if errors:
 		names = [str(p.get("work_order")) for p in done if p.get("work_order")]
 		kept = f" Already produced: {', '.join(names)} (a retry skips them)." if names else ""
-		err = AssistantConfirmError(f"Production failed: {errors}.{kept}"[:900])
+		err = AssistantConfirmError(f"Production failed: {'; '.join(errors)}.{kept}"[:900])
 		err.produced = done
 		raise err
-	first = (earlier[0] if earlier else {}).get("work_order") or results[0].get("work_order")
+	first = next((p.get("work_order") for p in done if p.get("work_order")), None)
 	return {
 		"doctype": "Work Order",
 		"name": first,
-		"result": res,
+		"result": {"results": [{"ok": True, **p} for p in done]},
 		"message": f"{len(done)} work order(s) produced",
 	}
 
@@ -1968,9 +1969,28 @@ def _undo_target() -> None:
 		)
 
 
+POSTING_STALE_SECONDS = 600
+
+
+def _posting_is_live(doc: Any) -> bool:
+	"""A ``Posting`` production is being produced right now, unless its last checkpoint is
+	so old that the worker must have died (then a retry resumes from that checkpoint)."""
+	if doc.status != "Posting":
+		return False
+	modified = getattr(doc, "modified", None)
+	if not modified:
+		return True
+	try:
+		age = frappe.utils.time_diff_in_seconds(frappe.utils.now_datetime(), modified)
+	except Exception:
+		return True
+	return age < POSTING_STALE_SECONDS
+
+
 def _produced_before(doc: Any) -> list[dict[str, Any]]:
-	"""Lines an earlier failed attempt of this production request already produced."""
-	if doc.status != "Failed" or not getattr(doc, "final_json", None):
+	"""Lines earlier attempts of this production request already produced (the record is
+	kept on a Failed request and checkpointed on a Posting one)."""
+	if doc.status not in ("Failed", "Posting") or not getattr(doc, "final_json", None):
 		return []
 	try:
 		prior = json.loads(doc.final_json) if isinstance(doc.final_json, str) else dict(doc.final_json)
@@ -1989,6 +2009,28 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	if doc.kind not in ACTION_KINDS:
 		frappe.throw(_("Nothing to confirm for this request"))
 	data = _load_draft(draft)
+	# What was already produced is the server's record, never the client's.
+	data.pop("_produced", None)
+
+	# Production commits line by line, so it cannot be rolled back. Mark the request
+	# Posting (committed) before the first line: a second confirm (double tap, client
+	# retry) is refused while it runs, and every finished line is checkpointed.
+	prior_status = doc.status
+	progress: list[dict[str, Any]] = []
+	checkpoint = None
+	if doc.kind == "production":
+		if _posting_is_live(doc):
+			frappe.throw(_("This production is being posted right now. Wait a minute, then refresh."))
+		progress = _produced_before(doc)
+
+		def checkpoint(done: list[dict[str, Any]]) -> None:
+			progress[:] = done
+			doc.final_json = json.dumps({**data, "_produced": done}, ensure_ascii=False)
+			doc.save(ignore_permissions=True)
+			frappe.db.commit()
+
+		doc.status = "Posting"
+		checkpoint(list(progress))
 
 	# A Failed request may be confirmed again (edited draft). That is only safe because
 	# everything the target wrote is undone before Failed is stored: roll back to this
@@ -2000,7 +2042,7 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 		elif doc.kind == "expense":
 			done = _confirm_expense(data)
 		elif doc.kind == "production":
-			done = _confirm_production(data, _produced_before(doc))
+			done = _confirm_production(data, list(progress), checkpoint)
 		elif doc.kind == "purchase_request":
 			done = _confirm_request(data)
 		elif doc.kind == "supplier_payment":
@@ -2011,12 +2053,19 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			done = _confirm_count(data)
 	except DraftInvalid as exc:
 		_undo_target()
+		if doc.status == "Posting":
+			# Nothing was produced (validation runs before the first line): back to as it was.
+			doc.status = prior_status
+			doc.final_json = json.dumps({**data, "_produced": progress}, ensure_ascii=False) if progress else None
+			doc.save(ignore_permissions=True)
+			frappe.db.commit()
 		frappe.throw(str(exc))
 	except Exception as exc:
 		_undo_target()
 		message = str(exc)[:900] or type(exc).__name__
-		if getattr(exc, "produced", None):
-			data["_produced"] = exc.produced
+		produced = getattr(exc, "produced", None) or progress
+		if produced:
+			data["_produced"] = produced
 		doc.status = "Failed"
 		doc.error = message
 		doc.final_json = json.dumps(data, ensure_ascii=False)

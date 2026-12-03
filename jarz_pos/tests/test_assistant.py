@@ -594,7 +594,7 @@ class ConfirmTest(unittest.TestCase):
 	def test_production_dispatch(self):
 		doc = FakeDoc("production")
 		fn = mock.Mock(
-			return_value={"results": [{"ok": True, "work_order": "WO-1"}, {"ok": True, "work_order": "WO-2"}]}
+			side_effect=[{"results": [{"ok": True, "work_order": "WO-1"}]}, {"results": [{"ok": True, "work_order": "WO-2"}]}]
 		)
 		draft = {
 			"posting_datetime": "2026-12-03 09:30:00",
@@ -604,8 +604,10 @@ class ConfirmTest(unittest.TestCase):
 			],
 		}
 		out, _l = self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
-		kw = fn.call_args.kwargs
+		self.assertEqual(fn.call_count, 2)
+		kw = fn.call_args_list[0].kwargs
 		self.assertEqual(kw["strict_basket"], 1)
+		self.assertEqual(len(kw["lines"]), 1)
 		self.assertEqual(
 			kw["lines"][0],
 			{
@@ -620,9 +622,10 @@ class ConfirmTest(unittest.TestCase):
 	def test_production_with_failed_line_is_failed(self):
 		doc = FakeDoc("production")
 		fn = mock.Mock(
-			return_value={
-				"results": [{"ok": True, "work_order": "WO-1"}, {"ok": False, "error": "short on cream"}]
-			}
+			side_effect=[
+				{"results": [{"ok": True, "work_order": "WO-1"}]},
+				{"results": [{"ok": False, "error": "short on cream"}]},
+			]
 		)
 		draft = {
 			"lines": [
@@ -1291,7 +1294,7 @@ class NewConfirmTest(unittest.TestCase):
 	def test_production_partial_failure_names_the_lines_already_made(self):
 		doc = FakeDoc("production")
 		fn = mock.Mock(
-			return_value={"results": [{"ok": True, "work_order": "WO-1"}, {"ok": False, "error": "short on cream"}]}
+			side_effect=[{"results": [{"ok": True, "work_order": "WO-1"}]}, {"results": [{"ok": False, "error": "short on cream"}]}]
 		)
 		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 1}, {"item_code": "C", "bom_name": "B2", "qty": 1}]}
 		with self.assertRaises(Thrown) as cm:
@@ -1303,7 +1306,7 @@ class NewConfirmTest(unittest.TestCase):
 
 		doc = FakeDoc("production")
 		first = mock.Mock(
-			return_value={"results": [{"ok": True, "work_order": "WO-1"}, {"ok": False, "error": "short on cream"}]}
+			side_effect=[{"results": [{"ok": True, "work_order": "WO-1"}]}, {"results": [{"ok": False, "error": "short on cream"}]}]
 		)
 		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 3}, {"item_code": "C", "bom_name": "B2", "qty": 1}]}
 		with self.assertRaises(Thrown):
@@ -1317,6 +1320,92 @@ class NewConfirmTest(unittest.TestCase):
 		self.assertEqual([ln["item_code"] for ln in again.call_args.kwargs["lines"]], ["C"])
 		self.assertEqual(doc.status, "Confirmed")
 		self.assertEqual(out["result_name"], "WO-1")
+
+	# Review of 493a727: a second confirm while the first is still producing.
+	def test_production_being_posted_refuses_a_second_confirm(self):
+		import datetime
+
+		doc = FakeDoc("production", status="Posting")
+		doc.modified = datetime.datetime.now()
+		fn = mock.Mock()
+		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 1}]}
+		with mock.patch("frappe.utils.now_datetime", return_value=doc.modified), self.assertRaises(Thrown) as cm:
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertIn("being posted", str(cm.exception))
+		fn.assert_not_called()
+
+	def test_stale_posting_resumes_from_the_checkpoint(self):
+		import datetime
+		import json
+
+		doc = FakeDoc("production", status="Posting")
+		doc.modified = datetime.datetime.now() - datetime.timedelta(minutes=30)
+		doc.final_json = json.dumps({"_produced": [{"item_code": "A", "qty": 3, "work_order": "WO-1"}]})
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-2"}]})
+		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 3}, {"item_code": "C", "bom_name": "B2", "qty": 1}]}
+		with mock.patch("frappe.utils.now_datetime", return_value=datetime.datetime.now()):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(fn.call_count, 1)
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_code"], "C")
+		self.assertEqual(doc.status, "Confirmed")
+
+	def test_production_is_marked_posting_and_checkpointed_before_finishing(self):
+		import json
+
+		doc = FakeDoc("production")
+		seen = []
+
+		def produce(**kw):
+			seen.append((doc.status, json.loads(doc.final_json)["_produced"]))
+			return {"results": [{"ok": True, "work_order": f"WO-{len(seen)}"}]}
+
+		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 1}, {"item_code": "C", "bom_name": "B2", "qty": 2}]}
+		self.run_confirm(doc, draft, {("manufacturing", "produce_now"): mock.Mock(side_effect=produce)})
+		self.assertEqual(seen[0], ("Posting", []))
+		self.assertEqual(seen[1][0], "Posting")
+		self.assertEqual([p["item_code"] for p in seen[1][1]], ["A"])
+
+	def test_client_cannot_claim_lines_were_produced(self):
+		doc = FakeDoc("production", status="Failed")
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		draft = {
+			"_produced": [{"item_code": "A", "qty": 5}],
+			"lines": [{"item_code": "A", "bom_name": "B1", "qty": 5}],
+		}
+		self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_qty"], 5.0)
+
+	def test_raised_qty_after_a_partial_run_produces_only_the_difference(self):
+		import json
+
+		doc = FakeDoc("production", status="Failed")
+		doc.final_json = json.dumps({"_produced": [{"item_code": "A", "qty": 10, "work_order": "WO-1"}]})
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-2"}]})
+		self.run_confirm(
+			doc, {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 12}]}, {("manufacturing", "produce_now"): fn}
+		)
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_qty"], 2.0)
+
+	def test_a_crash_after_a_line_keeps_the_record_of_it(self):
+		import json
+
+		doc = FakeDoc("production")
+		fn = mock.Mock(side_effect=[{"results": [{"ok": True, "work_order": "WO-1"}]}, RuntimeError("deadlock")])
+		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 1}, {"item_code": "C", "bom_name": "B2", "qty": 1}]}
+		with self.assertRaises(Thrown):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(doc.status, "Failed")
+		self.assertEqual([p["work_order"] for p in json.loads(doc.final_json)["_produced"]], ["WO-1"])
+
+	def test_invalid_production_draft_returns_to_its_status(self):
+		doc = FakeDoc("production", status="Failed")
+		fn = mock.Mock()
+		with self.assertRaises(Thrown):
+			self.run_confirm(
+				doc, {"lines": [{"item_code": "A", "bom_name": None, "qty": 1}]}, {("manufacturing", "produce_now"): fn}
+			)
+		fn.assert_not_called()
+		self.assertEqual(doc.status, "Failed")
 
 
 # ── G3: an answer is not a draft ───────────────────────────────────────────────────────

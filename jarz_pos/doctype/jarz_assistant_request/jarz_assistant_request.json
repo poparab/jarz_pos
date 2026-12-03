@@ -54,7 +54,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
-   "options": "Draft\nConfirmed\nFailed\nDiscarded\nAnswered"
+   "options": "Draft\nPosting\nConfirmed\nFailed\nDiscarded\nAnswered"
   },
   {
    "fieldname": "pos_profile",
@@ -142,7 +142,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-03 18:00:00.000000",
+ "modified": "2026-12-03 19:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Assistant Request",
