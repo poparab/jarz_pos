@@ -19,6 +19,12 @@ def bootstrap() -> dict[str, Any]:
 	return svc.bootstrap(frappe.session.user)
 
 
+@frappe.whitelist(methods=["GET", "POST"])
+def search_items(query: str = "", kind: str = "", limit: int = 20) -> dict[str, Any]:
+	"""Items a card's picker may offer for ``kind``, matched on code or name."""
+	return svc.search_items(frappe.session.user, query=query, kind=kind, limit=limit)
+
+
 @frappe.whitelist(methods=["POST"])
 def interpret(
 	text: str | None = None,

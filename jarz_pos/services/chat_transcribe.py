@@ -5,7 +5,7 @@ Two providers, picked by the ``transcription_provider`` setting:
 * **OpenAI** ``gpt-4o-transcribe`` (best on Egyptian Arabic; takes WhatsApp's
   ogg/opus and Instagram's m4a as they are; 25 MB per file) through a plain
   ``requests`` multipart POST, no SDK.
-* **Gemini** ``gemini-3.8-flash`` through ``generateContent`` with the audio
+* **Gemini** ``gemini-4-hydrogen`` through ``generateContent`` with the audio
   inline (base64 in a JSON body, ``requests``). The key goes in the
   ``x-goog-api-key`` header, never in the URL.
 
@@ -14,7 +14,10 @@ voice notes (paid Tier 1 key): ``gemini-3.8-flash``, ``gemini-4-hydrogen`` and
 ``gemini-3.1-pro-preview`` got the meaning of all 14 right (about 7, 8 and 10 s);
 ``gemini-3.5-transcribe`` was fastest (1 s) but changed the meaning of 5 (amounts,
 "استلم الأوردر", "بعد قد إيه"). Staff dictate amounts and quantities, so accuracy
-wins. Thinking models spend output tokens on thinking, so the cap is 4096: at
+wins. Re-measured the same day with "write numbers as digits" in the instruction:
+``gemini-4-hydrogen`` 14/14 with digits (median ~9 s), ``gemini-3.8-flash`` 14/14 but
+cut one long note to its first two words, ``gemini-4-neon`` failed 4/14 (empty or
+timeout, ~24 s). So Gemini 4 Hydrogen is the default. Thinking models spend output tokens on thinking, so the cap is 4096: at
 1024 the Gemini 4 models returned empty text.
 
 On the free tier the Flash models answered ``503 high demand`` for hours (28 Nov -
@@ -56,12 +59,12 @@ PROVIDER_OPENAI = "OpenAI"
 PROVIDER_GEMINI = "Gemini"
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+GEMINI_DEFAULT_MODEL = "gemini-4-hydrogen"
 #: Tried in order after the configured model fails: the next most accurate, then
 #: the fast speech model and flash-lite as a safety net (see the module docstring).
 GEMINI_FALLBACK_MODELS = (
-	"gemini-3.8-flash",
 	"gemini-4-hydrogen",
+	"gemini-3.8-flash",
 	"gemini-3.5-transcribe",
 	"gemini-3.5-flash-lite",
 )
@@ -111,8 +114,9 @@ _GEMINI_EXTENSION_MIME = {
 _GEMINI_INSTRUCTION = (
 	"Transcribe this Egyptian Arabic customer voice note verbatim, in the original language and "
 	"script: Arabic script for Arabic, Latin letters for English words exactly as spoken. Do not "
-	"translate, summarise or add commentary. Output only the transcript. If there is no speech, "
-	"output nothing."
+	"translate, summarise or add commentary. Write every number, price, quantity, time and phone "
+	"number as Western digits (250, 3, 10:30), never as words. Output only the transcript. If "
+	"there is no speech, output nothing."
 )
 
 #: Formats the endpoint accepts, by file extension.

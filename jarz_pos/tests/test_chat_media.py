@@ -470,7 +470,7 @@ class GeminiRequestTest(unittest.TestCase):
 		self.assertNotIn("?", url)
 		self.assertEqual(url.count("/models/"), 1)
 		url, _ = tr.build_gemini_request("", "audio/ogg", b"a", "x")
-		self.assertIn("gemini-3.8-flash", url)
+		self.assertIn("gemini-4-hydrogen", url)
 
 	def test_body_shape(self):
 		_url, body = tr.build_gemini_request("m", "audio/ogg", b"\x00\\x01OggS", "instruction")
@@ -527,9 +527,9 @@ class GeminiRequestTest(unittest.TestCase):
 
 	def test_model_defaults_follow_the_provider(self):
 		self.assertEqual(tr.model_of({}), "gpt-4o-transcribe")
-		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-3.8-flash")
+		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-4-hydrogen")
 		self.assertEqual(
-			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-3.8-flash"
+			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-4-hydrogen"
 		)
 		self.assertEqual(
 			tr.model_of({"transcription_provider": "Gemini", "transcription_model": "gemini-2.5-pro"}),
@@ -734,7 +734,7 @@ class GeminiFlowTest(unittest.TestCase):
 		publish.assert_called_once()
 		preview.assert_called_once()
 		key, model, mime, content, instruction = post.call_args.args
-		self.assertEqual((key, model, mime), (self.KEY, "gemini-3.8-flash", "audio/ogg"))
+		self.assertEqual((key, model, mime), (self.KEY, "gemini-4-hydrogen", "audio/ogg"))
 		self.assertEqual(content, b"OggS" + b"\x00" * 10)
 		self.assertIn("verbatim", instruction)
 		self.assertIn("Lotus Jar", instruction)
@@ -1019,7 +1019,7 @@ class GeminiFallbackChainTest(unittest.TestCase):
 		self.assertEqual(tr.gemini_model_chain({}), list(tr.GEMINI_FALLBACK_MODELS))
 		self.assertEqual(tr.GEMINI_FALLBACK_MODELS[0], tr.GEMINI_DEFAULT_MODEL)
 		self.assertEqual(
-			tr.gemini_model_chain({"transcription_model": "models/gemini-3.8-flash"}),
+			tr.gemini_model_chain({"transcription_model": "models/gemini-4-hydrogen"}),
 			list(tr.GEMINI_FALLBACK_MODELS),
 		)
 

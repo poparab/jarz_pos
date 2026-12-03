@@ -597,21 +597,11 @@ def _normalize_payment_filter(payment_ids: Iterable[str] | None) -> list[str]:
 	return accounts
 
 
-@frappe.whitelist(allow_guest=False)
-def get_expense_bootstrap(filters: str | None = None):
-	filter_payload = _parse_filters(filters)
-	requested_month = filter_payload.get("month")
-	payment_ids = filter_payload.get("payment_ids")
-	if isinstance(payment_ids, str):
-		try:
-			payment_ids = json.loads(payment_ids)
-		except Exception:
-			payment_ids = [payment_ids]
-	payment_ids = _normalize_payment_filter(payment_ids)
+def payment_sources_for_caller(company: str, is_manager: bool) -> tuple[list[dict[str, Any]], str | None]:
+	"""The paying sources the expense screen offers the caller, and their own custody account.
 
-	is_manager = _is_manager()
-	company = _default_company()
-
+	Shared with the staff assistant so both show exactly the same list.
+	"""
 	manager_profiles: Sequence[str] = []
 	user_profiles: Sequence[str] = []
 	if is_manager:
@@ -648,6 +638,25 @@ def get_expense_bootstrap(filters: str | None = None):
 			)
 
 	serialized_sources = _serialize_payment_sources(payment_sources)
+	return serialized_sources, custody_account
+
+
+@frappe.whitelist(allow_guest=False)
+def get_expense_bootstrap(filters: str | None = None):
+	filter_payload = _parse_filters(filters)
+	requested_month = filter_payload.get("month")
+	payment_ids = filter_payload.get("payment_ids")
+	if isinstance(payment_ids, str):
+		try:
+			payment_ids = json.loads(payment_ids)
+		except Exception:
+			payment_ids = [payment_ids]
+	payment_ids = _normalize_payment_filter(payment_ids)
+
+	is_manager = _is_manager()
+	company = _default_company()
+
+	serialized_sources, custody_account = payment_sources_for_caller(company, is_manager)
 
 	months = _load_months()
 	current_month = getdate().strftime("%Y-%m")

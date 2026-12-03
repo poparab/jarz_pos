@@ -29,7 +29,7 @@
    "fieldtype": "Select",
    "in_standard_filter": 1,
    "label": "Kind",
-   "options": "purchase_invoice\nproduction\ninventory_count"
+   "options": "purchase_invoice\nproduction\ninventory_count\npurchase_request\nstock_transfer"
   },
   {
    "fieldname": "supplier",
@@ -68,7 +68,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-03 12:00:00.000000",
+ "modified": "2026-12-03 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Assistant Alias",
