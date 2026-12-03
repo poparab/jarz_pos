@@ -470,12 +470,12 @@ class GeminiRequestTest(unittest.TestCase):
 		self.assertNotIn("?", url)
 		self.assertEqual(url.count("/models/"), 1)
 		url, _ = tr.build_gemini_request("", "audio/ogg", b"a", "x")
-		self.assertIn("gemini-3.5-transcribe", url)
+		self.assertIn("gemini-3.8-flash", url)
 
 	def test_body_shape(self):
 		_url, body = tr.build_gemini_request("m", "audio/ogg", b"\x00\\x01OggS", "instruction")
 		self.assertEqual(set(body), {"contents", "generationConfig"})
-		self.assertEqual(body["generationConfig"], {"temperature": 0, "maxOutputTokens": 1024})
+		self.assertEqual(body["generationConfig"], {"temperature": 0, "maxOutputTokens": 4096})
 		(turn,) = body["contents"]
 		self.assertEqual(turn["role"], "user")
 		text_part, audio_part = turn["parts"]
@@ -527,9 +527,9 @@ class GeminiRequestTest(unittest.TestCase):
 
 	def test_model_defaults_follow_the_provider(self):
 		self.assertEqual(tr.model_of({}), "gpt-4o-transcribe")
-		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-3.5-transcribe")
+		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-3.8-flash")
 		self.assertEqual(
-			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-3.5-transcribe"
+			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-3.8-flash"
 		)
 		self.assertEqual(
 			tr.model_of({"transcription_provider": "Gemini", "transcription_model": "gemini-2.5-pro"}),
@@ -734,7 +734,7 @@ class GeminiFlowTest(unittest.TestCase):
 		publish.assert_called_once()
 		preview.assert_called_once()
 		key, model, mime, content, instruction = post.call_args.args
-		self.assertEqual((key, model, mime), (self.KEY, "gemini-3.5-transcribe", "audio/ogg"))
+		self.assertEqual((key, model, mime), (self.KEY, "gemini-3.8-flash", "audio/ogg"))
 		self.assertEqual(content, b"OggS" + b"\x00" * 10)
 		self.assertIn("verbatim", instruction)
 		self.assertIn("Lotus Jar", instruction)
@@ -1013,12 +1013,13 @@ class GeminiFallbackChainTest(unittest.TestCase):
 
 	def test_chain_puts_the_configured_model_first_without_repeats(self):
 		self.assertEqual(
-			tr.gemini_model_chain({"transcription_model": "gemini-3.8-flash"}),
-			["gemini-3.8-flash", *tr.GEMINI_FALLBACK_MODELS],
+			tr.gemini_model_chain({"transcription_model": "gemini-3.1-pro-preview"}),
+			["gemini-3.1-pro-preview", *tr.GEMINI_FALLBACK_MODELS],
 		)
 		self.assertEqual(tr.gemini_model_chain({}), list(tr.GEMINI_FALLBACK_MODELS))
+		self.assertEqual(tr.GEMINI_FALLBACK_MODELS[0], tr.GEMINI_DEFAULT_MODEL)
 		self.assertEqual(
-			tr.gemini_model_chain({"transcription_model": "models/gemini-3.5-transcribe"}),
+			tr.gemini_model_chain({"transcription_model": "models/gemini-3.8-flash"}),
 			list(tr.GEMINI_FALLBACK_MODELS),
 		)
 

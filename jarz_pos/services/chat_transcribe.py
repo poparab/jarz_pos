@@ -5,15 +5,22 @@ Two providers, picked by the ``transcription_provider`` setting:
 * **OpenAI** ``gpt-4o-transcribe`` (best on Egyptian Arabic; takes WhatsApp's
   ogg/opus and Instagram's m4a as they are; 25 MB per file) through a plain
   ``requests`` multipart POST, no SDK.
-* **Gemini** ``gemini-3.5-transcribe`` (Google's dedicated speech model) through
-  ``generateContent`` with the audio inline (base64 in a JSON body, ``requests``).
-  The key goes in the ``x-goog-api-key`` header, never in the URL.
+* **Gemini** ``gemini-3.8-flash`` through ``generateContent`` with the audio
+  inline (base64 in a JSON body, ``requests``). The key goes in the
+  ``x-goog-api-key`` header, never in the URL.
 
-Gemini's general Flash models answer ``503 high demand`` for hours at a time
-(production, 28 Nov - 3 Dec 2026: 0 of 10 voice notes transcribed on
-``gemini-3.8-flash``). So a Gemini call walks a chain: the configured model, then
-:data:`GEMINI_FALLBACK_MODELS`, moving on after any failure of one model. A voice
-note that fails on every model is drafted blind, and
+Model choice, measured on production on 2026-12-03 over 14 real Egyptian Arabic
+voice notes (paid Tier 1 key): ``gemini-3.8-flash``, ``gemini-4-hydrogen`` and
+``gemini-3.1-pro-preview`` got the meaning of all 14 right (about 7, 8 and 10 s);
+``gemini-3.5-transcribe`` was fastest (1 s) but changed the meaning of 5 (amounts,
+"استلم الأوردر", "بعد قد إيه"). Staff dictate amounts and quantities, so accuracy
+wins. Thinking models spend output tokens on thinking, so the cap is 4096: at
+1024 the Gemini 4 models returned empty text.
+
+On the free tier the Flash models answered ``503 high demand`` for hours (28 Nov -
+3 Dec 2026: 0 of 10 voice notes transcribed). So a Gemini call walks a chain: the
+configured model, then :data:`GEMINI_FALLBACK_MODELS`, moving on after any failure
+of one model. A voice note that fails on every model is drafted blind, and
 :func:`retry_recent_failures` tries it again from the scheduler.
 
 Everything that can be decided without the network is a pure function
@@ -49,18 +56,25 @@ PROVIDER_OPENAI = "OpenAI"
 PROVIDER_GEMINI = "Gemini"
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_DEFAULT_MODEL = "gemini-3.5-transcribe"
-#: Tried in order after the configured model fails. Measured on production on
-#: 2026-12-03: these answered in 1-2 s while the 3.6-3.8 Flash models returned 503.
-GEMINI_FALLBACK_MODELS = ("gemini-3.5-transcribe", "gemini-3.5-flash-lite", "gemini-flash-lite-latest")
-#: Per call. Lower than OpenAI's: with a chain, a hung model must not eat the minute.
-GEMINI_TIMEOUT_SECONDS = 30
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+#: Tried in order after the configured model fails: the next most accurate, then
+#: the fast speech model and flash-lite as a safety net (see the module docstring).
+GEMINI_FALLBACK_MODELS = (
+	"gemini-3.8-flash",
+	"gemini-4-hydrogen",
+	"gemini-3.5-transcribe",
+	"gemini-3.5-flash-lite",
+)
+#: Per call. A 5-minute note took 17 s on gemini-3.8-flash; a hung model must not
+#: hold the chain much longer than that.
+GEMINI_TIMEOUT_SECONDS = 45
 #: How far back the scheduler looks for voice notes that got no transcript.
 RETRY_WINDOW_HOURS = 24
 #: Inline audio rides in the JSON body, which Gemini caps at 20 MB; base64 adds a
 #: third, so 14 MiB of audio is about 18.7 MiB on the wire. Bigger files are skipped.
 GEMINI_MAX_AUDIO_BYTES = 14 * 1024 * 1024
-GEMINI_MAX_OUTPUT_TOKENS = 1024
+#: Thinking counts against this; 1024 left the Gemini 4 models with empty text.
+GEMINI_MAX_OUTPUT_TOKENS = 4096
 #: Audio types Gemini takes inline, by stored mime type (parameters already removed).
 _GEMINI_MIME = {
 	"audio/ogg": "audio/ogg",

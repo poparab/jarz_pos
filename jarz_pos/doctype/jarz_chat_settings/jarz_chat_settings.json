@@ -179,7 +179,7 @@
    "fieldtype": "Data",
    "label": "Transcription Model",
    "depends_on": "transcribe_voice_notes",
-   "description": "Leave empty for the provider's default: gpt-4o-transcribe (OpenAI) / gemini-3.5-transcribe (Gemini). Gemini falls back to gemini-3.5-transcribe, gemini-3.5-flash-lite, gemini-flash-lite-latest when this model fails."
+   "description": "Leave empty for the provider's default: gpt-4o-transcribe (OpenAI) / gemini-3.8-flash (Gemini). Gemini falls back to gemini-3.8-flash, gemini-4-hydrogen, gemini-3.5-transcribe, gemini-3.5-flash-lite when this model fails."
   },
   {
    "fieldname": "sec_meta",
