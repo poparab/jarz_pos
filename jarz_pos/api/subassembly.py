@@ -752,6 +752,17 @@ def _resolve_valuation_rate(item_code: str, warehouse: Any) -> float:
 	return resolver(item_code, warehouse)
 
 
+def _resolve_backdated_stock_helpers():
+	"""``(resolve_posting, qty_at)`` from ``api/manufacturing``, deferred.
+
+	The same pair ``start_production_batch``'s pre-check uses, so the preview
+	and the Make that follows it measure a past-dated run identically.
+	"""
+	from jarz_pos.api.manufacturing import _get_stock_qty_at, _resolve_backdated_posting
+
+	return _resolve_backdated_posting, _get_stock_qty_at
+
+
 def _resolve_has_sop(item_code: str) -> bool:
 	try:
 		return bool(frappe.db.get_value(SOP_DOCTYPE, {"item_code": item_code, "is_active": 1}, "name"))
@@ -1038,8 +1049,17 @@ def preview_base_batch(
 	company: str | None = None,
 	material_selections: Any = None,
 	qty: Any = None,
+	scheduled_at: Any = None,
 ) -> dict[str, Any]:
 	"""What one run of a base would consume, cost and produce.
+
+	``scheduled_at`` is the moment the run will be posted (the board's chosen
+	date).  When it lies in the past, each component's ``available_qty`` is the
+	ledger balance at that moment — the figure ``start_production_batch``
+	validates against — instead of today's Bin.  Without it, a run dated 30 Nov
+	was judged on today's stock: a count added at 30 Nov 15:55 never showed,
+	because a later count (1 Dec, 0 Kg) still set today's figure (2026-12-03,
+	fresh milk).  Absent or not in the past: the Bin, exactly as before.
 
 	``item_qty`` is the number the client hands straight to
 	``api/manufacturing.start_production_batch`` — and it stays the single place
@@ -1127,10 +1147,19 @@ def preview_base_batch(
 	priced_any = False
 	has_shortage = False
 
+	resolve_posting, qty_at = _resolve_backdated_stock_helpers()
+	as_of = resolve_posting(scheduled_at)
+
 	for row in rows or []:
 		component_code = str(row.get("item_code") or "")
 		required_qty = bases.to_float(row.get("required_qty"), 0.0)
 		available_qty = bases.to_float(row.get("available_qty"), 0.0)
+		source_warehouse = row.get("source_warehouse")
+		if as_of is not None and component_code and source_warehouse:
+			dated = qty_at(component_code, source_warehouse, as_of)
+			# ``None`` = ledger unreadable: keep the Bin rather than invent a zero.
+			if dated is not None:
+				available_qty = bases.to_float(dated, 0.0)
 		# The raw availability is reported, but a negative Bin must never make a
 		# shortfall look larger than the requirement itself.
 		shortfall = max(0.0, required_qty - bases.countable(available_qty))
@@ -1187,4 +1216,6 @@ def preview_base_batch(
 		"run_size_ok": bases.matches_run_size(batch_count, run_sizes),
 		"run_sizes": run_sizes,
 		"has_sop": _resolve_has_sop(item_code),
+		# The moment availability was measured at, or ``None`` for today's Bin.
+		"stock_as_of": as_of.isoformat(sep=" ") if as_of is not None else None,
 	}

@@ -385,6 +385,9 @@ jobs:
             # the last one: a failed lookup degrades to "no alternatives found"
             # and the shortage must STILL block — there is no override here.
             test_stock_elsewhere
+            # Bases-tab preview of a past-dated run reads the ledger at that
+            # moment, the same figure Make is validated against (2026-12-03).
+            test_base_preview_stock_as_of
             # The mixer-run split. Was absent from this list, which is why a red
             # test here (empty run_quality falling back to the defaults instead
             # of reporting an unconfigured mixer) survived on main unnoticed.
