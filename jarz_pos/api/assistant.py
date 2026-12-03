@@ -25,6 +25,15 @@ def search_items(query: str = "", kind: str = "", limit: int = 20) -> dict[str, 
 	return svc.search_items(frappe.session.user, query=query, kind=kind, limit=limit)
 
 
+@frappe.whitelist(methods=["GET", "POST"])
+def search_refs(kind: str = "", query: str = "", limit: int = 20) -> dict[str, Any]:
+	"""Pickers for the Release 2 cards: ``{"results": [{"value", "label", "sub"}]}``.
+
+	``kind``: recurring, employee, party, user, invoice, label or shift_type.
+	"""
+	return svc.search_refs(frappe.session.user, kind=kind, query=query, limit=limit)
+
+
 @frappe.whitelist(methods=["POST"])
 def interpret(
 	text: str | None = None,
@@ -35,7 +44,10 @@ def interpret(
 	kind: str | None = None,
 	pos_profile: str | None = None,
 ) -> dict[str, Any]:
-	"""Turn a voice note / photo / text into a draft (base64 media, JSON body)."""
+	"""Turn a voice note / photo / text into drafts (base64 media, JSON body).
+
+	The first action fills the v1 fields; further actions of the same note are in ``more``.
+	"""
 	return svc.interpret(
 		frappe.session.user,
 		text=text,
