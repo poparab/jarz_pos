@@ -14,6 +14,13 @@ class DeliveryPromotionDecision:
 	item_qty: float = 0.0
 	suppress_shipping_income: bool = False
 	suppress_legacy_delivery_charges: bool = False
+	# Promo-code discount on the order (a free win-back jar, a % code ...).
+	promo_discount: float = 0.0
+	# What a Merchandise Subtotal threshold is compared with: the subtotal net of
+	# promo-code discounts. A free jar must not lift an order into free delivery
+	# (owner, 2026-12-03, Woo 23001: 960 bundle + free 160 jar = 1,120 >= 999).
+	# The website agrees: its free_shipping methods check the minimum after coupons.
+	threshold_subtotal: float = 0.0
 
 
 def resolve_delivery_promotion(
@@ -23,10 +30,18 @@ def resolve_delivery_promotion(
 	*,
 	channel: str = "flutter",
 	is_pickup: bool = False,
+	promo_discount: float = 0.0,
 ):
+	merchandise_subtotal = _get_merchandise_subtotal(invoice_doc)
+	try:
+		promo_discount = max(float(promo_discount or 0), 0.0)
+	except (TypeError, ValueError):
+		promo_discount = 0.0
 	decision = DeliveryPromotionDecision(
-		merchandise_subtotal=_get_merchandise_subtotal(invoice_doc),
+		merchandise_subtotal=merchandise_subtotal,
 		item_qty=_get_item_qty(invoice_doc),
+		promo_discount=round(promo_discount, 2),
+		threshold_subtotal=round(max(merchandise_subtotal - promo_discount, 0.0), 2),
 	)
 
 	if is_pickup and not _pickup_rules_allowed():
@@ -71,6 +86,8 @@ def apply_delivery_promotion_audit(invoice_doc, decision: DeliveryPromotionDecis
 		f"[DELIVERY PROMO] {decision.rule_name} | "
 		f"merchandise_subtotal={decision.merchandise_subtotal:.2f}"
 	)
+	if decision.promo_discount > 0:
+		marker += f" net_of_codes={decision.threshold_subtotal:.2f}"
 	existing = (getattr(invoice_doc, "remarks", "") or "").strip()
 	if marker in existing:
 		return
@@ -130,7 +147,7 @@ def _rule_matches_threshold(rule, decision: DeliveryPromotionDecision) -> bool:
 			minimum_value = 0.0
 		maximum_value = None
 	else:
-		metric_value = decision.merchandise_subtotal
+		metric_value = round(max(decision.merchandise_subtotal - (decision.promo_discount or 0.0), 0.0), 2)
 		minimum_value = float(getattr(rule, "minimum_threshold", 0) or 0)
 		maximum_value = getattr(rule, "maximum_threshold", None)
 		maximum_value = float(maximum_value or 0) if maximum_value not in (None, "") else None

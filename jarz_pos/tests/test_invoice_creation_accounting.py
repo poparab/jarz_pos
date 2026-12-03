@@ -642,6 +642,71 @@ class TestDeliveryPromotionResolution(unittest.TestCase):
 		self.assertFalse(decision.suppress_legacy_delivery_charges)
 		self.assertAlmostEqual(decision.merchandise_subtotal, 998.0, places=2)
 
+	def _resolve_with_promo(self, items, promo_discount):
+		inv = self._invoice_with_items(items)
+		customer = _mock_customer(territory="Cairo")
+		pos_profile = _mock_pos_profile(name="Main POS", company="Jarz Company")
+		with patch("jarz_pos.services.delivery_promotions.frappe") as mf:
+			mf.db.exists.return_value = True
+			mf.get_all.return_value = ["PROMO-0001"]
+			mf.get_doc.return_value = self._mock_rule()
+			mf.utils.now_datetime.return_value = datetime(2026, 5, 5, 12, 0, 0)
+
+			from jarz_pos.services.delivery_promotions import resolve_delivery_promotion
+
+			return resolve_delivery_promotion(
+				inv, customer_doc=customer, pos_profile=pos_profile, promo_discount=promo_discount
+			)
+
+	def test_free_jar_code_does_not_lift_order_into_free_delivery(self):
+		"""Woo 23001: 960 bundle + a 160 jar made free by a win-back code = 1,120 gross, 960 paid."""
+		decision = self._resolve_with_promo(
+			[
+				{"item_code": "BUNDLE-JAR", "qty": 8, "price_list_rate": 120.0},
+				{"item_code": "FREE-JAR", "qty": 1, "price_list_rate": 160.0},
+			],
+			promo_discount=160.0,
+		)
+		self.assertFalse(decision.matched)
+		self.assertFalse(decision.suppress_shipping_income)
+		self.assertAlmostEqual(decision.merchandise_subtotal, 1120.0, places=2)
+		self.assertAlmostEqual(decision.threshold_subtotal, 960.0, places=2)
+
+	def test_order_still_free_delivery_when_paid_part_clears_threshold(self):
+		decision = self._resolve_with_promo(
+			[{"item_code": "ITEM-1", "qty": 1, "price_list_rate": 1200.0}],
+			promo_discount=160.0,
+		)
+		self.assertTrue(decision.matched)
+		self.assertAlmostEqual(decision.threshold_subtotal, 1040.0, places=2)
+
+	def test_audit_marker_shows_net_value_only_with_codes(self):
+		from jarz_pos.services.delivery_promotions import (
+			DeliveryPromotionDecision,
+			apply_delivery_promotion_audit,
+		)
+
+		plain = MagicMock()
+		plain.remarks = ""
+		apply_delivery_promotion_audit(
+			plain, DeliveryPromotionDecision(matched=True, rule_name="R", merchandise_subtotal=1000.0)
+		)
+		self.assertEqual(plain.remarks, "[DELIVERY PROMO] R | merchandise_subtotal=1000.00")
+
+		coded = MagicMock()
+		coded.remarks = ""
+		apply_delivery_promotion_audit(
+			coded,
+			DeliveryPromotionDecision(
+				matched=True,
+				rule_name="R",
+				merchandise_subtotal=1200.0,
+				promo_discount=160.0,
+				threshold_subtotal=1040.0,
+			),
+		)
+		self.assertIn("net_of_codes=1040.00", coded.remarks)
+
 
 # ===========================================================================
 # TEST: Delivery promotion invoice integration

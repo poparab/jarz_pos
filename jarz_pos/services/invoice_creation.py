@@ -2626,25 +2626,6 @@ def create_pos_invoice(
 		except Exception:
 			free_shipping_waived = False
 
-		delivery_promotion = _delivery_promotions.DeliveryPromotionDecision()
-		try:
-			delivery_promotion = _delivery_promotions.resolve_delivery_promotion(
-				invoice_doc,
-				customer_doc=customer_doc,
-				pos_profile=pos_profile,
-				channel="flutter",
-				is_pickup=bool(pickup),
-			)
-			if delivery_promotion.matched:
-				_delivery_promotions.apply_delivery_promotion_audit(invoice_doc, delivery_promotion)
-				print(
-					"   🎯 Delivery promotion matched: "
-					f"{delivery_promotion.rule_name} "
-					f"(merchandise_subtotal={delivery_promotion.merchandise_subtotal:.2f})"
-				)
-		except Exception as promo_err:
-			print(f"   ⚠️ Delivery promotion resolution failed: {promo_err}")
-
 		# STEP 7.3b: Promo-code engine (inline POS path).
 		# Evaluate BEFORE the suppression flags so a Free-Delivery promo can
 		# waive shipping income/legacy delivery charges.  Defensive: never
@@ -2668,6 +2649,30 @@ def create_pos_invoice(
 		except Exception as _promo_err:
 			print(f"   ⚠️ Promo-code evaluation failed: {_promo_err}")
 			promo_eval = _promo_codes.PromoEvaluation()
+
+		# STEP 7.3c: Delivery promotion (Free Delivery >= threshold). Resolved AFTER
+		# the promo codes so the threshold is measured net of their discount: a free
+		# win-back jar must not lift a 960 order over 999 (Woo 23001, 2026-12-03).
+		delivery_promotion = _delivery_promotions.DeliveryPromotionDecision()
+		try:
+			delivery_promotion = _delivery_promotions.resolve_delivery_promotion(
+				invoice_doc,
+				customer_doc=customer_doc,
+				pos_profile=pos_profile,
+				channel="flutter",
+				is_pickup=bool(pickup),
+				promo_discount=float(getattr(promo_eval, "total_discount", 0) or 0),
+			)
+			if delivery_promotion.matched:
+				_delivery_promotions.apply_delivery_promotion_audit(invoice_doc, delivery_promotion)
+				print(
+					"   🎯 Delivery promotion matched: "
+					f"{delivery_promotion.rule_name} "
+					f"(merchandise_subtotal={delivery_promotion.merchandise_subtotal:.2f}, "
+					f"net_of_codes={delivery_promotion.threshold_subtotal:.2f})"
+				)
+		except Exception as promo_err:
+			print(f"   ⚠️ Delivery promotion resolution failed: {promo_err}")
 
 		suppress_shipping_income = (
 			(suppress_shipping_income is True)  # explicit hint from amendment caller
