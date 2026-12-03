@@ -61,6 +61,8 @@ TOOL_NAMES = (
 	"get_roster",
 	"get_courier_stats",
 	"get_customer_stats",
+	"get_where_used",
+	"convert_units",
 	"calculate",
 )
 
@@ -89,8 +91,10 @@ Rules:
 - Never invent a number. Every figure in the answer must come from a tool result or from `calculate`. When data is missing or a tool says not allowed, say so plainly.
 - Item names in the system are mostly English (for example "Tiramisu Medium"). The user may write Arabic or slang: call `find_items` with the English word(s) as well as the Arabic. Arabic aliases are matched too.
 - Jar sizes: "صغير"=Small, "وسط"/"ميديم"=Medium, "كبير"/"لارج"=Large. If the user did not say the jar size, assume Medium, SAY that you assumed it, and give the other sizes in the rows when it is cheap.
-- A recipe quantity is per ONE finished unit in the item's stock unit; `get_recipe` scales it to the quantity you ask for and already converts units. When the user wants to swap one ingredient between two products, get both recipes, work out how much of that ingredient the target needs, and how many units of the other product that is (round UP to whole units, and mention the unit count just below that falls short).
-- "How many X can we make" = stock on hand of the limiting ingredient divided by the ingredient per unit (round DOWN); use get_stock and get_recipe.
+- A recipe's `bom_yield` is what ONE batch (one run of the recipe: ضربة / باتش / حلة / عجنة / دفعة) makes, in `bom_uom`. For a jar or finished product it is 1 unit, but for a mix or base it can be many (for example 13.674 Kg of biscuit per batch). `get_recipe` scales it to what you ask: pass `batches` for "N ضربات / N batches" (it multiplies the yield for you) or `qty` for a quantity of the finished item in its stock unit; it already converts units. NEVER pass the number of batches as `qty`. Always say the yield per batch in the answer when the question is about batches. When the user wants to swap one ingredient between two products, get both recipes, work out how much of that ingredient the target needs, and how many units of the other product that is (round UP to whole units, and mention the unit count just below that falls short).
+- "How many X can we make" = stock on hand of the limiting ingredient divided by the ingredient per unit (round DOWN); use get_stock and get_recipe. For batches it is the same with batches=1: "عندنا زبدة تكفي كام ضربة بسكويت" = get_stock(butter) divided by the butter line of get_recipe(biscuit, batches=1), rounded down, via `calculate`.
+- "How many jars does one batch of a mix make" (الضربة بتطلع كام برطمان) = `get_where_used(mix)`: it lists the recipes that consume the mix with the mix quantity per ONE unit of each product and `parents_per_batch` (batch yield divided by that quantity); show the working with `calculate`. Use `get_where_used` too for "what uses this ingredient".
+- Units: stock is kept in the item's stock unit. For "how many cartons / bags / grams" use `convert_units(item_code, qty, from_uom, to_uom)` (or `get_stock` with `uom`), never your own factor; when it says the unit is unknown, say so and ask for the factor. Round purchase counts UP to whole bags / cartons / boxes (`calculate` with ceil).
 - Best sellers / "what sells most" = `get_top_items` (a bundle is counted by the items inside it, never twice). "What is running out / what should we buy" = `get_low_stock` (cover = days of average usage left; transfers between warehouses are not usage). Cost, margin or profit of one item = `get_item_cost` (exploded recipe cost against the selling price). Who works / who is off / who checked in = `get_roster`. Couriers' deliveries and cash = `get_courier_stats`. New vs returning customers and top customers = `get_customer_stats`. Ranges, averages and comparisons always come from these tools, never from memory.
 - When a result has `truncated: true`, say how many were left out (`total` minus the rows shown), for example "showing 14 of 21"; do not apologise.
 - When a figure has a flag (for example `missing_rates`, `complete: false`, `truncated`), say so plainly instead of presenting the number as exact.
@@ -353,9 +357,13 @@ class Access:
 			return True
 		if tool in ("find_items", "get_stock"):
 			return self.stock
-		if tool == "get_recipe":
+		if tool in ("get_recipe", "get_where_used"):
 			# Mirrors recipe_book.get_recipe: _ensure_production_view_access (PRODUCTION_VIEW).
+			# get_where_used returns the same recipe lines read the other way round, so it has the same gate.
 			return self.production
+		if tool == "convert_units":
+			# Pure unit arithmetic over Item UOM rows; open to anyone who can use an assistant kind (same union as get_stock).
+			return self.stock
 		if tool == "get_item_price":
 			return self.stock or self.sales
 		if tool in ("get_sales", "get_top_items", "get_customer_stats"):
@@ -755,18 +763,46 @@ def tool_find_items(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	for row in _db_items_like(words, limit):
 		found.setdefault(row["name"], {**row, "via": "name"})
 	codes = list(found)[:limit]
-	with_bom = set(_db_default_boms(codes))
-	items = [
-		{
+	boms = _db_default_boms(codes)
+	items = []
+	for c in codes:
+		row = {
 			"code": c,
 			"name": found[c].get("item_name"),
 			"stock_uom": found[c].get("stock_uom"),
-			"has_bom": c in with_bom,
+			"has_bom": c in boms,
 			"via": found[c]["via"],
 		}
-		for c in codes
-	]
+		if c in boms:
+			row["bom_yield"] = boms[c]["quantity"]
+			row["bom_uom"] = boms[c].get("uom")
+		items.append(row)
 	return {"query": query, "items": items}
+
+
+def _units() -> Any:
+	"""The units service (lazy: B1 owns it; tests replace this function)."""
+	from jarz_pos.services import assistant_units
+
+	return assistant_units
+
+
+def _effective_yield(code: str, top: dict[str, Any]) -> tuple[float, str | None, bool]:
+	"""(yield in the item's stock unit, stock uom or None, converted) for a default BOM.
+
+	The BOM quantity is in the BOM's own uom; when that is not the stock uom the units service converts it.
+	Falls back to the raw quantity (what every BOM on file has today: uom == stock uom).
+	"""
+	raw = _num(top.get("quantity")) or 1.0
+	try:
+		info = _units().bom_batch(code) or {}
+	except Exception as exc:
+		_log("bom_batch", exc)
+		return raw, None, False
+	stock_yield = info.get("batch_stock_qty")
+	if stock_yield and info.get("bom_uom") and info.get("stock_uom") and info["bom_uom"] != info["stock_uom"]:
+		return float(stock_yield), info.get("stock_uom"), True
+	return raw, info.get("stock_uom"), False
 
 
 def _scaled_lines(bom: dict[str, Any], lines: list[dict[str, Any]], qty: float) -> list[dict[str, Any]]:
@@ -790,32 +826,50 @@ def _scaled_lines(bom: dict[str, Any], lines: list[dict[str, Any]], qty: float) 
 
 def tool_get_recipe(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	code = str(args.get("item_code") or "").strip()
+	batches = args.get("batches")
+	has_batches = batches not in (None, "") and _num(batches) != 0  # 0 / null = not given
 	qty = _num(args.get("qty") if args.get("qty") is not None else 1)
 	explode = args.get("explode", True) not in (False, 0, "false", "0")
 	if not code:
 		return {"error": "item_code is required"}
-	if not 0 < qty <= 1_000_000:
+	if has_batches and not 0 < _num(batches) <= 100_000:
+		return {"error": "batches must be between 0 and 100,000"}
+	if not has_batches and not 0 < qty <= 1_000_000:
 		return {"error": "qty must be between 0 and 1,000,000"}
 	boms = _db_default_boms([code])
 	top = boms.get(code)
 	if not top:
 		item = _db_items_by_codes([code]).get(code)
 		return {"error": "no default active BOM for this item" if item else "item not found", "item_code": code}
-	lines = _scaled_lines(top, [x for x in _db_bom_lines([top["name"]])], qty)
 	item = _db_items_by_codes([code]).get(code) or {}
+	run_yield, _stock_uom, converted = _effective_yield(code, top)
+	run = {**top, "quantity": run_yield}
+	if has_batches:
+		batches = _num(batches)
+		qty = batches * run_yield
+		if not 0 < qty <= 1_000_000:
+			return {"error": "batches x yield must be between 0 and 1,000,000"}
+	else:
+		batches = qty / run_yield
+	lines = _scaled_lines(run, [x for x in _db_bom_lines([top["name"]])], qty)
 	result: dict[str, Any] = {
 		"item_code": code,
 		"item_name": item.get("item_name"),
-		"for_qty": qty,
+		"for_qty": round(qty, 6),
+		"batches": round(batches, 6),
 		"uom": item.get("stock_uom") or top.get("uom"),
 		"bom": top["name"],
 		"bom_yield": top["quantity"],
+		"bom_uom": top.get("uom"),
+		"is_batch": top["quantity"] != 1,
 		"phantom": top["is_phantom"],
 		"lines": [
 			{k: (round(v, 6) if isinstance(v, float) else v) for k, v in ln.items() if k != "item_name" or v}
 			for ln in lines[:60]
 		],
 	}
+	if converted:
+		result["yield_in_stock_uom"] = round(run_yield, 6)
 	if not explode:
 		return result
 	need: dict[str, float] = {}
@@ -880,14 +934,27 @@ def tool_get_stock(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	like = str(args.get("warehouse") or "").strip()[:60] or None
 	rows = _db_bins(code, scope, like)
 	data = [{"warehouse": r["warehouse"], "qty": round(_num(r["actual_qty"]), 4)} for r in rows]
-	return {
+	total = round(sum(r["qty"] for r in data), 4)
+	result = {
 		"item_code": code,
 		"item_name": item.get("item_name"),
 		"uom": item.get("stock_uom"),
 		"scope": "all warehouses" if scope is None else "your branches and the factory",
 		"rows": data[:40],
-		"total": round(sum(r["qty"] for r in data), 4),
+		"total": total,
 	}
+	wanted = str(args.get("uom") or "").strip()[:60]
+	if wanted:
+		res = _resolve(code, wanted)
+		if not res:
+			result["uom_error"] = f"unit '{wanted}' is not set up for this item; answer in {item.get('stock_uom')}"
+		else:
+			factor = res["factor"]
+			result["in_uom"] = {"uom": res["uom"], "factor": factor}
+			for r in result["rows"]:
+				r["qty_in_uom"] = round(r["qty"] / factor, 4)
+			result["qty_in_uom"] = round(total / factor, 4)
+	return result
 
 
 def _profile_filter(wanted: Any, profiles: dict[str, str]) -> str | None:
@@ -1796,6 +1863,152 @@ def tool_get_customer_stats(access: Access, args: dict[str, Any]) -> dict[str, A
 	}
 
 
+def _resolve(code: str, spoken: str | None) -> dict[str, Any] | None:
+	"""``{uom, factor, how}`` (stock units per one of ``spoken``) or None when the item has no such unit."""
+	try:
+		res = _units().resolve_uom(code, spoken)
+	except Exception as exc:
+		_log("resolve_uom", exc)
+		return None
+	if not res or not _num(res.get("factor")):
+		return None
+	return res
+
+
+def tool_convert_units(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	code = str(args.get("item_code") or "").strip()
+	from_uom = str(args.get("from_uom") or "").strip()[:60] or None
+	to_uom = str(args.get("to_uom") or "").strip()[:60] or None
+	if not code:
+		return {"error": "item_code is required"}
+	if args.get("qty") in (None, ""):
+		return {"error": "qty is required"}
+	qty = _num(args.get("qty"))
+	if not 0 <= qty <= 1_000_000_000:
+		return {"error": "qty is out of range"}
+	item = _db_items_by_codes([code]).get(code)
+	if not item:
+		return {"error": "item not found", "item_code": code}
+	stock_uom = item.get("stock_uom")
+	src = _resolve(code, from_uom)
+	if not src:
+		return {
+			"error": f"unit '{from_uom}' is not set up for this item",
+			"item_code": code,
+			"stock_uom": stock_uom,
+			"hint": "tell the user the unit is not set up and ask how many "
+			f"{stock_uom} are in one {from_uom}",
+		}
+	dst = _resolve(code, to_uom)
+	if not dst:
+		return {
+			"error": f"unit '{to_uom}' is not set up for this item",
+			"item_code": code,
+			"stock_uom": stock_uom,
+			"hint": f"ask how many {stock_uom} are in one {to_uom}",
+		}
+	stock_qty = qty * _num(src["factor"])
+	out = stock_qty / _num(dst["factor"])
+	result = {
+		"item_code": code,
+		"item_name": item.get("item_name"),
+		"qty": qty,
+		"from_uom": src["uom"],
+		"from_factor": _num(src["factor"]),
+		"stock_qty": round(stock_qty, 6),
+		"stock_uom": stock_uom,
+		"to_uom": dst["uom"],
+		"to_factor": _num(dst["factor"]),
+		"result": round(out, 6),
+	}
+	if src.get("how") in ("word", "global") or dst.get("how") in ("word", "global"):
+		result["note"] = "unit matched by word or the global conversion table, not an exact Item unit row"
+	try:
+		if _units().is_whole(dst["uom"]):
+			result["rounded_up"] = math.ceil(round(out, 6))
+			result["rounded_down"] = math.floor(round(out, 6))
+	except Exception as exc:
+		_log("is_whole", exc)
+	return result
+
+
+def _db_parents_using(code: str) -> list[dict[str, Any]]:
+	"""BOM Item rows of the default active submitted BOMs that consume ``code``."""
+	rows = frappe.get_all(
+		"BOM Item",
+		filters={"item_code": code, "parenttype": "BOM"},
+		fields=["parent", "qty", "uom", "stock_qty", "stock_uom", "conversion_factor"],
+		limit_page_length=0,
+	)
+	names = list(dict.fromkeys(r["parent"] for r in rows))
+	if not names:
+		return []
+	boms = frappe.get_all(
+		"BOM",
+		filters={"name": ["in", names], "is_default": 1, "is_active": 1, "docstatus": 1},
+		fields=["name", "item", "quantity", "uom"],
+		limit_page_length=0,
+	)
+	by_name = {b["name"]: b for b in boms}
+	out = []
+	for r in rows:
+		b = by_name.get(r["parent"])
+		if b:
+			out.append({**r, "bom": b["name"], "parent_item": b["item"], "bom_quantity": b["quantity"], "bom_uom": b.get("uom")})
+	return out
+
+
+def tool_get_where_used(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	code = str(args.get("item_code") or "").strip()
+	if not code:
+		return {"error": "item_code is required"}
+	item = _db_items_by_codes([code]).get(code)
+	if not item:
+		return {"error": "item not found", "item_code": code}
+	own = _db_default_boms([code]).get(code)
+	own_yield = None
+	if own:
+		own_yield = _effective_yield(code, own)[0]
+	rows = _db_parents_using(code)
+	parents = _db_items_by_codes(list(dict.fromkeys(r["parent_item"] for r in rows)))
+	used = []
+	for r in rows:
+		parent = parents.get(r["parent_item"])
+		if not parent:
+			continue  # a disabled product no longer matters
+		bom_qty = _num(r.get("bom_quantity")) or 1.0
+		line_stock = _num(r.get("stock_qty")) or _num(r.get("qty")) * (_num(r.get("conversion_factor")) or 1.0)
+		per_unit = line_stock / bom_qty
+		entry = {
+			"parent_code": r["parent_item"],
+			"parent_name": parent.get("item_name"),
+			"parent_uom": parent.get("stock_uom"),
+			"bom": r["bom"],
+			"parent_yield": bom_qty,
+			"qty_per_run": round(line_stock, 6),
+			"qty_per_unit": round(per_unit, 6),
+			"uom": r.get("stock_uom") or item.get("stock_uom"),
+		}
+		if own_yield and per_unit > 0:
+			# one batch of this item feeds this many units of the parent
+			entry["parents_per_batch"] = round(own_yield / per_unit, 4)
+		used.append(entry)
+	used.sort(key=lambda e: (str(e["parent_name"] or ""), e["parent_code"]))
+	shown = used[:MAX_ROWS]
+	result: dict[str, Any] = {
+		"item_code": code,
+		"item_name": item.get("item_name"),
+		"uom": item.get("stock_uom"),
+		"used_in": shown,
+		"total": len(used),
+		"truncated": len(used) > len(shown),
+	}
+	if own:
+		result["batch_yield"] = own_yield
+		result["batch_uom"] = item.get("stock_uom")
+	return result
+
+
 def tool_calculate(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	return calculate(args.get("expression"))
 
@@ -1815,6 +2028,8 @@ TOOL_FUNCS = {
 	"get_roster": tool_get_roster,
 	"get_courier_stats": tool_get_courier_stats,
 	"get_customer_stats": tool_get_customer_stats,
+	"get_where_used": tool_get_where_used,
+	"convert_units": tool_convert_units,
 	"calculate": tool_calculate,
 }
 
@@ -1836,17 +2051,22 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
 	},
 	"get_recipe": {
 		"description": (
-			"Default recipe (BOM) of a made item, scaled to `qty` units of the finished item, in stock units. "
-			"`lines` are the direct ingredients; with explode=true (default) it also walks sub-assemblies "
-			"(`sub_assemblies`) and returns the raw `leaves` totals."
+			"Default recipe (BOM) of a made item, scaled to `qty` units of the finished item in its stock unit, "
+			"OR to `batches` runs of the recipe (batches wins when both are given; use it for ضربة / دفعة / "
+			"N batches). `bom_yield` + `bom_uom` = what ONE batch makes (13.674 Kg for a biscuit batch, 1 for a "
+			"jar); the result also shows `for_qty` and `batches`. `lines` are the direct ingredients; with "
+			"explode=true (default) it also walks sub-assemblies (`sub_assemblies`) and returns the raw `leaves` totals."
 		),
 		"input_schema": _schema(
-			{"item_code": _STR, "qty": _NUM, "explode": {"type": "boolean"}}, ["item_code"]
+			{"item_code": _STR, "qty": _NUM, "batches": _NUM, "explode": {"type": "boolean"}}, ["item_code"]
 		),
 	},
 	"get_stock": {
-		"description": "Stock on hand (Bin actual qty) of an item per warehouse, within what the user may see.",
-		"input_schema": _schema({"item_code": _STR, "warehouse": _STR}, ["item_code"]),
+		"description": (
+			"Stock on hand (Bin actual qty) of an item per warehouse, within what the user may see, in the item's "
+			"stock unit. Pass `uom` (carton, bag, Gram, ...) to also get `qty_in_uom` in that unit."
+		),
+		"input_schema": _schema({"item_code": _STR, "warehouse": _STR, "uom": _STR}, ["item_code"]),
 	},
 	"get_sales": {
 		"description": (
@@ -1927,6 +2147,23 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
 		),
 		"input_schema": _schema({"date_from": _STR, "date_to": _STR, "branch": _STR, "limit": _NUM}, ["date_from"]),
 	},
+	"get_where_used": {
+		"description": (
+			"Which products' default recipes consume this item (usually a mix or base): per parent the quantity "
+			"of this item per ONE unit of the parent (`qty_per_unit`), the parent's own batch yield, and "
+			"`parents_per_batch` = how many units of the parent ONE batch of this item makes. "
+			"Use it for 'الضربة بتطلع كام برطمان'. Also returns this item's own `batch_yield`."
+		),
+		"input_schema": _schema({"item_code": _STR}, ["item_code"]),
+	},
+	"convert_units": {
+		"description": (
+			"Convert a quantity of an item between its units using its Item unit rows (and the global table "
+			"for Gram/Kg, ml/Litre), both ways via the stock unit: convert_units('BUTTER', 3, 'carton', 'Kg'). "
+			"An error says the unit is not set up for the item. Whole-number units also return rounded_up / rounded_down."
+		),
+		"input_schema": _schema({"item_code": _STR, "qty": _NUM, "from_uom": _STR, "to_uom": _STR}, ["item_code", "qty", "from_uom", "to_uom"]),
+	},
 	"calculate": {
 		"description": (
 			"Exact arithmetic. Use it for EVERY calculation. Supports + - * / // % ** ( ) and "
@@ -1963,7 +2200,7 @@ def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
 	if name == "find_items":
 		return f"دورت على «{args.get('query')}»: {len(result.get('items') or [])} نتيجة"
 	if name == "get_recipe":
-		return f"وصفة {result.get('item_name') or args.get('item_code')} × {_fmt(result.get('for_qty'), 4)}: {len(result.get('lines') or [])} مكون"
+		return f"وصفة {result.get('item_name') or args.get('item_code')} × {_fmt(result.get('for_qty'), 4)} ({_fmt(result.get('batches'), 3)} ضربة): {len(result.get('lines') or [])} مكون"
 	if name == "get_stock":
 		return f"رصيد {result.get('item_name') or args.get('item_code')}: {_fmt(result.get('total'), 3)} {result.get('uom') or ''}".strip()
 	if name == "get_sales":
@@ -1990,6 +2227,10 @@ def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
 		return f"مناديب {result.get('date_from')} → {result.get('date_to')}: {int(_num(result.get('total_delivered')))} توصيلة"
 	if name == "get_customer_stats":
 		return f"عملاء {result.get('date_from')} → {result.get('date_to')}: {int(_num(result.get('customers')))} ({int(_num(result.get('new_customers')))} جدد)"
+	if name == "get_where_used":
+		return f"بيدخل في {result.get('item_name') or args.get('item_code')}: {int(_num(result.get('total')))} منتج"
+	if name == "convert_units":
+		return f"تحويل {_fmt(result.get('qty'), 4)} {result.get('from_uom') or ''} → {_fmt(result.get('result'), 4)} {result.get('to_uom') or ''}".strip()
 	if name == "calculate":
 		return f"{result.get('expression')} = {result.get('result')}"
 	return name

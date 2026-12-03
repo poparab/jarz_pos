@@ -23,7 +23,9 @@ from typing import Any
 import frappe
 from frappe import _
 
-REQUEST = "Jarz Assistant Request"
+from jarz_pos.services import assistant_units as units
+
+REQUEST ="Jarz Assistant Request"
 ALIAS = "Jarz Assistant Alias"
 
 MAX_TOKENS = 8000
@@ -79,6 +81,7 @@ PRIORITIES = ("Normal", "High", "Urgent")
 APPROVAL_QUEUES = ("expense", "receipt", "handover", "purchase_request")
 MAX_APPROVAL_ITEMS = 20
 MAX_RECENT = 15
+RATE_RATIO = 3.0  # a bill price this many times above / below the last price per stock unit is flagged
 #: The progress record a COMMITTING kind keeps in ``final_json``: what earlier attempts already did.
 PROGRESS_KEY = {"production": "_produced", "approval": "_done", "sales_order": "_done", "cash_transfer": "_done"}
 
@@ -193,6 +196,9 @@ _ITEM = _obj(
 					"rate": _NUM,
 					"amount": _NUM,
 					"confidence": _CONF,
+					# Version 5: batches made (0 = not said) and the amount as spoken when it is not digits
+					"batches": _NUM,
+					"qty_text": _STR,
 				}
 			),
 		},
@@ -237,7 +243,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"payment_option": h.get("payment_option"),
 			"remarks": h.get("remarks"),
 			"total_on_document": h.get("total_on_document"),
-			"lines": pick("source_text", "item_code", "qty", "uom", "rate", "amount", "confidence"),
+			"lines": pick("source_text", "item_code", "qty", "uom", "rate", "amount", "confidence", "qty_text"),
 		},
 		"expense": lambda: {
 			"amount": h.get("amount"),
@@ -251,7 +257,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 		},
 		"production": lambda: {
 			"posting_datetime": h.get("datetime"),
-			"lines": pick("source_text", "item_code", "qty", "confidence"),
+			"lines": pick("source_text", "item_code", "qty", "uom", "batches", "qty_text", "confidence"),
 		},
 		"inventory_count": lambda: {
 			"warehouse": h.get("warehouse"),
@@ -263,6 +269,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 					"counted_qty": ln.get("qty"),
 					"uom": ln.get("uom"),
 					"confidence": ln.get("confidence"),
+					"qty_text": ln.get("qty_text"),
 				}
 				for ln in lines
 			],
@@ -271,7 +278,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"schedule_date": h.get("date"),
 			"note": h.get("remarks"),
 			"warehouse": h.get("warehouse"),
-			"lines": pick("source_text", "item_code", "qty", "uom", "confidence"),
+			"lines": pick("source_text", "item_code", "qty", "uom", "confidence", "qty_text"),
 		},
 		"supplier_payment": lambda: {
 			"supplier": h.get("supplier"),
@@ -284,7 +291,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 		"stock_transfer": lambda: {
 			"from_warehouse": h.get("from_warehouse"),
 			"to_warehouse": h.get("to_warehouse"),
-			"lines": pick("source_text", "item_code", "qty", "uom", "confidence"),
+			"lines": pick("source_text", "item_code", "qty", "uom", "confidence", "qty_text"),
 		},
 		"stock_question": lambda: {"item_codes": h.get("item_codes") or [], "warehouse": h.get("warehouse")},
 		"monthly_payment": lambda: {
@@ -365,7 +372,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"datetime": h.get("datetime"),
 			"payment_option": h.get("payment_option"),
 			"notes": h.get("remarks"),
-			"lines": pick("source_text", "item_code", "qty", "confidence"),
+			"lines": pick("source_text", "item_code", "qty", "uom", "confidence", "qty_text"),
 		},
 		"cash_transfer": lambda: {
 			"from_account": h.get("ref"),
@@ -458,14 +465,16 @@ server computes the real answer and replaces `say`, so leave `answer` "" and `sa
 the sentence in `answer` and in `say`.
 Header fields per kind:
 - purchase_invoice: supplier, supplier_text, bill_no, bill_date, date (posting date), is_paid, payment_option, \
-remarks, total_on_document; lines: source_text, item_code, qty, uom, rate, amount, confidence.
+remarks, total_on_document; lines: source_text, item_code, qty, uom, qty_text, rate, amount, confidence.
 - expense: amount, reason_account, paying_account, date (expense date), remarks, period_from, period_to; no lines.
 - production: datetime (when it was made, "YYYY-MM-DD HH:MM:SS", "" = now); lines: source_text, item_code, qty, \
+uom, batches, qty_text, confidence (rule 26).
+- inventory_count: warehouse, date; lines: source_text, item_code, qty (the counted quantity), uom, qty_text, \
 confidence.
-- inventory_count: warehouse, date; lines: source_text, item_code, qty (the counted quantity), uom, confidence.
-- purchase_request: date (needed by), remarks (a note); lines: source_text, item_code, qty, uom, confidence.
+- purchase_request: date (needed by), remarks (a note); lines: source_text, item_code, qty, uom, qty_text, \
+confidence.
 - supplier_payment: supplier, supplier_text, amount, payment_option, date, remarks; no lines.
-- stock_transfer: from_warehouse, to_warehouse; lines: source_text, item_code, qty, uom, confidence.
+- stock_transfer: from_warehouse, to_warehouse; lines: source_text, item_code, qty, uom, qty_text, confidence.
 - stock_question: item_codes, warehouse; no lines.
 - monthly_payment: target ("recurring" for an item of RECURRING EXPENSES, "salary" for an employee of SALARY \
 EMPLOYEES), ref (its id copied from that list, "" if none fits), ref_text (the words said), month ("YYYY-MM"; \
@@ -504,7 +513,7 @@ amount (0 = not said), body (the reason, for a reject); no lines.
 - sales_order: ref_text (the customer's name or phone as said), warehouse (the branch from USER POS PROFILES, "" = \
 default), target ("pickup" when the customer collects from the branch, else "delivery"), datetime (delivery date \
 and time "YYYY-MM-DD HH:MM:SS", "" if not said), payment_option (cash or instapay), remarks (a note); lines: \
-source_text, item_code (copied from SALES ITEMS), qty, confidence; no prices (the server prices them).
+source_text, item_code (copied from SALES ITEMS), qty, uom, qty_text, confidence; no prices (the server prices them).
 Every kind may also fill `ask_back` (see rule 18). Unused line fields are 0 or "".
 
 Rules:
@@ -512,8 +521,10 @@ Rules:
 `ref` must be copied exactly from the lists in the context; if nothing fits with reasonable certainty use "" \
 (empty) and keep the wording as written in `source_text` / `supplier_text` / `ref_text`. Use the learned \
 ALIASES when the wording matches one. A wrong match is worse than an empty one.
-2. Quantities are in the item's UOM: use one of the UOMs listed for that item, else its stock UOM. A \
-carton / كرتونة / شكارة / كيس / كيلو / جرام is a UOM, not part of the name; convert nothing yourself.
+2. `uom` is the unit as the user said it, or one of the item's listed units (`Box=12 Nos` = the item has a Box \
+worth 12 Nos). A carton / كرتونة / شكارة / كيس / كيلو / جرام is a unit, not part of the name. If the item has no such \
+unit still write the word as said ("كرتونة"): the server converts it or asks. Never swap it for the stock unit and \
+never convert or multiply yourself.
 3. Numbers: read Arabic-Indic and Western digits; prices are EGP. For an invoice give `qty`, `rate` (price of \
 one UOM) and `amount` (line total); if one is unreadable use 0, never guess it. `total_on_document` is the \
 total printed on the bill, 0 if none.
@@ -534,8 +545,8 @@ by, "" when not said.
 11. supplier_payment: `supplier` is copied from SUPPLIERS WITH OUTSTANDING (name | supplier_name | owed); \
 `amount` is the total paid in EGP; `payment_option` is cash or instapay, "" when not said.
 12. stock_transfer: `from_warehouse` and `to_warehouse` are copied from TRANSFER FROM / TRANSFER TO (the \
-warehouse column), "" when not said or not in the list; items come from TRANSFER ITEMS; qty is in the item's \
-stock UOM.
+warehouse column), "" when not said or not in the list; items come from TRANSFER ITEMS; qty is in the unit said \
+(`uom`), the server sends stock units.
 13. expense `paying_account`: copy from PAYMENT SOURCES only when the user clearly says where the money came \
 from (for example "من العهدة" = the custody account); otherwise "".
 14. Write every number as Western digits (0-9) in all fields.
@@ -552,7 +563,7 @@ DO something we cannot.
 18. `ask_back` is "" almost always. Fill it with ONE short question in the user's own dialect ONLY when a \
 REQUIRED field of the action is truly missing or ambiguous and no list gives one clear answer: the branch of \
 a transfer ("أي فرع؟"), the quantity ("كام كيلو؟"), which employee, which order, the amount of a payment, \
-which queue. Never ask about an optional field, never ask what the user already said. Still fill every \
+which queue. Never ask about an optional field, never ask what the user already said, never ask what the server knows (the size of a batch, how many of one unit make another). Still fill every \
 other field you know. When the user answers a question you asked, the message carries the previous action: \
 return the SAME action with the answer applied, as the only action.
 19. A day off or a shift that repeats every week ("بلال أجازة كل جمعة", "منة شيفت الصبح كل اتنين") is \
@@ -576,12 +587,27 @@ them "" and write what was said in from_text / to_text. If a side or the amount 
 25. Wording: whenever you write a sentence that says you cannot do something or do not know, write «مقدرش» / \
 «مش هقدر» / «معرفش», NEVER «مقدر» or «اعرف» alone (that means the opposite: "I can" / "I know"). Past tense is \
 «مقدرتش» / «معرفتش».
+26. Production by batches: a batch (ضربة / ضربتين / نص ضربة / ضربة ونص / باتش / حلة / عجنة / دفعة) is ONE run of \
+the recipe and PRODUCIBLE ITEMS says what one batch makes. When the note counts batches put the count in \
+`batches` (ضربة ونص = 1.5, نص ضربة = 0.5) and leave qty 0; when it gives a weight or a count of product ("20 كيلو \
+بسكويت", "30 تيراميسو") put it in qty (+ uom) and leave batches 0. Never multiply batches yourself and never ask \
+how big a batch is: the server knows. Several items in one note ("عملنا ضربتين سبونج وضربة ساڤوياردي") are ONE \
+production action with two lines, never `ask`. A fruit or flavour name with a bare count ("عملنا 40 مانجو") is the \
+finished jar (Nos); "ميكس" / "خليط" / kilos / batches mean the mix.
+27. Spoken amounts: نص 0.5, ربع 0.25, تلت 1/3, "كيلو ونص" 1.5, "اتنين إلا ربع" 1.75, دستة = a dozen: it is a UNIT (qty 2, uom دستة), never 12, ألف 1000, ألفين \
+2000, ميت 100, ميتين 200, تلتميت 300, خمسميت 500, "ألفين ونص" 2500. Put the digits in qty; when unsure of the \
+arithmetic copy the words in `qty_text` and leave qty 0 (the server reads them).
+28. Units: كيلو Kg, جرام Gram, لتر Litre, كرتونة carton, علبة box, شيكارة / كيس bag, حبة / قطعة piece, برطمان jar, \
+طبق plate (كرتونة بيض = plates of eggs), شيت sheet, باليتة palette. Use the item's own listed unit when it has \
+one; when it has none write the word as said in `uom`.
+29. «جرد المصنع» / «جرد الخامات» / «جرد الجاهز» / «جرد المستهلكات» is an inventory_count: put the place as said in \
+`warehouse` ("المصنع", "الخامات", "الجاهز", "المستهلكات"); a branch name for a branch.
 """
 
 DEFAULT_CAPABILITIES_AR = {
 	"purchase_invoice": "تسجيل فاتورة شراء من مورد",
 	"expense": "تسجيل مصروف",
-	"production": "تسجيل إنتاج",
+	"production": "تسجيل إنتاج بالكيلو أو بالضربات",
 	"inventory_count": "تسجيل جرد",
 	"purchase_request": "طلب شراء أصناف",
 	"supplier_payment": "تسجيل دفعة لمورد",
@@ -731,13 +757,187 @@ def _item_uoms(info: dict[str, Any]) -> list[str]:
 	return out
 
 
-def _pick_uom(info: dict[str, Any], uom: Any) -> tuple[str | None, bool]:
-	"""The UOM to use for an item and whether the model's one was replaced."""
-	uom = _text(uom)
-	allowed = _item_uoms(info)
-	if uom in allowed:
-		return uom, False
-	return info.get("stock_uom") or (allowed[0] if allowed else None), bool(uom)
+_UOM_AR = {
+	"kg": "كيلو",
+	"gram": "جرام",
+	"litre": "لتر",
+	"ml": "مللي",
+	"nos": "حبة",
+	"piece": "حبة",
+	"unit": "وحدة",
+	"box": "علبة",
+	"carton": "كرتونة",
+	"bag": "شيكارة",
+	"jar": "برطمان",
+	"dozen": "دستة",
+	"plate": "طبق",
+	"sheet": "شيت",
+	"palette": "باليتة",
+}
+
+
+def _uom_ar(uom: Any) -> str:
+	"""A UOM name in speech: ``Kg`` -> كيلو (others unchanged)."""
+	name = _text(uom) or ""
+	key = units.canonical_unit(name) or units.canonical_unit(name.split(" ", 1)[0])
+	return _UOM_AR.get(name.casefold()) or _UOM_AR.get(key or "") or name
+
+
+def _info_units(info: dict[str, Any], code: str | None) -> dict[str, Any]:
+	"""The units of a catalog row: its loaded ``uom_options``, else the Item's own rows (a picker-made line)."""
+	if "uom_options" in info or not code:
+		return units.units_of(info)
+	got = units.item_units(code)
+	return got if got.get("stock_uom") else units.units_of(info)
+
+
+def _line_qty(ln: dict[str, Any], key: str = "qty") -> float:
+	"""The quantity of a line: its number, else what ``parse_amount`` reads in the words the model copied (``qty_text``)."""
+	qty = _num(ln.get(key))
+	if qty <= 0 and _text(ln.get("qty_text")):
+		# a dozen counts as 1 here: the unit (دستة = Dozen x12) is applied once, in ``_unit_line``
+		qty = units.parse_amount(ln.get("qty_text"), dozen_multiplier=False) or 0.0
+	if qty >= 12 and qty % 12 == 0 and _spoken_unit(ln) and units.canonical_unit(_spoken_unit(ln)) == "dozen":
+		# "3 دستة" written as qty 36 (the model multiplied): the number the note says wins
+		for said in units.numbers_in(ln.get("source_text")):
+			if said < qty and abs(said * 12 - qty) < 1e-9:
+				return said
+	return qty
+
+
+def _spoken_unit(ln: dict[str, Any]) -> str | None:
+	"""The unit the model wrote, else a dozen read out of ``qty_text`` ("دستة" with no ``uom``)."""
+	spoken = _text(ln.get("uom"))
+	if not spoken and _text(ln.get("qty_text")):
+		if any(k == "dozen" for k, _w in units.unit_words_in(ln.get("qty_text"))):
+			return "دستة"
+	return spoken
+
+
+def _fmt_factors(options: list[dict[str, Any]]) -> list[dict[str, Any]]:
+	return [{"uom": o["uom"], "factor": round(float(o["factor"]), 6)} for o in options if o.get("factor")]
+
+
+def _unit_line(
+	n: int,
+	code: str,
+	info: dict[str, Any],
+	ln: dict[str, Any],
+	qty: float,
+	warnings: list[str],
+	source: str | None,
+) -> dict[str, Any]:
+	"""One line's unit, resolved by the server: ``{qty, uom, conversion_factor, stock_uom, stock_qty, uom_options, ...}``.
+
+	``qty`` is what was said, in the unit the model wrote in ``uom``. The server maps that word to a real UOM of
+	the item (``assistant_units.resolve_with``). A unit the item does not have is never replaced by the stock
+	unit with the number kept: the quantity becomes 0, the line is low confidence and ``ask_unit`` asks how many
+	stock units one of it holds. A conversion that is not one of the item's own rows (Gram -> Kg, a dozen, jar -> Nos)
+	is applied here: the line is shown in the stock UOM and keeps what was said in ``entered_qty`` / ``entered_uom``.
+	"""
+	info_units = _info_units(info, code)
+	stock = info_units.get("stock_uom") or info.get("stock_uom")
+	spoken = _spoken_unit(ln)
+	name = info.get("item_name") or code
+	got = units.resolve_with(info_units, spoken) if stock else {"uom": spoken, "factor": 1.0, "how": "exact"}
+	said_other = None
+	if got is not None and stock and source:
+		said_other = _source_unit_clash(source, got["uom"])
+		if said_other:
+			# the note names a unit the model did not write (said كرتونة, wrote Kg): use the item's own one or ask
+			alt = units.resolve_with(info_units, said_other)
+			said_other = _UOM_AR.get(units.canonical_unit(said_other) or "", said_other)
+			if alt:
+				warnings.append(f"Line {n}: you said '{said_other}' but the unit was '{spoken or stock}'; used {alt['uom']}")
+			got, spoken = alt, said_other
+	out: dict[str, Any] = {
+		"qty": qty,
+		"uom": stock if stock else spoken,
+		"conversion_factor": 1.0,
+		"stock_uom": stock,
+		"stock_qty": round(qty, 6),
+		"uom_options": _fmt_factors(info_units.get("options") or []),
+		"entered_qty": None,
+		"entered_uom": None,
+		"low": bool(said_other),
+		"ask_unit": None,
+	}
+	if got is None:
+		out.update(qty=0.0, stock_qty=0.0, low=True)
+		warnings.append(
+			f"Line {n}: '{source or spoken or ''}' - unit '{spoken}' is not set up for {name}; "
+			f"how many {stock} in one?"
+		)
+		article = spoken if spoken.startswith("ال") else f"ال{spoken}" if re.search("[؀-ۿ]", spoken) else spoken
+		out["ask_unit"] = f"{article} فيها كام {_uom_ar(stock)}؟"
+		return out
+	factor = float(got["factor"])
+	if got["how"] in ("global", "word") and got["uom"] != stock:
+		stock_qty = round(qty * factor, 6)
+		out.update(
+			qty=stock_qty,
+			stock_qty=stock_qty,
+			entered_qty=qty if qty > 0 else None,
+			entered_uom=spoken or got["uom"],
+		)
+		uom = stock
+	else:
+		uom = got["uom"]
+		out.update(qty=qty, uom=uom, conversion_factor=factor, stock_qty=round(qty * factor, 6))
+	if units.is_whole(out["uom"]) and qty > 0 and abs(out["qty"] - round(out["qty"])) > 1e-9:
+		warnings.append(
+			f"Line {n}: {name} is counted in whole {out['uom']}, {_fmt_qty(out['qty'])} is not a whole number"
+		)
+		out["low"] = True
+	elif out["uom"] != stock and units.is_whole(stock) and abs(out["stock_qty"] - round(out["stock_qty"])) > 1e-6:
+		warnings.append(
+			f"Line {n}: {name} is counted in whole {stock}, {_fmt_qty(out['stock_qty'])} {stock} is not a whole number"
+		)
+		out["low"] = True
+	return out
+
+
+def _unit_fields(unit: dict[str, Any] | None) -> dict[str, Any]:
+	"""The unit keys a draft line carries (all ``None`` for an unmatched item); ``ask_unit`` only when set."""
+	if not unit:
+		return {
+			"conversion_factor": None,
+			"stock_uom": None,
+			"stock_qty": None,
+			"uom_options": [],
+			"entered_qty": None,
+			"entered_uom": None,
+		}
+	out = {
+		k: unit[k]
+		for k in ("conversion_factor", "stock_uom", "stock_qty", "uom_options", "entered_qty", "entered_uom")
+	}
+	if unit.get("ask_unit"):
+		out["ask_unit"] = unit["ask_unit"]
+	return out
+
+
+def _source_unit_clash(source: str, resolved_uom: Any) -> str | None:
+	"""The unit word of the note when it names a unit other than the resolved one, else ``None``."""
+	words = units.unit_words_in(source)
+	if not words:
+		return None
+	resolved = units.uom_key(resolved_uom)
+	if resolved is None or any(units.same_unit_key(resolved, key) for key, _w in words):
+		return None
+	return words[0][1]
+
+
+def _guess_phrases(draft: dict[str, Any] | None) -> list[str]:
+	"""One short Arabic phrase per line whose unit the server converted by itself ("حسبت 500 جرام = 0.5 كيلو")."""
+	out = []
+	for ln in (draft or {}).get("lines") or []:
+		if isinstance(ln, dict) and ln.get("entered_uom") and ln.get("entered_qty"):
+			out.append(
+				f"حسبت {_fmt_qty(ln['entered_qty'])} {_uom_ar(ln['entered_uom'])} = "
+				f"{_fmt_qty(ln.get('stock_qty'))} {_uom_ar(ln.get('stock_uom'))}"
+			)
+	return out
 
 
 def stock_answer_text(rows: list[dict[str, Any]], missing: list[str] | None = None) -> str:
@@ -796,7 +996,7 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 			for n, owed in (ctx.get("payables") or {}).items()
 		]
 	if kinds.get("purchase_invoice") or kinds.get("purchase_request"):
-		lines.append("\nPURCHASE ITEMS (code | name | stock_uom | other uoms | last rate):")
+		lines.append("\nPURCHASE ITEMS (code | name | stock_uom | other units as UOM=stock units | last price/UOM):")
 		lines += [_item_line(c, i) for c, i in ctx["purchase_items"].items()]
 	if kinds.get("stock_transfer"):
 		transfer = ctx.get("transfer") or {}
@@ -804,13 +1004,17 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 		lines += [f"{o['warehouse']} | {o.get('label')}" for o in transfer.get("from") or []]
 		lines.append("\nTRANSFER TO (warehouse | label):")
 		lines += [f"{o['warehouse']} | {o.get('label')}" for o in transfer.get("to") or []]
-		lines.append("\nTRANSFER ITEMS (code | name | stock_uom | other uoms):")
+		lines.append("\nTRANSFER ITEMS (code | name | stock_uom | other units as UOM=stock units):")
 		lines += [_item_line(c, i, rate=False) for c, i in (ctx.get("transfer_items") or {}).items()]
 	if kinds.get("production"):
-		lines.append("\nPRODUCIBLE ITEMS (code | name | stock_uom) - items with an active default BOM:")
-		lines += [f"{c} | {i.get('item_name')} | {i.get('stock_uom')}" for c, i in ctx["bom_items"].items()]
+		lines.append(
+			"\nPRODUCIBLE ITEMS (code | name | stock_uom | batch) - items with an active default BOM. "
+			"batch = what ONE run of the recipe makes (ضربة / باتش / حلة / عجنة / دفعة), in the stock uom; "
+			"per unit = no batch size:"
+		)
+		lines += [_production_line(c, i) for c, i in ctx["bom_items"].items()]
 	if kinds.get("inventory_count") or kinds.get("stock_question"):
-		lines.append("\nSTOCK ITEMS (code | name | stock_uom | other uoms):")
+		lines.append("\nSTOCK ITEMS (code | name | stock_uom | other units as UOM=stock units):")
 		lines += [_item_line(c, i, rate=False) for c, i in ctx["stock_items"].items()]
 	if kinds.get("expense"):
 		lines.append("\nEXPENSE REASONS (account | label_en | label_ar):")
@@ -943,11 +1147,28 @@ def _v4_context(ctx: dict[str, Any]) -> list[str]:
 
 
 def _item_line(code: str, info: dict[str, Any], rate: bool = True) -> str:
-	others = ",".join(u for u in _item_uoms(info) if u != info.get("stock_uom"))
-	line = f"{code} | {info.get('item_name')} | {info.get('stock_uom')} | {others}"
+	stock = info.get("stock_uom")
+	if "uom_options" in info:
+		others = ", ".join(
+			f"{o['uom']}={float(o['factor']):.6g} {stock}"
+			for o in info["uom_options"]
+			if o.get("factor") and o.get("uom") != stock
+		)
+	else:
+		others = ",".join(u for u in _item_uoms(info) if u != stock)
+	line = f"{code} | {info.get('item_name')} | {stock} | {others}"
 	if rate:
-		line += f" | {info.get('rate') or ''}"
+		last = info.get("rate")
+		line += f" | last {last:g}/{info.get('rate_uom') or stock}" if last else " |"
 	return line
+
+
+def _production_line(code: str, info: dict[str, Any]) -> str:
+	line = f"{code} | {info.get('item_name')} | {info.get('stock_uom')}"
+	if info.get("is_batch"):
+		shown = info.get("batch_stock_qty") or info.get("batch_qty")
+		return f"{line} | batch: {float(shown):.6g} {info.get('stock_uom') if info.get('batch_stock_qty') else info.get('bom_uom')}"
+	return f"{line} | per unit"
 
 
 def revision_text(revision: dict[str, Any]) -> str:
@@ -1089,7 +1310,14 @@ def _postprocess_one(
 		out["say"] = out["answer"]
 	if kind in ACTION_KINDS and out["draft"] is not None:
 		# One short question when the draft cannot do without a field: the model's, else the server's.
-		out["ask_back"] = ask_back or default_ask_back(kind, out["draft"])
+		# a unit the item does not have comes first: the number was dropped, so the plain "how many?" would mislead
+		unit_ask = next(
+			(ln["ask_unit"] for ln in out["draft"].get("lines") or [] if isinstance(ln, dict) and ln.get("ask_unit")),
+			None,
+		)
+		if kind == "inventory_count" and out["draft"].get("warehouse") and "فرع" in (ask_back or ""):
+			ask_back = None  # the place was found (a factory store counts too): the model's "which branch?" is stale
+		out["ask_back"] = unit_ask or ask_back or default_ask_back(kind, out["draft"])
 		if (
 			not out["ask_back"]
 			and kind in ("expense", "purchase_request")
@@ -1099,7 +1327,44 @@ def _postprocess_one(
 			out["ask_back"] = "أي فرع؟"
 		if out["ask_back"]:
 			out["say"] = out["ask_back"]
+		else:
+			out["say"] = honest_say(out["say"], warnings, out["draft"])
 	return out
+
+
+NEEDS_REVIEW_AR = "فيه حاجات محتاجة تراجعها قبل التأكيد"
+_SEPARATORS = " ،,؛;:-—"
+#: the closing "shall I confirm it?" clause of a spoken sentence
+_CONFIRM_TAIL = re.compile(
+	"(?:^|(?<=[،,؛;:\\-—!])|(?<=[^\\d]\\.))\\s*((?:\\d\\.\\d|[^،,؛;:\\-—.!؟?])*"
+	"(?:أكد|اكد|أأكد|تأكد|نأكد|أكّد|سجل|احفظ|أحفظ|ننفذ|أنفذ|ابعت|أبعت|اعمل|أعمل|أكمل|اكمل|كده)"
+	"[^؟?]*[؟?])\\s*$"
+)
+
+
+def honest_say(say: Any, warnings: list[str], draft: dict[str, Any] | None) -> str | None:
+	"""The spoken sentence of a draft that is not ready: no "أأكدها؟" over warnings or a low-confidence line.
+
+	A trailing confirm question is replaced by «فيه حاجات محتاجة تراجعها قبل التأكيد»; a unit the server converted
+	by itself ("500 جرام" -> 0.5 Kg) is said in one short phrase. A clean draft keeps its question.
+	"""
+	text = _text(say)
+	if not text:
+		return text
+	lines = [ln for ln in (draft or {}).get("lines") or [] if isinstance(ln, dict)]
+	blocking = bool(warnings) or any(ln.get("confidence") == "low" for ln in lines)
+	phrases = _guess_phrases(draft)
+	tail = _CONFIRM_TAIL.search(text)
+	if not tail and not phrases:
+		return text
+	head = text[: tail.start(1)] if tail else text
+	head = head.rstrip(_SEPARATORS)
+	parts = [head, *phrases]
+	if tail and blocking:
+		parts.append(NEEDS_REVIEW_AR)
+	elif tail:
+		parts.append(tail.group(1).strip())
+	return "، ".join(x for x in parts if x)
 
 
 def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
@@ -1117,7 +1382,7 @@ def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 		source = _text(ln.get("source_text"))
 		if code and not info:
 			warnings.append(f"Line {n}: item '{code}' is not a purchase item")
-		qty, rate, amount = _num(ln.get("qty")), _num(ln.get("rate")), _num(ln.get("amount"))
+		qty, rate, amount = _line_qty(ln), _num(ln.get("rate")), _num(ln.get("amount"))
 		if rate <= 0 < amount and qty > 0:
 			rate = round(amount / qty, 4)
 		if amount <= 0 < rate and qty > 0:
@@ -1127,31 +1392,47 @@ def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 			warnings.append(f"Line {n}: '{source or ''}' was not matched to an item")
 		elif qty <= 0:
 			warnings.append(f"Line {n}: quantity is missing")
-		uom = None
+		unit = None
 		if info:
-			uom, replaced = _pick_uom(info, ln.get("uom"))
-			if replaced:
-				warnings.append(f"Line {n}: unit '{ln.get('uom')}' is not valid for {code}; used {uom}")
-				low = True
+			unit = _unit_line(n, code, info, ln, qty, warnings, source)
+			low = low or unit["low"]
+			if unit["entered_qty"] and qty > 0:
+				# converted to the stock unit by the server: the price follows the unit
+				rate = round(rate * qty / unit["qty"], 4) if rate > 0 and unit["qty"] > 0 else rate
+			if unit["qty"] <= 0 < qty:
+				rate = 0.0  # the unit is unknown, so is the price per unit
+			qty_line = unit["qty"]
+		else:
+			qty_line = qty
 		if (
 			info
-			and qty > 0
+			and qty_line > 0
 			and rate > 0
 			and amount > 0
-			and abs(qty * rate - amount) > max(1.0, 0.02 * amount)
+			and abs(qty_line * rate - amount) > max(1.0, 0.02 * amount)
 		):
 			warnings.append(f"Line {n}: qty x rate does not equal the amount")
 			low = True
+		if info and unit and rate > 0 and (info.get("rate") or 0) > 0:
+			# compare per STOCK unit: the last price is per the unit it was bought in (last 1100/Box)
+			last = float(info["rate"]) / (float(info.get("rate_factor") or 1) or 1)
+			now = rate / (unit["conversion_factor"] or 1)
+			if last > 0 and (now / last > RATE_RATIO or now / last < 1 / RATE_RATIO):
+				warnings.append(
+					f"Line {n}: the price {now:g} per {unit['stock_uom']} is far from the last price {last:g}"
+				)
+				low = True
 		lines.append(
 			{
 				"source_text": source,
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
-				"qty": qty,
-				"uom": uom,
+				"qty": qty_line,
+				"uom": unit["uom"] if unit else None,
 				"rate": rate or None,
 				"amount": amount or None,
 				"confidence": _conf(ln.get("confidence"), low),
+				**_unit_fields(unit),
 			}
 		)
 	total = _num(sec.get("total_on_document")) or None
@@ -1212,32 +1493,103 @@ def _expense(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> d
 
 
 def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""Production lines: a weight / count of product (``qty``) or a count of batches (``batches``) x the recipe's yield."""
 	lines = []
 	for n, ln in enumerate(sec.get("lines") or [], 1):
 		code = _text(ln.get("item_code"))
 		info = ctx["bom_items"].get(code) if code else None
 		source = _text(ln.get("source_text"))
-		qty = _num(ln.get("qty"))
+		qty, batches = _num(ln.get("qty")), max(_num(ln.get("batches")), 0.0)
+		text = _text(ln.get("qty_text"))
+		spoken = _text(ln.get("uom"))
+		if spoken and units.has_batch_word(spoken) and not units.canonical_unit(spoken):
+			# "2 ضربة" written as qty 2, uom "ضربة": it counts batches, never kilos
+			if batches <= 0 and qty > 0:
+				batches, qty = qty, 0.0
+			ln = {**ln, "uom": None}
+		if qty <= 0 and batches <= 0 and text:
+			parsed = units.parse_amount(text) or 0.0
+			if parsed > 0 and units.has_batch_word(text):
+				batches = parsed
+			elif parsed > 0:
+				qty = parsed
 		if code and not info:
 			warnings.append(f"Line {n}: item '{code}' has no active default BOM")
 		elif not info:
 			warnings.append(f"Line {n}: '{source or ''}' was not matched to a producible item")
-		if info and qty <= 0:
-			warnings.append(f"Line {n}: quantity is missing")
+		low = info is None
+		if info and info.get("is_batch") and batches <= 0 and qty > 0 and units.has_batch_word(source):
+			# the note says batches but the model wrote the count as a weight ("3 ضربات" -> 3 Kg)
+			said = units.numbers_in(source)
+			if len(said) == 1 and abs(said[0] - qty) < 1e-9:
+				batches, qty, ln = qty, 0.0, {**ln, "uom": None}
+			else:
+				warnings.append(f"Line {n}: the note says batches but the quantity {qty:g} is not clearly a batch count; check it")
+				low = True
+		unit: dict[str, Any] | None = None
+		batch_stock = (info or {}).get("batch_stock_qty")
+		if info:
+			name = info.get("item_name") or code
+			if qty > 0:
+				# a quantity of product is the real yield: it wins over a batch count
+				unit = _unit_line(n, code, info, ln, qty, warnings, source)
+				if batches > 0 and info.get("is_batch") and batch_stock and unit["stock_qty"] > 0:
+					expected = batches * batch_stock
+					if abs(unit["stock_qty"] - expected) > 0.15 * expected:
+						warnings.append(
+							f"Line {n}: {_fmt_qty(batches)} batches of {name} make {expected:g} "
+							f"{info.get('stock_uom')}, not {unit['stock_qty']:g}"
+						)
+						low = True
+			elif batches > 0:
+				if info.get("is_batch") and batch_stock:
+					final = round(batches * float(batch_stock), 3)
+					unit = _unit_line(n, code, info, {}, final, warnings, source)
+				else:
+					if info.get("is_batch"):
+						warnings.append(f"Line {n}: the recipe batch of {name} is in {info.get('bom_uom')}, which has no conversion to {info.get('stock_uom')}")
+					else:
+						warnings.append(f"Line {n}: No batch size in the recipe for {name}")
+					unit = _unit_line(n, code, info, {}, 0.0, [], source)
+					unit["low"] = True
+					unit["ask_unit"] = f"الضربة بتطلع كام {_uom_ar(info.get('stock_uom'))}؟"
+			else:
+				unit = _unit_line(n, code, info, ln, 0.0, [], source)
+				warnings.append(f"Line {n}: quantity is missing")
+			if unit:
+				low = low or unit["low"]
+		final_qty = unit["qty"] if unit else qty
+		if info and final_qty <= 0:
+			low = True
 		lines.append(
 			{
 				"source_text": source,
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
-				"qty": qty,
+				"qty": final_qty,
 				"bom_name": info.get("bom") if info else None,
 				"stock_uom": info.get("stock_uom") if info else None,
-				"confidence": _conf(ln.get("confidence"), info is None or qty <= 0),
+				"uom": unit["uom"] if unit else None,
+				"batches": batches or None,
+				"batch_qty": float(batch_stock) if info and info.get("is_batch") and batch_stock else None,
+				"batch_uom": info.get("stock_uom") if info and info.get("is_batch") and batch_stock else None,
+				"confidence": _conf(ln.get("confidence"), low),
+				**{k: v for k, v in _unit_fields(unit).items() if k != "stock_uom"},
 			}
 		)
 	codes = [ln["item_code"] for ln in lines if ln["item_code"]]
-	for code in sorted(ctx["made_today"](codes)) if codes else []:
-		warnings.append(f"{code} was already manufactured today")
+	made = ctx["made_today"](codes) if codes else {}
+	for code in sorted(made):
+		prior = made.get(code) if isinstance(made, dict) else None
+		if prior:
+			uom = ctx["bom_items"].get(code, {}).get("stock_uom") or ""
+			when = f" at {prior['at']}" if prior.get("at") else ""
+			warnings.append(
+				f"{code} was already produced today ({float(prior.get('qty') or 0):g} {uom}{when}) - "
+				"make sure this is a new batch"
+			)
+		else:
+			warnings.append(f"{code} was already produced today - make sure this is a new batch")
 	return {"posting_datetime": production_when(sec.get("posting_datetime"), ctx["today"]), "lines": lines}
 
 
@@ -1259,10 +1611,78 @@ def production_when(value: Any, today_: str) -> str | None:
 	return when
 
 
+_RAW_WORDS = frozenset({"خامات", "خامه", "raw", "material", "materials"})
+_CONSUMABLE_WORDS = frozenset({"مستهلكات", "consumables", "consumable"})
+_FINISHED_WORDS = frozenset({"جاهز", "انتاج", "finished"})
+_FACTORY_WORDS = frozenset({"مصنع", "factory"})
+_CONCEPT_WAREHOUSE = {"finished": "finished goods", "raw": "raw material", "consumables": "consumables"}
+
+
+def _count_concept(said: Any) -> str | None:
+	"""``finished`` / ``raw`` / ``consumables`` / ``factory`` (bare) when the words name a factory store, else ``None``."""
+	words = {v for t in _name_norm(said).split() for v in _spoken_variants(t)}
+	if words & _RAW_WORDS:
+		return "raw"
+	if words & _CONSUMABLE_WORDS:
+		return "consumables"
+	if words & _FINISHED_WORDS:
+		return "finished"
+	if words & _FACTORY_WORDS:
+		return "factory"
+	return None
+
+
+def _concept_option(concept: str, options: list[dict[str, Any]]) -> dict[str, Any] | None:
+	prefix = _CONCEPT_WAREHOUSE[concept]
+	return next((o for o in options if str(o["warehouse"]).casefold().startswith(prefix)), None)
+
+
+def _pick_count_warehouse(
+	said: str, options: list[dict[str, Any]], codes: list[str], ctx: dict[str, Any], warnings: list[str]
+) -> str | None:
+	"""The warehouse a stock-role user means by a spoken place: a factory store, or any warehouse he can count."""
+	concept = _count_concept(said)
+	if concept in _CONCEPT_WAREHOUSE:
+		opt = _concept_option(concept, options)
+		if not opt:
+			warnings.append(f"'{said}' is not a warehouse you can count")
+		return opt["warehouse"] if opt else None
+	if concept == "factory":
+		cands = [o for o in (_concept_option(c, options) for c in ("finished", "raw", "consumables")) if o]
+		if not cands:
+			return None
+		best, best_n = cands[0], -1
+		finder = ctx.get("items_in")
+		if finder and codes:
+			for o in cands:
+				try:
+					found = len(set(finder(o["warehouse"], codes)) & set(codes))
+				except Exception:
+					found = 0
+				if found > best_n:
+					best, best_n = o, found
+		warnings.append(
+			f"'{said}' = {best['warehouse']} (that is where these items are kept); "
+			"say الخامات / الجاهز / المستهلكات if you meant another store"
+		)
+		return best["warehouse"]
+	found = [o for o in options if _name_matches(said, _name_norm(f"{o['warehouse']} {o.get('label') or ''}"))]
+	return found[0]["warehouse"] if len(found) == 1 else None
+
+
 def _count(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
 	profiles = ctx["profiles"]
-	profile = resolve_branch(sec.get("warehouse"), ctx, warnings)
-	warehouse = profiles.get(profile) if profile else None
+	options: list[dict[str, Any]] = ctx.get("count_warehouses") or []
+	said = _text(sec.get("warehouse"))
+	codes = [
+		c for c in (_text(ln.get("item_code")) for ln in sec.get("lines") or []) if c and c in ctx["stock_items"]
+	]
+	warehouse = _pick_count_warehouse(said, options, codes, ctx, warnings) if said and options else None
+	if warehouse:
+		profile = next((n for n, w in profiles.items() if w == warehouse), None)
+	else:
+		profile = resolve_branch(said, ctx, warnings)
+		warehouse = profiles.get(profile) if profile else None
 	if not warehouse:
 		warnings.append("Pick the branch")
 	lines = []
@@ -1270,32 +1690,34 @@ def _count(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dic
 		code = _text(ln.get("item_code"))
 		info = ctx["stock_items"].get(code) if code else None
 		source = _text(ln.get("source_text"))
-		qty = _num(ln.get("counted_qty"))
-		uom = None
+		qty = _line_qty(ln, "counted_qty")
 		low = info is None
 		if code and not info:
 			warnings.append(f"Line {n}: item '{code}' is not a stock item")
 		elif not info:
 			warnings.append(f"Line {n}: '{source or ''}' was not matched to an item")
+		unit = None
 		if info:
-			uom, replaced = _pick_uom(info, ln.get("uom"))
-			if replaced:
-				warnings.append(f"Line {n}: unit '{ln.get('uom')}' is not valid for {code}; used {uom}")
-				low = True
+			unit = _unit_line(n, code, info, ln, qty, warnings, source)
+			low = low or unit["low"]
 		lines.append(
 			{
 				"source_text": source,
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
-				"counted_qty": qty,
-				"uom": uom,
+				# an unknown unit leaves the count EMPTY (None), never 0: a count of zero is a real count
+				"counted_qty": None if unit and unit.get("ask_unit") else (unit["qty"] if unit else qty),
+				"uom": unit["uom"] if unit else None,
 				"current_qty": ctx["qty_of"](code, warehouse) if info and warehouse else None,
 				"confidence": _conf(ln.get("confidence"), low),
+				**_unit_fields(unit),
 			}
 		)
+	label = next((o.get("label") for o in options if o["warehouse"] == warehouse), None)
 	return {
 		"pos_profile": profile,
 		"warehouse": warehouse,
+		"warehouse_label": label or profile,
 		"posting_date": _date(sec.get("posting_date")) or ctx["today"],
 		"lines": lines,
 	}
@@ -1326,7 +1748,7 @@ def _request(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> d
 		code = _text(ln.get("item_code"))
 		info = items.get(code) if code else None
 		source = _text(ln.get("source_text"))
-		qty = _num(ln.get("qty"))
+		qty = _line_qty(ln)
 		low = info is None or qty <= 0
 		if code and not info:
 			warnings.append(f"Line {n}: item '{code}' is not a purchase item")
@@ -1334,22 +1756,20 @@ def _request(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> d
 			warnings.append(f"Line {n}: '{source or ''}' was not matched to an item")
 		elif qty <= 0:
 			warnings.append(f"Line {n}: quantity is missing")
-		uom = None
+		unit = None
 		if info:
-			uom, replaced = _pick_uom(info, ln.get("uom"))
-			if replaced:
-				warnings.append(f"Line {n}: unit '{ln.get('uom')}' is not valid for {code}; used {uom}")
-				low = True
+			unit = _unit_line(n, code, info, ln, qty, warnings, source)
+			low = low or unit["low"]
 		rows.append(
 			{
 				"source_text": source,
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
-				"qty": qty,
-				"uom": uom,
-				"stock_uom": info.get("stock_uom") if info else None,
+				"qty": unit["qty"] if unit else qty,
+				"uom": unit["uom"] if unit else None,
 				"current_qty": None,
 				"confidence": _conf(ln.get("confidence"), low),
+				**_unit_fields(unit),
 			}
 		)
 	codes = [r["item_code"] for r in rows if r["item_code"]]
@@ -1470,7 +1890,7 @@ def _transfer(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 		code = _text(ln.get("item_code"))
 		info = items.get(code) if code else None
 		label = _text(ln.get("source_text"))
-		qty = _num(ln.get("qty"))
+		qty = _line_qty(ln)
 		low = info is None or qty <= 0
 		if code and not info:
 			warnings.append(f"Line {n}: item '{code}' cannot be sent")
@@ -1478,23 +1898,26 @@ def _transfer(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 			warnings.append(f"Line {n}: '{label or ''}' was not matched to an item")
 		elif qty <= 0:
 			warnings.append(f"Line {n}: quantity is missing")
+		unit = None
+		if info:
+			unit = _unit_line(n, code, info, ln, qty, warnings, label)
+			low = low or unit["low"]
 		available = ctx["qty_of"](code, from_wh) if info and from_wh else None
-		if info and available is not None and qty > available:
-			warnings.append(f"Line {n}: {code} has only {available:g} at {source.get('label') or from_wh}")
-		stock_uom = info.get("stock_uom") if info else None
-		given = _text(ln.get("uom"))
-		if info and given and given != stock_uom:
-			warnings.append(f"Line {n}: quantities are in {stock_uom}, not {given}")
-			low = True
+		# the stock handover moves STOCK units: compare and send those, never the number in the chosen unit
+		if info and unit and available is not None and unit["stock_qty"] > available:
+			warnings.append(
+				f"Line {n}: {code} has only {available:g} {unit['stock_uom']} at {source.get('label') or from_wh}"
+			)
 		rows.append(
 			{
 				"source_text": label,
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
-				"qty": qty,
-				"uom": stock_uom,
+				"qty": unit["qty"] if unit else qty,
+				"uom": unit["uom"] if unit else None,
 				"available_qty": available,
 				"confidence": _conf(ln.get("confidence"), low),
+				**_unit_fields(unit),
 			}
 		)
 	return {
@@ -2203,7 +2626,7 @@ def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) 
 		code = _text(ln.get("item_code"))
 		info = catalog.get(code) if code else None
 		source = _text(ln.get("source_text"))
-		qty = _num(ln.get("qty"))
+		qty = _line_qty(ln)
 		low = info is None or qty <= 0
 		if code and not info:
 			warnings.append(f"Line {n}: '{code}' cannot be sold from here (bundles are not supported)")
@@ -2211,6 +2634,21 @@ def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) 
 			warnings.append(f"Line {n}: '{source or ''}' was not matched to an item")
 		elif qty <= 0:
 			warnings.append(f"Line {n}: quantity is missing")
+		unit = None
+		if info:
+			unit = _unit_line(n, code, info, ln, qty, warnings, source)
+			low = low or unit["low"]
+			if unit["uom"] != unit["stock_uom"] and unit["qty"] > 0:
+				# prices are per stock unit: the order line is always in the stock unit
+				unit = {
+					**unit,
+					"entered_qty": unit["qty"],
+					"entered_uom": unit["uom"],
+					"qty": unit["stock_qty"],
+					"uom": unit["stock_uom"],
+					"conversion_factor": 1.0,
+				}
+			qty = unit["qty"]
 		rate = rates.get(code) if info else None
 		if info and rate is None:
 			warnings.append(f"Line {n}: {code} has no price on this branch's price list")
@@ -2221,9 +2659,11 @@ def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) 
 				"item_code": code if info else None,
 				"item_name": info.get("item_name") if info else None,
 				"qty": qty,
+				"uom": unit["uom"] if unit else None,
 				"rate": rate,
 				"amount": round(qty * rate, 2) if rate is not None and qty > 0 else None,
 				"confidence": _conf(ln.get("confidence"), low),
+				**_unit_fields(unit),
 			}
 		)
 	if not lines:
@@ -2352,7 +2792,7 @@ def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 			return "أي فرع؟"
 		if kind == "stock_transfer" and not draft.get("from_warehouse"):
 			return "هتبعت من فين؟"
-		if kind == "inventory_count" and not draft.get("pos_profile"):
+		if kind == "inventory_count" and not (draft.get("pos_profile") or draft.get("warehouse")):
 			return "أي فرع؟"
 		if not any(ln.get("item_code") for ln in lines):
 			return "أي صنف بالظبط؟"
@@ -2728,6 +3168,32 @@ def user_profiles(roles: set[str]) -> dict[str, str]:
 	return {r["name"]: r.get("warehouse") for r in rows if r.get("warehouse")}
 
 
+def _attach_uom_options(items: dict[str, dict[str, Any]]) -> None:
+	"""Fill ``uoms`` (names) and ``uom_options`` (``{uom, factor}``, the Item's own rows) of catalog rows in place."""
+	for info in items.values():
+		info.setdefault("uoms", [])
+		info.setdefault("uom_options", [])
+	if not items:
+		return
+	for conv in frappe.get_all(
+		"UOM Conversion Detail",
+		filters={"parenttype": "Item", "parent": ["in", list(items)]},
+		fields=["parent", "uom", "conversion_factor"],
+		order_by="idx asc",
+		limit_page_length=0,
+	):
+		info = items.get(conv["parent"])
+		if info is None or conv["uom"] in info["uoms"]:
+			continue
+		info["uoms"].append(conv["uom"])
+		try:
+			factor = float(conv.get("conversion_factor") or 0)
+		except (TypeError, ValueError):
+			factor = 0.0
+		if factor > 0 and conv["uom"] != info.get("stock_uom"):
+			info["uom_options"].append({"uom": conv["uom"], "factor": factor})
+
+
 def _items(filters: dict[str, Any]) -> dict[str, dict[str, Any]]:
 	rows = frappe.get_all(
 		"Item",
@@ -2736,31 +3202,34 @@ def _items(filters: dict[str, Any]) -> dict[str, dict[str, Any]]:
 		order_by="item_name asc",
 		limit_page_length=0,
 	)
-	items = {r["name"]: {"item_name": r["item_name"], "stock_uom": r["stock_uom"], "uoms": []} for r in rows}
-	if items:
-		for conv in frappe.get_all(
-			"UOM Conversion Detail",
-			filters={"parenttype": "Item", "parent": ["in", list(items)]},
-			fields=["parent", "uom"],
-			limit_page_length=0,
-		):
-			if conv["uom"] not in items[conv["parent"]]["uoms"]:
-				items[conv["parent"]]["uoms"].append(conv["uom"])
+	items = {
+		r["name"]: {"item_name": r["item_name"], "stock_uom": r["stock_uom"], "uoms": [], "uom_options": []}
+		for r in rows
+	}
+	_attach_uom_options(items)
 	return items
 
 
-def _last_rates(codes: list[str]) -> dict[str, float]:
+def _last_rates(codes: list[str]) -> dict[str, dict[str, Any]]:
+	"""``{item: {rate, uom, factor}}`` of the last submitted purchase: the price is per the unit it was bought in."""
 	if not codes:
 		return {}
 	rows = frappe.db.sql(
-		"""select pii.item_code, pii.rate from `tabPurchase Invoice Item` pii
+		"""select pii.item_code, pii.rate, pii.uom, pii.conversion_factor from `tabPurchase Invoice Item` pii
 		join `tabPurchase Invoice` pi on pi.name = pii.parent
 		where pi.docstatus = 1 order by pi.posting_date desc, pi.creation desc limit 4000""",
 		as_dict=True,
 	)
-	rates: dict[str, float] = {}
+	rates: dict[str, dict[str, Any]] = {}
 	for r in rows:
-		rates.setdefault(r["item_code"], round(float(r["rate"] or 0), 2))
+		rates.setdefault(
+			r["item_code"],
+			{
+				"rate": round(float(r["rate"] or 0), 2),
+				"uom": r.get("uom"),
+				"factor": float(r.get("conversion_factor") or 1) or 1.0,
+			},
+		)
 	return {c: rates[c] for c in codes if c in rates}
 
 
@@ -2803,13 +3272,21 @@ def _bill_exists(supplier: str, bill_no: str) -> str | None:
 	)
 
 
-def _made_today(codes: list[str]) -> set[str]:
+def _made_today(codes: list[str]) -> dict[str, dict[str, Any]]:
+	"""``{item: {qty, at}}``: what was produced today for each item (the sum, and the time of the last one)."""
 	rows = frappe.get_all(
 		"Work Order",
 		filters={"production_item": ["in", codes], "docstatus": ["<", 2], "creation": [">=", today()]},
-		pluck="production_item",
+		fields=["production_item", "qty", "creation"],
+		order_by="creation asc",
 	)
-	return set(rows)
+	out: dict[str, dict[str, Any]] = {}
+	for r in rows:
+		got = out.setdefault(r["production_item"], {"qty": 0.0, "at": None})
+		got["qty"] = round(got["qty"] + float(r.get("qty") or 0), 3)
+		created = r.get("creation")
+		got["at"] = created.strftime("%H:%M") if hasattr(created, "strftime") else (str(created)[11:16] or None)
+	return out
 
 
 def _aliases() -> list[dict[str, Any]]:
@@ -2894,6 +3371,33 @@ def _transfer_items(
 	except Exception:
 		return stock_items
 	return {c: stock_items[c] for c in codes if c in stock_items}
+
+
+def count_warehouses() -> list[dict[str, Any]]:
+	"""The warehouses this user may count: the count screen's own list (its role gate runs), ``[]`` when refused."""
+	try:
+		from jarz_pos.api import inventory_count
+
+		rows = inventory_count.list_warehouses()
+	except Exception:
+		return []
+	return [
+		{"warehouse": r["name"], "label": str(r["name"]).rsplit(" - ", 1)[0]}
+		for r in rows or []
+		if isinstance(r, dict) and r.get("name")
+	]
+
+
+def items_in(warehouse: str, codes: list[str]) -> set[str]:
+	"""The items of ``codes`` that have a Bin in ``warehouse`` (where an item is kept)."""
+	if not codes or not warehouse:
+		return set()
+	return set(
+		frappe.get_all(
+			"Bin", filters={"warehouse": warehouse, "item_code": ["in", codes]}, pluck="item_code", limit_page_length=0
+		)
+		or []
+	)
 
 
 def expense_payment_sources(is_manager: bool) -> list[dict[str, Any]]:
@@ -3754,6 +4258,20 @@ def run_briefing(user: str, date: str | None = None) -> dict[str, Any]:
 	return module.briefing(user, date=date) if date else module.briefing(user)
 
 
+def _bom_item(row: dict[str, Any]) -> dict[str, Any]:
+	"""One producible item: its BOM, and what one batch of that recipe makes (in the BOM's unit and in the stock unit)."""
+	info = units.batch_info(row.get("item"), row.get("quantity"), row.get("bom_uom"), row.get("stock_uom"), row.get("bom"))
+	return {
+		"bom": row["bom"],
+		"item_name": row["item_name"],
+		"stock_uom": row["stock_uom"],
+		"batch_qty": info["batch_qty"],
+		"bom_uom": info["bom_uom"],
+		"batch_stock_qty": info["batch_stock_qty"],
+		"is_batch": info["is_batch"],
+	}
+
+
 def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	"""Everything the prompt and the post-processing need, read once per request."""
 	from jarz_pos.api import expenses
@@ -3791,6 +4309,8 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"transfer_items": {},
 		"aliases": [],
 		"qty_of": _qty_of,
+		"items_in": items_in,
+		"count_warehouses": [],
 		"on_hand": _on_hand,
 		"stock_rows": _stock_rows,
 		"bill_exists": _bill_exists,
@@ -3857,23 +4377,24 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		}
 	if kinds["purchase_invoice"] or kinds["purchase_request"]:
 		items = _items({"is_purchase_item": 1})
-		for code, rate in _last_rates(list(items)).items():
-			items[code]["rate"] = rate
+		for code, last in _last_rates(list(items)).items():
+			items[code]["rate"] = last["rate"]
+			items[code]["rate_uom"] = last.get("uom")
+			items[code]["rate_factor"] = last.get("factor") or 1.0
 		ctx["purchase_items"] = items
 	if kinds["production"]:
 		rows = frappe.db.sql(
-			"""select b.item, b.name as bom, i.item_name, i.stock_uom from `tabBOM` b
+			"""select b.item, b.name as bom, b.quantity, b.uom as bom_uom, i.item_name, i.stock_uom from `tabBOM` b
 			join `tabItem` i on i.name = b.item
 			where b.is_default = 1 and b.is_active = 1 and b.docstatus = 1 and i.disabled = 0
 			order by i.item_name""",
 			as_dict=True,
 		)
-		ctx["bom_items"] = {
-			r["item"]: {"bom": r["bom"], "item_name": r["item_name"], "stock_uom": r["stock_uom"]}
-			for r in rows
-		}
+		ctx["bom_items"] = {r["item"]: _bom_item(r) for r in rows}
 	if kinds["inventory_count"] or kinds["stock_question"]:
 		ctx["stock_items"] = _items({"is_stock_item": 1})
+	if kinds["inventory_count"]:
+		ctx["count_warehouses"] = count_warehouses()
 	if kinds["stock_transfer"]:
 		ctx["transfer_items"] = _transfer_items(ctx["transfer"], ctx["stock_items"])
 	if kinds["expense"]:
@@ -3931,6 +4452,8 @@ def bootstrap(user: str) -> dict[str, Any]:
 	return {
 		"kinds": kinds,
 		"pos_profiles": [{"name": n, "warehouse": w} for n, w in profiles.items()],
+		# Version 5: where this user may count (the count screen's own list); [] when he may not count
+		"count_warehouses": count_warehouses() if kinds["inventory_count"] else [],
 		"today": today(),
 		"max_audio_seconds": MAX_AUDIO_SECONDS,
 		"transfer": transfer if kinds["stock_transfer"] else {"from": [], "to": []},
@@ -3995,9 +4518,10 @@ def search_items(
 	text = " ".join(str(query or "").split())[:80]
 
 	boms: dict[str, str] = {}
+	batches: dict[str, dict[str, Any]] = {}
 	if kind == "production":
 		rows = frappe.db.sql(
-			"""select b.item as name, b.name as bom_name, i.item_name, i.stock_uom from `tabBOM` b
+			"""select b.item as name, b.name as bom_name, b.quantity, b.uom as bom_uom, i.item_name, i.stock_uom from `tabBOM` b
 			join `tabItem` i on i.name = b.item
 			where b.is_default = 1 and b.is_active = 1 and b.docstatus = 1 and i.disabled = 0
 			and (%(q)s = '' or b.item like %(like)s or i.item_name like %(like)s)
@@ -4006,6 +4530,10 @@ def search_items(
 			as_dict=True,
 		)
 		boms = {r["name"]: r["bom_name"] for r in rows}
+		batches = {
+			r["name"]: units.batch_info(r["name"], r.get("quantity"), r.get("bom_uom"), r["stock_uom"], r["bom_name"])
+			for r in rows
+		}
 	else:
 		rows = frappe.get_all(
 			"Item",
@@ -4019,16 +4547,11 @@ def search_items(
 			order_by="item_name asc",
 			limit_page_length=limit,
 		)
-	items = {r["name"]: {"item_name": r["item_name"], "stock_uom": r["stock_uom"], "uoms": []} for r in rows}
-	if items:
-		for conv in frappe.get_all(
-			"UOM Conversion Detail",
-			filters={"parenttype": "Item", "parent": ["in", list(items)]},
-			fields=["parent", "uom"],
-			limit_page_length=0,
-		):
-			if conv["uom"] not in items[conv["parent"]]["uoms"]:
-				items[conv["parent"]]["uoms"].append(conv["uom"])
+	items = {
+		r["name"]: {"item_name": r["item_name"], "stock_uom": r["stock_uom"], "uoms": [], "uom_options": []}
+		for r in rows
+	}
+	_attach_uom_options(items)
 	return {
 		"items": [
 			{
@@ -4036,11 +4559,21 @@ def search_items(
 				"item_name": info["item_name"],
 				"stock_uom": info["stock_uom"],
 				"uoms": _item_uoms(info),
+				# Version 5: the factors, so a card never looks a unit up on the client
+				"uom_options": _fmt_factors(units.units_of(info)["options"]),
 				"bom_name": boms.get(code),
+				**_batch_fields(batches.get(code)),
 			}
 			for code, info in items.items()
 		]
 	}
+
+
+def _batch_fields(batch: dict[str, Any] | None) -> dict[str, Any]:
+	"""What a production picker row says about the recipe's batch (all ``None`` for another kind)."""
+	if not batch or not batch.get("is_batch") or not batch.get("batch_stock_qty"):
+		return {"batch_qty": None, "batch_uom": None}
+	return {"batch_qty": float(batch["batch_stock_qty"]), "batch_uom": batch.get("stock_uom")}
 
 
 def _search_sales_items(roles: set[str], query: Any, limit: Any, pos_profile: str) -> dict[str, Any]:
@@ -4587,19 +5120,44 @@ def _need_lines(draft: dict[str, Any], qty_key: str) -> list[dict[str, Any]]:
 	return lines
 
 
+def _endpoint_unit(n: int, ln: dict[str, Any], qty: float) -> tuple[float, str | None, float]:
+	"""``(qty, uom, scale)`` to send to an endpoint that only knows the Item's own UOM rows.
+
+	The unit is re-read on the server (the card's factor is never trusted). A unit that is one of the item's
+	rows goes through as it is (``scale`` 1); a global one (Gram -> Kg, a dozen) is converted to the stock unit
+	here (``scale`` = how many stock units one of it is), because the endpoint would refuse it. An unknown unit
+	stops the confirm. When the item's units cannot be read at all the line goes as the card has it.
+	"""
+	code = ln["item_code"]
+	spoken = _text(ln.get("uom"))
+	info = units.item_units(code)
+	stock = info.get("stock_uom")
+	if not stock:
+		return qty, spoken, 1.0
+	got = units.resolve_with(info, spoken)
+	if got is None:
+		_invalid(_("Line {0}: the unit {1} is not set up for this item").format(n, spoken))
+	if got["how"] in ("global", "word") and got["uom"] != stock:
+		return round(qty * got["factor"], 6), stock, float(got["factor"])
+	return qty, got["uom"], 1.0
+
+
 def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if not draft.get("supplier"):
 		_invalid(_("Choose the supplier"))
 	lines = _need_lines(draft, "qty")
-	items = [
-		{
-			"item_code": ln["item_code"],
-			"qty": _num(ln.get("qty")),
-			"uom": ln.get("uom") or None,
-			"rate": _num(ln.get("rate")) or None,
-		}
-		for ln in lines
-	]
+	items = []
+	for n, ln in enumerate(lines, 1):
+		qty, uom, scale = _endpoint_unit(n, ln, _num(ln.get("qty")))
+		rate = _num(ln.get("rate"))
+		items.append(
+			{
+				"item_code": ln["item_code"],
+				"qty": qty,
+				"uom": uom or None,
+				"rate": (round(rate / scale, 4) if rate else 0) or None,
+			}
+		)
 	res = _target("purchase", "create_purchase_invoice")(
 		supplier=draft["supplier"],
 		items=items,
@@ -4640,6 +5198,35 @@ def _confirm_expense(draft: dict[str, Any]) -> dict[str, Any]:
 	return {"doctype": "Jarz Expense Request", "name": name, "result": res, "message": f"Expense {name}"}
 
 
+def _production_qty(n: int, ln: dict[str, Any]) -> float:
+	"""The stock-unit quantity to produce for a line, the recipe's yield re-read on the server.
+
+	A line the card still has in batches (``qty`` = ``batches`` x the draft's ``batch_qty``, nobody typed another
+	quantity) is recomputed from the BOM now: the client's batch size is never trusted. A typed quantity is kept.
+	A unit other than the stock unit is converted.
+	"""
+	qty = _num(ln.get("qty"))
+	batches = _num(ln.get("batches"))
+	code = ln.get("item_code")
+	got = units.bom_batch(code) if code else None
+	if got and got.get("bom"):
+		# the recipe made is the item's own default one, never a name the client sent: yield and BOM stay one
+		ln["bom_name"] = got["bom"]
+	if batches > 0 and got and abs(qty - round(batches * _num(ln.get("batch_qty")), 3)) < 0.0006:
+		if got.get("is_batch") and got.get("batch_stock_qty"):
+			qty = round(batches * float(got["batch_stock_qty"]), 3)
+	if code and _text(ln.get("uom")):
+		info = units.item_units(code)
+		stock = info.get("stock_uom")
+		if stock:
+			qty, uom, _scale = _endpoint_unit(n, ln, qty)  # an unknown unit stops the confirm
+			row = units.resolve_with(info, uom)
+			if row and row["uom"] != stock:
+				qty = round(qty * float(row["factor"]), 3)
+			ln["uom"] = stock  # what is stored says what was produced: stock units
+	return qty
+
+
 def _confirm_production(
 	draft: dict[str, Any],
 	produced_before: list[dict[str, Any]] | None = None,
@@ -4655,6 +5242,8 @@ def _confirm_production(
 	  commits it, so even a killed worker leaves an exact record behind.
 	"""
 	lines = _need_lines(draft, "qty")
+	for n, ln in enumerate(lines, 1):
+		ln["qty"] = _production_qty(n, ln)
 	earlier = [dict(p) for p in (produced_before or [])]
 	left: dict[str, float] = {}
 	for p in earlier:
@@ -4709,15 +5298,14 @@ def _confirm_production(
 def _confirm_count(draft: dict[str, Any]) -> dict[str, Any]:
 	if not draft.get("warehouse"):
 		_invalid(_("Choose the warehouse"))
+	if draft["warehouse"] not in {o["warehouse"] for o in count_warehouses()}:
+		# the count screen's own list, with its role gate: any warehouse it offers, nothing else
+		_invalid(_("You cannot count this warehouse"))
 	lines = _need_lines(draft, "counted_qty")
-	sent = [
-		{
-			"item_code": ln["item_code"],
-			"counted_qty": _num(ln.get("counted_qty")),
-			"uom": ln.get("uom") or None,
-		}
-		for ln in lines
-	]
+	sent = []
+	for n, ln in enumerate(lines, 1):
+		qty, uom, _scale = _endpoint_unit(n, ln, _num(ln.get("counted_qty")))
+		sent.append({"item_code": ln["item_code"], "counted_qty": qty, "uom": uom or None})
 	res = _target("inventory_count", "submit_reconciliation")(
 		warehouse=draft["warehouse"],
 		posting_date=draft.get("posting_date") or None,
@@ -4740,10 +5328,10 @@ def _confirm_request(draft: dict[str, Any]) -> dict[str, Any]:
 		_invalid(_("The needed-by date is not valid"))
 	if needed_by and needed_by < today():
 		_invalid(_("The needed-by date cannot be in the past"))
-	items = [
-		{"item_code": ln["item_code"], "qty": _num(ln.get("qty")), "uom": ln.get("uom") or None}
-		for ln in lines
-	]
+	items = []
+	for n, ln in enumerate(lines, 1):
+		qty, uom, _scale = _endpoint_unit(n, ln, _num(ln.get("qty")))
+		items.append({"item_code": ln["item_code"], "qty": qty, "uom": uom or None})
 	res = _target("purchase_request", "create_request")(
 		items=items,
 		schedule_date=needed_by,
@@ -4809,11 +5397,20 @@ def _confirm_transfer(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if source == target:
 		_invalid(_("Pick a different branch to send to"))
 	lines = _need_lines(draft, "qty")
+	sent = []
+	for n, ln in enumerate(lines, 1):
+		# the handover moves STOCK units: 3 cartons of 12 go as 36, the factor read here, not from the card
+		qty, uom, scale = _endpoint_unit(n, ln, _num(ln.get("qty")))
+		info = units.item_units(ln["item_code"])
+		if info.get("stock_uom"):
+			got = units.resolve_with(info, uom)
+			qty = round(qty * float(got["factor"]), 6) if got else qty
+		sent.append({"item_code": ln["item_code"], "qty": qty})
 	res = _target("stock_handover", "declare")(
 		my_warehouse=source,
 		counterpart_warehouse=target,
 		direction="out",
-		lines=[{"item_code": ln["item_code"], "qty": _num(ln.get("qty"))} for ln in lines],
+		lines=sent,
 		client_request_id=request,
 	)
 	name = ((res or {}).get("handover") or {}).get("name")
@@ -5425,6 +6022,14 @@ def _confirm_sales_order(
 		qty = _num(ln.get("qty"))
 		if qty <= 0:
 			_invalid(_("Line {0}: enter the quantity").format(n))
+		if _text(ln.get("uom")):
+			# prices are per stock unit: a line in another unit is converted with the server's factor, never sold as-is
+			info = units.item_units(ln["item_code"])
+			if info.get("stock_uom"):
+				row = units.resolve_with(info, ln.get("uom"))
+				if row is None:
+					_invalid(_("Line {0}: the unit {1} is not set up for this item").format(n, ln.get("uom")))
+				qty = round(qty * float(row["factor"]), 6)
 		rate = rates.get(ln["item_code"])
 		if rate is None:
 			_invalid(_("Line {0}: {1} has no price on this branch").format(n, ln["item_code"]))

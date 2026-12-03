@@ -62,6 +62,14 @@ INVOICES = [
 ]
 
 
+MILK_INFO = {
+	"item_name": "Milk",
+	"stock_uom": "Litre",
+	"uoms": ["Carton"],
+	"uom_options": [{"uom": "Carton", "factor": 12.0}],
+}
+
+
 def ctx(**over):
 	base = {
 		"kinds": {
@@ -80,10 +88,18 @@ def ctx(**over):
 		"profiles": {"Nasr City": "Nasr City - J"},
 		"suppliers": {"SUP-1": "Misr Dairy"},
 		"purchase_items": {
-			"MILK": {"item_name": "Milk", "stock_uom": "Litre", "uoms": ["Carton"], "rate": 30},
-			"SUGAR": {"item_name": "Sugar", "stock_uom": "Kg", "uoms": []},
+			"MILK": {
+				"item_name": "Milk",
+				"stock_uom": "Litre",
+				"uoms": ["Carton"],
+				"uom_options": [{"uom": "Carton", "factor": 12.0}],
+				"rate": 30,
+				"rate_uom": "Carton",
+				"rate_factor": 12.0,
+			},
+			"SUGAR": {"item_name": "Sugar", "stock_uom": "Kg", "uoms": [], "uom_options": []},
 		},
-		"stock_items": {"MILK": {"item_name": "Milk", "stock_uom": "Litre", "uoms": ["Carton"]}},
+		"stock_items": {"MILK": dict(MILK_INFO)},
 		"bom_items": {"TIRA": {"bom": "BOM-TIRA-001", "item_name": "Tiramisu", "stock_uom": "Nos"}},
 		"reasons": {"Rent - J": {"label_en": "Rent", "label_ar": "ايجار"}},
 		"payment_sources": [
@@ -101,7 +117,7 @@ def ctx(**over):
 				{"warehouse": "Dokki - J", "label": "Dokki"},
 			],
 		},
-		"transfer_items": {"MILK": {"item_name": "Milk", "stock_uom": "Litre", "uoms": ["Carton"]}},
+		"transfer_items": {"MILK": dict(MILK_INFO)},
 		"aliases": [],
 		"qty_of": lambda item, wh: 7.0,
 		"stock_rows": lambda codes, whs: [
@@ -363,7 +379,7 @@ class PostprocessTest(unittest.TestCase):
 		self.assertEqual(d["lines"][0]["bom_name"], "BOM-TIRA-001")
 		self.assertIsNone(d["lines"][1]["item_code"])
 		self.assertEqual(d["lines"][1]["confidence"], "low")
-		self.assertTrue(any("already manufactured" in w for w in out["warnings"]))
+		self.assertTrue(any("already produced today" in w and "new batch" in w for w in out["warnings"]))
 
 	def test_inventory_count_current_qty_and_warehouse(self):
 		raw = {
@@ -661,7 +677,8 @@ class ConfirmTest(unittest.TestCase):
 			"posting_date": TODAY,
 			"lines": [{"item_code": "MILK", "counted_qty": 0, "uom": "Litre", "current_qty": 3}],
 		}
-		out, _l = self.run_confirm(doc, draft, {("inventory_count", "submit_reconciliation"): fn})
+		with mock.patch.object(a, "count_warehouses", return_value=[{"warehouse": "Nasr City - J", "label": "Nasr City"}]):
+			out, _l = self.run_confirm(doc, draft, {("inventory_count", "submit_reconciliation"): fn})
 		kw = fn.call_args.kwargs
 		self.assertEqual(kw["warehouse"], "Nasr City - J")
 		self.assertEqual(kw["enforce_all"], 0)
@@ -931,11 +948,6 @@ class StockTransferPostprocessTest(unittest.TestCase):
 		line = a.postprocess(raw, ctx())["draft"]["lines"][0]
 		self.assertIsNone(line["item_code"])
 		self.assertEqual(line["confidence"], "low")
-
-	def test_lines_are_in_stock_uom(self):
-		raw = transfer_raw(lines=[{"source_text": "x", "item_code": "MILK", "qty": 2, "uom": "Carton", "confidence": "high"}])
-		line = a.postprocess(raw, ctx())["draft"]["lines"][0]
-		self.assertEqual((line["uom"], line["confidence"]), ("Litre", "low"))
 
 
 class ExpensePayingAccountTest(unittest.TestCase):
@@ -1290,7 +1302,10 @@ class NewConfirmTest(unittest.TestCase):
 		}
 		for kind, (draft, key, result) in bodies.items():
 			doc = FakeDoc(kind, status="Failed")
-			with mock.patch.object(a, "today", return_value=TODAY):
+			with (
+				mock.patch.object(a, "today", return_value=TODAY),
+				mock.patch.object(a, "count_warehouses", return_value=[{"warehouse": "W", "label": "W"}]),
+			):
 				self.run_confirm(doc, draft, {key: mock.Mock(return_value=result)})
 			self.assertEqual(doc.status, "Confirmed", kind)
 
@@ -3906,6 +3921,20 @@ class V3ConfirmTest(unittest.TestCase):
 		self.assertEqual(seen, ["Posting"])
 		self.assertEqual((doc.status, out["result_doctype"], out["result_name"]), ("Confirmed", "Sales Invoice", "ACC-SINV-9"))
 
+	def test_sales_order_line_in_another_unit_is_converted_with_the_server_factor(self):
+		import json
+
+		info = {"stock_uom": "Nos", "whole": True, "options": [{"uom": "Nos", "factor": 1.0}, {"uom": "Box", "factor": 6.0}]}
+		draft = self.so_draft(lines=[{"item_code": "TIRA-M", "qty": 2, "uom": "Box", "rate": 1}])
+		creator = mock.Mock(return_value={"success": True, "invoice_name": "ACC-SINV-9"})
+		with mock.patch.object(a.units, "item_units", return_value=info):
+			self.run_confirm(FakeDoc("sales_order"), draft, {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(creator))
+		self.assertEqual(json.loads(creator.call_args.kwargs["cart_json"]), [{"item_code": "TIRA-M", "qty": 12.0, "rate": 100.0}])
+
+		bad = self.so_draft(lines=[{"item_code": "TIRA-M", "qty": 2, "uom": "Pallet", "rate": 1}])
+		with mock.patch.object(a.units, "item_units", return_value=info), self.assertRaises(Thrown):
+			self.run_confirm(FakeDoc("sales_order"), bad, {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(mock.Mock()))
+
 	def test_sales_order_validation(self):
 		creator = mock.Mock()
 		guard = mock.Mock()
@@ -4625,3 +4654,718 @@ class CashTransferConfirmReviewTest(unittest.TestCase):
 		fn = mock.Mock(return_value={"ok": True, "journal_entry": "ACC-JV-NEW"})
 		out = self.run_confirm(doc, dict(self.DRAFT), fn, docstatus=2, progress=[{"journal_entry": "ACC-JV-OLD"}])
 		self.assertEqual(out["result_name"], "ACC-JV-NEW")
+
+
+# ── Version 5: batches, units, factory counts, honest replies ───────────────────────────────────────────────
+
+
+def _bom(code_bom, name, uom, qty, batch=True, stock_qty=None):
+	return {
+		"bom": code_bom,
+		"item_name": name,
+		"stock_uom": uom,
+		"batch_qty": qty,
+		"bom_uom": uom,
+		"batch_stock_qty": qty if stock_qty is None else stock_qty,
+		"is_batch": batch,
+	}
+
+
+BATCH_ITEMS = {
+	"BISC": _bom("BOM-BISC-004", "Butter Biscuit", "Kg", 13.674),
+	"SPONGE": _bom("BOM-SPONGE-001", "Sponge Cake", "Kg", 4.0),
+	"SAVO": _bom("BOM-SAVO-001", "Savoiardi", "Kg", 2.5),
+	"TIRA": _bom("BOM-TIRA-001", "Tiramisu", "Nos", 1.0, batch=False),
+	"JAR": _bom("BOM-JAR-001", "Glass Jar", "Nos", 1.0, batch=False),
+}
+BUTTER_INFO = {
+	"item_name": "Butter",
+	"stock_uom": "Kg",
+	"uoms": ["Gram"],
+	"uom_options": [{"uom": "Gram", "factor": 0.001}],
+	"rate": 1100.0,
+	"rate_uom": "Box 10 Kg",
+	"rate_factor": 10.0,
+}
+FLOUR_INFO = {"item_name": "Flour", "stock_uom": "Kg", "uoms": [], "uom_options": []}
+JARS_INFO = {"item_name": "Glass Jar", "stock_uom": "Nos", "uoms": [], "uom_options": []}
+
+
+def prod_action(*lines, **sec):
+	body = {"posting_datetime": "", "lines": list(lines)}
+	body.update(sec)
+	return {"kind": "production", "production": body, "answer": None}
+
+
+def pline(code, qty=0, batches=0, uom="", qty_text="", text="x", conf="high"):
+	return {
+		"source_text": text,
+		"item_code": code,
+		"qty": qty,
+		"uom": uom,
+		"batches": batches,
+		"qty_text": qty_text,
+		"confidence": conf,
+	}
+
+
+def pctx(**over):
+	base = {"bom_items": dict(BATCH_ITEMS)}
+	base.update(over)
+	return ctx(**base)
+
+
+class V5ProductionBatchTest(unittest.TestCase):
+	def test_batches_become_stock_qty_server_side(self):
+		out = a.postprocess(prod_action(pline("BISC", batches=2)), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["batches"], ln["batch_qty"], ln["batch_uom"]), (27.348, 2.0, 13.674, "Kg"))
+		self.assertEqual((ln["uom"], ln["stock_uom"], ln["conversion_factor"], ln["stock_qty"]), ("Kg", "Kg", 1.0, 27.348))
+		self.assertEqual((ln["confidence"], out["warnings"], out["ask_back"]), ("high", [], None))
+
+	def test_batch_and_a_half_and_half_a_batch(self):
+		d = a.postprocess(prod_action(pline("BISC", batches=1.5), pline("SPONGE", batches=0.5)), pctx())["draft"]
+		self.assertEqual([ln["qty"] for ln in d["lines"]], [20.511, 2.0])
+
+	def test_the_words_are_read_when_the_model_only_copies_them(self):
+		d = a.postprocess(prod_action(pline("BISC", qty_text="ضربة ونص")), pctx())["draft"]
+		self.assertEqual((d["lines"][0]["batches"], d["lines"][0]["qty"]), (1.5, 20.511))
+		d = a.postprocess(prod_action(pline("BISC", qty_text="20 كيلو")), pctx())
+		self.assertEqual(d["draft"]["lines"][0]["batches"], None)
+
+	def test_a_batch_word_written_as_the_unit_counts_batches_never_kilos(self):
+		# the P7 live bug: "3 ضربات ريد فيلفت" drafted as 3 Kg
+		ln = a.postprocess(prod_action(pline("BISC", qty=3, uom="ضربة")), pctx())["draft"]["lines"][0]
+		self.assertEqual((ln["batches"], ln["qty"]), (3.0, 41.022))
+
+	def test_weight_of_product_is_the_real_yield(self):
+		ln = a.postprocess(prod_action(pline("BISC", qty=20, uom="كيلو")), pctx())["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["batches"], ln["uom"]), (20.0, None, "Kg"))
+
+	def test_quantity_wins_over_batches_and_a_big_gap_warns(self):
+		out = a.postprocess(prod_action(pline("BISC", qty=14, batches=2)), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["batches"], ln["confidence"]), (14.0, 2.0, "low"))
+		self.assertTrue(any("2 batches of Butter Biscuit make 27.348" in w for w in out["warnings"]))
+		close = a.postprocess(prod_action(pline("BISC", qty=27, batches=2)), pctx())
+		self.assertEqual(close["warnings"], [])
+
+	def test_batches_of_an_item_without_a_batch_size_ask_for_it(self):
+		out = a.postprocess(prod_action(pline("TIRA", batches=2)), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["confidence"]), (0.0, "low"))
+		self.assertIn("Line 1: No batch size in the recipe for Tiramisu", out["warnings"])
+		self.assertEqual(out["ask_back"], "الضربة بتطلع كام حبة؟")
+		self.assertEqual(out["say"], out["ask_back"])
+
+	def test_grams_of_a_kilo_mix_are_converted(self):
+		out = a.postprocess(prod_action(pline("SAVO", qty=500, uom="جرام")), pctx(say="x"))
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["entered_qty"], ln["entered_uom"]), (0.5, "Kg", 500.0, "جرام"))
+		self.assertEqual(out["warnings"], [])
+
+	def test_unknown_unit_never_keeps_the_number(self):
+		out = a.postprocess(prod_action(pline("SAVO", qty=3, uom="كرتونة")), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["confidence"]), (0.0, "Kg", "low"))
+		self.assertEqual(out["ask_back"], "الكرتونة فيها كام كيلو؟")
+
+	def test_whole_number_unit_with_a_fraction_warns(self):
+		out = a.postprocess(prod_action(pline("TIRA", qty=2.5)), pctx())
+		self.assertEqual(out["draft"]["lines"][0]["confidence"], "low")
+		self.assertTrue(any("whole" in w and "2.5" in w for w in out["warnings"]))
+		self.assertEqual(a.postprocess(prod_action(pline("TIRA", qty=3)), pctx())["warnings"], [])
+
+	def test_two_items_in_one_note_are_one_action_with_two_lines(self):
+		act = {**blank_action("production"), "lines": [pline("SPONGE", batches=2), pline("SAVO", batches=1)]}
+		outs = a.postprocess_all({"actions": [act]}, pctx())
+		self.assertEqual(len(outs), 1)
+		self.assertEqual([ln["qty"] for ln in outs[0]["draft"]["lines"]], [8.0, 2.5])
+
+	def test_made_today_says_how_much_and_when(self):
+		made = lambda codes: {"BISC": {"qty": 13.674, "at": "09:15"}}
+		out = a.postprocess(prod_action(pline("BISC", batches=1)), pctx(made_today=made))
+		self.assertEqual(
+			out["warnings"],
+			["BISC was already produced today (13.674 Kg at 09:15) - make sure this is a new batch"],
+		)
+		self.assertNotIn("confirm", (out["say"] or "").lower())
+
+	def test_catalog_shows_the_batch_or_per_unit(self):
+		text = a.build_context_text(pctx(aliases=[]))
+		self.assertIn("BISC | Butter Biscuit | Kg | batch: 13.674 Kg", text)
+		self.assertIn("TIRA | Tiramisu | Nos | per unit", text)
+		self.assertIn("ضربة", text)
+
+
+def blank_action(kind):
+	return {"kind": kind, "note": "", "answer": "", "say": "", "header": blank_header(), "lines": []}
+
+
+class V5ProductionConfirmTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def test_confirm_rereads_the_recipe_yield_for_a_batch_line(self):
+		doc = FakeDoc("production")
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		draft = {"lines": [{"item_code": "BISC", "bom_name": "B", "qty": 198.0, "batches": 2, "batch_qty": 99.0}]}
+		server = {"is_batch": True, "batch_stock_qty": 13.674}
+		with mock.patch.object(a.units, "bom_batch", return_value=server):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_qty"], 27.348)
+
+	def test_a_typed_quantity_is_kept(self):
+		doc = FakeDoc("production")
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		draft = {"lines": [{"item_code": "BISC", "bom_name": "B", "qty": 20.0, "batches": 2, "batch_qty": 13.674}]}
+		with mock.patch.object(a.units, "bom_batch", return_value={"is_batch": True, "batch_stock_qty": 13.674}):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_qty"], 20.0)
+
+	def test_a_line_in_another_unit_is_produced_in_stock_units(self):
+		doc = FakeDoc("production")
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		draft = {"lines": [{"item_code": "SAVO", "bom_name": "B", "qty": 500.0, "uom": "Gram"}]}
+		info = {"stock_uom": "Kg", "whole": False, "options": [{"uom": "Kg", "factor": 1.0}]}
+		with mock.patch.object(a.units, "item_units", return_value=info):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["item_qty"], 0.5)
+
+
+class V5UnitsOnLinesTest(unittest.TestCase):
+	def purchase(self, lines, **over):
+		raw = purchase_raw(total_on_document=0, lines=lines)
+		return a.postprocess(raw, ctx(purchase_items={"BUTTER": dict(BUTTER_INFO), "FLOUR": dict(FLOUR_INFO)}, **over))
+
+	def line(self, code="BUTTER", qty=3, uom="كرتونة", rate=0, amount=0, **extra):
+		return {"source_text": "زبدة", "item_code": code, "qty": qty, "uom": uom, "rate": rate, "amount": amount, "confidence": "high", **extra}
+
+	def test_a_carton_the_item_does_not_have_is_never_kept_as_kilos(self):
+		# the B1 live bug: "3 كرتونة زبدة" became 3 Kg
+		out = self.purchase([self.line()])
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["confidence"], ln["rate"]), (0.0, "Kg", "low", None))
+		self.assertEqual(out["ask_back"], "الكرتونة فيها كام كيلو؟")
+		self.assertTrue(any("'كرتونة'" in w and "how many Kg in one" in w for w in out["warnings"]))
+
+	def test_the_unit_question_beats_the_default_quantity_question(self):
+		out = self.purchase([self.line()])
+		self.assertEqual(out["say"], "الكرتونة فيها كام كيلو؟")
+
+	def test_unit_the_item_has_carries_its_factor_and_options(self):
+		out = a.postprocess(purchase_raw(), ctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["conversion_factor"], ln["stock_qty"], ln["stock_uom"]), (10.0, "Carton", 12.0, 120.0, "Litre"))
+		self.assertEqual(ln["uom_options"], [{"uom": "Litre", "factor": 1.0}, {"uom": "Carton", "factor": 12.0}])
+		self.assertEqual(out["warnings"], [])
+
+	def test_the_item_row_beats_a_global_unit(self):
+		ln = self.purchase([self.line(qty=500, uom="جرام")])["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["conversion_factor"], ln["stock_qty"], ln["entered_uom"]), (500.0, "Gram", 0.001, 0.5, None))
+
+	def test_global_gram_converts_and_the_price_follows(self):
+		out = self.purchase([self.line(code="FLOUR", qty=500, uom="جرام", rate=0.02, amount=10)])
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["conversion_factor"], ln["entered_qty"], ln["entered_uom"]), (0.5, "Kg", 1.0, 500.0, "جرام"))
+		self.assertEqual((ln["rate"], ln["amount"]), (20.0, 10.0))
+		self.assertEqual(out["warnings"], [])
+
+	def test_spoken_dozen_of_a_counted_item(self):
+		out = a.postprocess(
+			request_raw(lines=[{"source_text": "2 دستة جار", "item_code": "JARS", "qty": 2, "uom": "دستة", "confidence": "high"}]),
+			ctx(purchase_items={"JARS": dict(JARS_INFO)}),
+		)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["entered_qty"], ln["entered_uom"]), (24.0, "Nos", 2.0, "دستة"))
+
+	def test_words_in_qty_text_fill_a_missing_quantity(self):
+		ln = self.purchase([self.line(code="FLOUR", qty=0, uom="كيلو", qty_text="كيلو ونص")])["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"]), (1.5, "Kg"))
+
+	def test_rate_is_compared_per_stock_unit(self):
+		# last 1100 per Box 10 Kg = 110 per Kg
+		fine = self.purchase([self.line(qty=4, uom="Kg", rate=112, amount=448)])
+		self.assertEqual(fine["warnings"], [])
+		far = self.purchase([self.line(qty=4, uom="Kg", rate=1100, amount=4400)])
+		self.assertEqual(far["draft"]["lines"][0]["confidence"], "low")
+		self.assertTrue(any("far from the last price 110" in w for w in far["warnings"]))
+
+	def test_whole_unit_with_a_fraction_warns_on_every_kind(self):
+		out = a.postprocess(
+			request_raw(lines=[{"source_text": "جار", "item_code": "JARS", "qty": 2.5, "uom": "", "confidence": "high"}]),
+			ctx(purchase_items={"JARS": dict(JARS_INFO)}),
+		)
+		self.assertTrue(any("whole" in w for w in out["warnings"]))
+		self.assertEqual(out["draft"]["lines"][0]["confidence"], "low")
+
+	def test_request_current_qty_is_labelled_with_the_stock_uom(self):
+		d = a.postprocess(request_raw(), ctx())["draft"]
+		self.assertEqual(d["lines"][0]["stock_uom"], "Litre")
+
+	def test_transfer_converts_cartons_and_compares_stock_units(self):
+		raw = transfer_raw(lines=[{"source_text": "x", "item_code": "MILK", "qty": 3, "uom": "Carton", "confidence": "high"}])
+		out = a.postprocess(raw, ctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["stock_qty"], ln["available_qty"]), (3.0, "Carton", 36.0, 7.0))
+		self.assertTrue(any("has only 7 Litre" in w for w in out["warnings"]))
+		fits = transfer_raw(lines=[{"source_text": "x", "item_code": "MILK", "qty": 0.5, "uom": "Carton", "confidence": "high"}])
+		self.assertEqual(a.postprocess(fits, ctx())["warnings"], [])
+
+	def test_transfer_unknown_unit_asks(self):
+		raw = transfer_raw(lines=[{"source_text": "x", "item_code": "MILK", "qty": 3, "uom": "شيكارة", "confidence": "high"}])
+		out = a.postprocess(raw, ctx())
+		self.assertEqual((out["draft"]["lines"][0]["qty"], out["ask_back"]), (0.0, "الشيكارة فيها كام لتر؟"))
+
+	def test_count_global_unit_and_unknown_unit(self):
+		cnt = action("inventory_count", warehouse="")
+		cnt["lines"] = [
+			{"source_text": "كاكاو", "item_code": "COCOA", "qty": 250, "uom": "جرام", "rate": 0, "amount": 0, "confidence": "high", "batches": 0, "qty_text": ""},
+			{"source_text": "جبنة", "item_code": "COCOA", "qty": 2, "uom": "كرتونة", "rate": 0, "amount": 0, "confidence": "high", "batches": 0, "qty_text": ""},
+		]
+		cocoa = {"item_name": "Cocoa", "stock_uom": "Kg", "uoms": [], "uom_options": []}
+		out = a.postprocess(model(cnt), ctx(stock_items={"COCOA": cocoa}))
+		first, second = out["draft"]["lines"]
+		self.assertEqual((first["counted_qty"], first["uom"], first["entered_uom"]), (0.25, "Kg", "جرام"))
+		# an unknown unit leaves the count EMPTY: a count of 0 is a real count and must not be confirmable
+		self.assertIsNone(second["counted_qty"])
+		self.assertEqual(out["ask_back"], "الكرتونة فيها كام كيلو؟")
+
+	def test_sales_order_line_is_priced_in_the_stock_unit(self):
+		v3 = v3ctx()
+		v3["sales_items"]["TIRA-M"]["uom_options"] = [{"uom": "Box", "factor": 6.0}]
+		act = action("sales_order", ref_text="منى", warehouse="Nasr City", datetime="2026-12-04 17:00:00", payment_option="cash")
+		act["lines"] = [{"source_text": "x", "item_code": "TIRA-M", "qty": 2, "uom": "Box", "rate": 0, "amount": 0, "confidence": "high", "batches": 0, "qty_text": ""}]
+		out = a.postprocess(model(act), v3)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["rate"], ln["amount"]), (12.0, "Nos", 100.0, 1200.0))
+		self.assertEqual((ln["entered_qty"], ln["entered_uom"]), (2.0, "Box"))
+
+
+class V5ConfirmUnitsTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def test_transfer_sends_stock_units(self):
+		doc = FakeDoc("stock_transfer")
+		fn = mock.Mock(return_value={"handover": {"name": "H-1"}})
+		draft = {"from_warehouse": "F", "to_warehouse": "D", "lines": [{"item_code": "MILK", "qty": 3, "uom": "Carton", "conversion_factor": 99}]}
+		info = {"stock_uom": "Litre", "whole": False, "options": [{"uom": "Litre", "factor": 1.0}, {"uom": "Carton", "factor": 12.0}]}
+		with mock.patch.object(a.units, "item_units", return_value=info):
+			self.run_confirm(doc, draft, {("stock_handover", "declare"): fn})
+		self.assertEqual(fn.call_args.kwargs["lines"], [{"item_code": "MILK", "qty": 36.0}])
+
+	def test_transfer_unknown_unit_stops(self):
+		doc = FakeDoc("stock_transfer")
+		draft = {"from_warehouse": "F", "to_warehouse": "D", "lines": [{"item_code": "MILK", "qty": 3, "uom": "شيكارة"}]}
+		info = {"stock_uom": "Litre", "whole": False, "options": [{"uom": "Litre", "factor": 1.0}]}
+		with mock.patch.object(a.units, "item_units", return_value=info), self.assertRaises(Thrown):
+			self.run_confirm(doc, draft, {("stock_handover", "declare"): mock.Mock()})
+
+	def test_global_units_go_as_stock_units_and_item_units_as_they_are(self):
+		doc = FakeDoc("purchase_request")
+		fn = mock.Mock(return_value={"request": {"name": "R"}})
+		info = {"stock_uom": "Kg", "whole": False, "options": [{"uom": "Kg", "factor": 1.0}, {"uom": "Carton", "factor": 10.0}]}
+		draft = {"lines": [
+			{"item_code": "BUTTER", "qty": 500, "uom": "Gram"},
+			{"item_code": "BUTTER", "qty": 2, "uom": "Carton"},
+		]}
+		with (
+			mock.patch.object(a.units, "item_units", return_value=info),
+			mock.patch.object(a.units, "global_factor", return_value=("Gram", 0.001)),
+		):
+			self.run_confirm(doc, draft, {("purchase_request", "create_request"): fn})
+		self.assertEqual(
+			fn.call_args.kwargs["items"],
+			[{"item_code": "BUTTER", "qty": 0.5, "uom": "Kg"}, {"item_code": "BUTTER", "qty": 2, "uom": "Carton"}],
+		)
+
+	def test_purchase_rate_follows_a_converted_unit(self):
+		doc = FakeDoc("purchase_invoice")
+		fn = mock.Mock(return_value={"success": True, "purchase_invoice": "PINV-1"})
+		info = {"stock_uom": "Kg", "whole": False, "options": [{"uom": "Kg", "factor": 1.0}]}
+		draft = {"supplier": "SUP-1", "lines": [{"item_code": "FLOUR", "qty": 500, "uom": "Gram", "rate": 0.02}]}
+		with (
+			mock.patch.object(a.units, "item_units", return_value=info),
+			mock.patch.object(a.units, "global_factor", return_value=("Gram", 0.001)),
+		):
+			self.run_confirm(doc, draft, {("purchase", "create_purchase_invoice"): fn})
+		self.assertEqual(fn.call_args.kwargs["items"], [{"item_code": "FLOUR", "qty": 0.5, "uom": "Kg", "rate": 20.0}])
+
+	def test_count_checks_the_warehouse_against_the_count_screen_list(self):
+		doc = FakeDoc("inventory_count")
+		draft = {"warehouse": "Finished Goods - J", "lines": [{"item_code": "MILK", "counted_qty": 3, "uom": "Litre"}]}
+		with (
+			mock.patch.object(a, "count_warehouses", return_value=[{"warehouse": "Nasr City - J", "label": "Nasr City"}]),
+			self.assertRaises(Thrown),
+		):
+			self.run_confirm(doc, draft, {("inventory_count", "submit_reconciliation"): mock.Mock()})
+		self.assertEqual(doc.status, "Draft")
+		ok = mock.Mock(return_value={"ok": True, "stock_reconciliation": "SR-1"})
+		with mock.patch.object(a, "count_warehouses", return_value=[{"warehouse": "Finished Goods - J", "label": "Finished Goods"}]):
+			self.run_confirm(FakeDoc("inventory_count"), draft, {("inventory_count", "submit_reconciliation"): ok})
+		self.assertEqual(ok.call_args.kwargs["warehouse"], "Finished Goods - J")
+
+	def test_count_without_a_quantity_cannot_be_confirmed(self):
+		doc = FakeDoc("inventory_count")
+		draft = {"warehouse": "Nasr City - J", "lines": [{"item_code": "MILK", "counted_qty": None, "uom": "Litre"}]}
+		with (
+			mock.patch.object(a, "count_warehouses", return_value=[{"warehouse": "Nasr City - J", "label": "x"}]),
+			self.assertRaises(Thrown),
+		):
+			self.run_confirm(doc, draft, {("inventory_count", "submit_reconciliation"): mock.Mock()})
+
+
+FACTORY = [
+	{"warehouse": "Finished Goods - J", "label": "Finished Goods"},
+	{"warehouse": "Raw Material - J", "label": "Raw Material"},
+	{"warehouse": "Consumables - J", "label": "Consumables"},
+	{"warehouse": "Dokki - J", "label": "Dokki"},
+	{"warehouse": "Nasr city - J", "label": "Nasr city"},
+]
+
+
+class V5FactoryCountTest(unittest.TestCase):
+	def count(self, where, kept=None, profiles=None, **over):
+		act = action("inventory_count", warehouse=where)
+		act["lines"] = [
+			{"source_text": "دقيق", "item_code": "MILK", "qty": 10, "uom": "Litre", "rate": 0, "amount": 0, "confidence": "high", "batches": 0, "qty_text": ""}
+		]
+		extra = {"items_in": (lambda wh, codes: set(codes) if wh == kept else set())} if kept else {}
+		return a.postprocess(
+			model(act),
+			ctx(count_warehouses=FACTORY, profiles=profiles if profiles is not None else {"Dokki": "Dokki - J"}, **extra, **over),
+		)
+
+	def test_finished_words(self):
+		for word in ("الجاهز", "الإنتاج", "finished goods"):
+			d = self.count(word)["draft"]
+			self.assertEqual((d["warehouse"], d["pos_profile"]), ("Finished Goods - J", None), word)
+
+	def test_raw_and_consumables_words(self):
+		self.assertEqual(self.count("مخزن الخامات")["draft"]["warehouse"], "Raw Material - J")
+		self.assertEqual(self.count("raw material")["draft"]["warehouse"], "Raw Material - J")
+		self.assertEqual(self.count("المستهلكات")["draft"]["warehouse"], "Consumables - J")
+
+	def test_bare_factory_picks_the_store_that_holds_the_items_and_says_so(self):
+		out = self.count("المصنع", kept="Raw Material - J")
+		self.assertEqual(out["draft"]["warehouse"], "Raw Material - J")
+		self.assertTrue(any("Raw Material - J" in w for w in out["warnings"]))
+		out = self.count("المصنع")
+		self.assertEqual(out["draft"]["warehouse"], "Finished Goods - J")
+		self.assertTrue(out["warnings"])
+
+	def test_a_branch_word_is_that_branch_and_keeps_its_profile(self):
+		d = self.count("الدقي")["draft"]
+		self.assertEqual((d["warehouse"], d["pos_profile"]), ("Dokki - J", "Dokki"))
+		d = self.count("مدينة نصر", profiles={})["draft"]
+		self.assertEqual((d["warehouse"], d["pos_profile"]), ("Nasr city - J", None))
+
+	def test_nothing_said_with_one_branch_uses_it_and_with_none_asks(self):
+		out = self.count("")
+		self.assertEqual(out["draft"]["warehouse"], "Dokki - J")
+		out = self.count("", profiles={})
+		self.assertIsNone(out["draft"]["warehouse"])
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+
+	def test_without_the_count_gate_the_factory_is_not_a_branch(self):
+		act = action("inventory_count", warehouse="المصنع")
+		act["lines"] = []
+		out = a.postprocess(model(act), ctx(count_warehouses=[], profiles={"Dokki": "Dokki - J"}))
+		self.assertIsNone(out["draft"]["warehouse"])
+		self.assertTrue(any("not one of your branches" in w for w in out["warnings"]))
+
+	def test_a_factory_store_is_not_asked_for_a_branch(self):
+		out = self.count("الجاهز")
+		self.assertIsNone(out["ask_back"])
+		act = action("inventory_count", warehouse="الجاهز", say="")
+		act["header"]["ask_back"] = "أي فرع؟"  # the model's stale question: the place WAS found
+		act["lines"] = []
+		out = a.postprocess(model(act), ctx(count_warehouses=FACTORY, profiles={}))
+		self.assertEqual(out["draft"]["warehouse"], "Finished Goods - J")
+		self.assertNotEqual(out["ask_back"], "أي فرع؟")
+
+	def test_draft_carries_a_label(self):
+		self.assertEqual(self.count("الخامات")["draft"]["warehouse_label"], "Raw Material")
+
+	def test_bootstrap_lists_count_warehouses_only_behind_the_gate(self):
+		fake = types.ModuleType("jarz_pos.api.expenses")
+		fake._current_user_pos_profile_names = lambda: []
+		listed = [{"warehouse": "Raw Material - J", "label": "Raw Material"}]
+		with (
+			fake_module("jarz_pos.api.expenses", fake),
+			mock.patch.object(frappe, "get_roles", return_value=["Stock Manager"], create=True),
+			mock.patch.object(a, "user_profiles", return_value={}),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch.object(a, "count_warehouses", return_value=listed),
+			mock.patch.object(a, "compute_kinds", return_value={**{k: False for k in a.ACTION_KINDS}, "inventory_count": True, "stock_question": True, "ask": False, "business_question": False, "stock_transfer": False, "task": False}),
+		):
+			out = a.bootstrap("u@x")
+		self.assertEqual(out["count_warehouses"], listed)
+		with (
+			fake_module("jarz_pos.api.expenses", fake),
+			mock.patch.object(frappe, "get_roles", return_value=["Guest"], create=True),
+			mock.patch.object(a, "user_profiles", return_value={}),
+			mock.patch.object(a, "count_warehouses", return_value=listed),
+		):
+			out = a.bootstrap("u@x")
+		self.assertEqual(out["count_warehouses"], [])
+
+	def test_count_warehouses_uses_the_count_screens_own_list(self):
+		fake = types.ModuleType("jarz_pos.api.inventory_count")
+		fake.list_warehouses = lambda: [{"name": "Raw Material - J", "company": "J"}, {"name": "Dokki - J", "company": "J"}]
+		with mock.patch.dict(sys.modules, {"jarz_pos.api.inventory_count": fake}), mock.patch("jarz_pos.api.inventory_count", fake, create=True):
+			got = a.count_warehouses()
+		self.assertEqual(got, [{"warehouse": "Raw Material - J", "label": "Raw Material"}, {"warehouse": "Dokki - J", "label": "Dokki"}])
+		def refuse():
+			raise frappe.PermissionError("no")
+		fake.list_warehouses = refuse
+		with mock.patch.dict(sys.modules, {"jarz_pos.api.inventory_count": fake}), mock.patch("jarz_pos.api.inventory_count", fake, create=True):
+			self.assertEqual(a.count_warehouses(), [])
+
+
+class V5HonestSayTest(unittest.TestCase):
+	ASK = "تمام، فاتورة ميلكانا 10 كرتونة لبن بـ300، أأكدها؟"
+
+	def draft(self, conf="high", **extra):
+		return {"lines": [{"confidence": conf, **extra}]}
+
+	def test_a_warning_replaces_the_confirm_question(self):
+		say = a.honest_say(self.ASK, ["Line 1: quantity is missing"], self.draft())
+		self.assertEqual(say, "تمام، فاتورة ميلكانا 10 كرتونة لبن بـ300، " + a.NEEDS_REVIEW_AR)
+		self.assertNotIn("أأكدها", say)
+
+	def test_a_low_line_replaces_it_too(self):
+		self.assertTrue(a.honest_say(self.ASK, [], self.draft("low")).endswith(a.NEEDS_REVIEW_AR))
+
+	def test_a_clean_draft_keeps_its_question(self):
+		self.assertEqual(a.honest_say(self.ASK, [], self.draft()), self.ASK)
+
+	def test_a_sentence_without_a_question_is_left_alone(self):
+		self.assertEqual(a.honest_say("تمام، فاتورة ميلكانا", ["w"], self.draft("low")), "تمام، فاتورة ميلكانا")
+		self.assertIsNone(a.honest_say(None, ["w"], self.draft()))
+
+	def test_a_bare_question_becomes_the_review_line(self):
+		self.assertEqual(a.honest_say("أأكدها؟", ["w"], self.draft()), a.NEEDS_REVIEW_AR)
+
+	def test_a_converted_unit_is_said_in_one_phrase(self):
+		d = self.draft(entered_qty=500.0, entered_uom="جرام", stock_qty=0.5, stock_uom="Kg")
+		say = a.honest_say("تمام، 500 جرام فانيليا، أأكدها؟", [], d)
+		self.assertEqual(say, "تمام، 500 جرام فانيليا، حسبت 500 جرام = 0.5 كيلو، أأكدها؟")
+		blocked = a.honest_say("تمام، 500 جرام فانيليا، أأكدها؟", ["w"], d)
+		self.assertEqual(blocked, "تمام، 500 جرام فانيليا، حسبت 500 جرام = 0.5 كيلو، " + a.NEEDS_REVIEW_AR)
+
+	def test_end_to_end_the_spoken_reply_never_ends_in_a_question_over_a_warning(self):
+		flat = {**blank_action("purchase_invoice"), "say": self.ASK, "header": {**blank_header(), "supplier": "SUP-1"}}
+		flat["lines"] = [{"source_text": "x", "item_code": "MILK", "qty": 5, "uom": "Carton", "rate": 0, "amount": 0, "confidence": "high", "batches": 0, "qty_text": ""}]
+		res = a.postprocess(flat, ctx())
+		self.assertEqual(res["warnings"], [])
+		self.assertEqual(res["say"], self.ASK)
+		flat["lines"][0]["uom"] = "شيكارة"
+		res = a.postprocess(flat, ctx())
+		self.assertTrue(res["ask_back"])
+		self.assertEqual(res["say"], res["ask_back"])
+		flat["lines"][0].update(uom="Carton", qty=0)
+		res = a.postprocess(flat, ctx())
+		self.assertTrue(res["warnings"])
+		self.assertIn(a.NEEDS_REVIEW_AR, res["say"])
+		self.assertNotIn("أأكدها", res["say"])
+
+
+class V5SchemaPromptCatalogTest(unittest.TestCase):
+	def line_props(self):
+		return a.ASSISTANT_SCHEMA["properties"]["actions"]["items"]["properties"]["lines"]["items"]["properties"]
+
+	def test_new_line_fields_are_plain_scalars_and_the_schema_stays_flat(self):
+		props = self.line_props()
+		self.assertEqual(props["batches"], {"type": "number"})
+		self.assertEqual(props["qty_text"], {"type": "string"})
+		self.assertNotIn("anyOf", str(a.ASSISTANT_SCHEMA))
+
+	def test_unflatten_carries_the_new_fields(self):
+		line = {"source_text": "s", "item_code": "BISC", "qty": 0, "uom": "", "rate": 0, "amount": 0, "confidence": "high", "batches": 2, "qty_text": "ضربتين"}
+		flat = {**blank_action("production"), "lines": [line]}
+		got = a.unflatten(flat)["production"]["lines"][0]
+		self.assertEqual((got["batches"], got["qty_text"]), (2, "ضربتين"))
+		flat = {**blank_action("inventory_count"), "lines": [line]}
+		self.assertEqual(a.unflatten(flat)["inventory_count"]["lines"][0]["qty_text"], "ضربتين")
+		for kind in ("purchase_invoice", "purchase_request", "stock_transfer", "sales_order"):
+			flat = {**blank_action(kind), "lines": [line]}
+			self.assertEqual(a.unflatten(flat)[kind]["lines"][0]["qty_text"], "ضربتين", kind)
+
+	def test_prompt_teaches_batches_fractions_and_units(self):
+		prompt = a.SYSTEM_PROMPT
+		for needle in ("`batches`", "ضربة ونص", "نص 0.5", "دستة = a dozen", "ألفين", "تلتميت", "qty_text", "ONE production action", "جرد المصنع"):
+			self.assertIn(needle, prompt)
+		self.assertNotIn("convert nothing yourself", prompt)
+
+	def test_item_line_prints_factors_and_the_unit_of_the_last_price(self):
+		line = a._item_line("BUTTER", BUTTER_INFO)
+		self.assertEqual(line, "BUTTER | Butter | Kg | Gram=0.001 Kg | last 1100/Box 10 Kg")
+		self.assertEqual(a._item_line("BUTTER", BUTTER_INFO, rate=False), "BUTTER | Butter | Kg | Gram=0.001 Kg")
+		plain = a._item_line("SUGAR", {"item_name": "Sugar", "stock_uom": "Kg", "uoms": [], "uom_options": []})
+		self.assertEqual(plain, "SUGAR | Sugar | Kg |  |")
+
+	def test_last_rates_keep_the_unit_and_factor(self):
+		rows = [
+			{"item_code": "BUTTER", "rate": 1100, "uom": "Box 10 Kg", "conversion_factor": 10},
+			{"item_code": "BUTTER", "rate": 90, "uom": "Kg", "conversion_factor": 1},
+			{"item_code": "MILK", "rate": 30, "uom": None, "conversion_factor": None},
+		]
+		fake_db = SimpleNamespace(sql=lambda *x, **k: rows)
+		with mock.patch.object(frappe, "db", fake_db, create=True):
+			got = a._last_rates(["BUTTER", "MILK", "GONE"])
+		self.assertEqual(got, {"BUTTER": {"rate": 1100.0, "uom": "Box 10 Kg", "factor": 10.0}, "MILK": {"rate": 30.0, "uom": None, "factor": 1.0}})
+
+	def test_items_carry_factors_from_the_item_rows(self):
+		def get_all(doctype, **kw):
+			if doctype == "Item":
+				return [{"name": "BUTTER", "item_name": "Butter", "stock_uom": "Kg"}]
+			return [
+				{"parent": "BUTTER", "uom": "Gram", "conversion_factor": 0.001},
+				{"parent": "BUTTER", "uom": "Kg", "conversion_factor": 1},
+				{"parent": "BUTTER", "uom": "Bad", "conversion_factor": 0},
+			]
+
+		with mock.patch.object(frappe, "get_all", side_effect=get_all, create=True):
+			items = a._items({"is_purchase_item": 1})
+		self.assertEqual(items["BUTTER"]["uom_options"], [{"uom": "Gram", "factor": 0.001}])
+		self.assertEqual(items["BUTTER"]["uoms"], ["Gram", "Kg", "Bad"])
+
+	def test_bom_item_reads_the_batch(self):
+		got = a._bom_item({"item": "BISC", "bom": "BOM-1", "quantity": 13.674, "bom_uom": "Kg", "item_name": "Butter Biscuit", "stock_uom": "Kg"})
+		self.assertEqual((got["batch_stock_qty"], got["is_batch"], got["bom_uom"]), (13.674, True, "Kg"))
+		one = a._bom_item({"item": "T", "bom": "B", "quantity": 1, "bom_uom": "Nos", "item_name": "T", "stock_uom": "Nos"})
+		self.assertFalse(one["is_batch"])
+
+	def test_made_today_returns_quantity_and_time(self):
+		import datetime as dt
+
+		rows = [
+			{"production_item": "BISC", "qty": 13.674, "creation": dt.datetime(2026, 12, 3, 9, 15)},
+			{"production_item": "BISC", "qty": 13.674, "creation": dt.datetime(2026, 12, 3, 11, 40)},
+		]
+		with mock.patch.object(frappe, "get_all", return_value=rows, create=True), mock.patch.object(a, "today", return_value=TODAY):
+			got = a._made_today(["BISC"])
+		self.assertEqual(got, {"BISC": {"qty": 27.348, "at": "11:40"}})
+
+	def test_search_items_returns_factors_and_batch(self):
+		def get_all(doctype, **kw):
+			if doctype == "UOM Conversion Detail":
+				return [{"parent": "BISC", "uom": "Gram", "conversion_factor": 0.001}]
+			return []
+
+		rows = [{"name": "BISC", "bom_name": "BOM-1", "quantity": 13.674, "bom_uom": "Kg", "item_name": "Butter Biscuit", "stock_uom": "Kg"}]
+		fake_db = SimpleNamespace(sql=lambda *x, **k: rows)
+		fake = types.ModuleType("jarz_pos.api.expenses")
+		fake._current_user_pos_profile_names = lambda: []
+		with (
+			fake_module("jarz_pos.api.expenses", fake),
+			mock.patch.object(frappe, "db", fake_db, create=True),
+			mock.patch.object(frappe, "get_all", side_effect=get_all, create=True),
+			mock.patch.object(frappe, "get_roles", return_value=["Manufacturing Manager"], create=True),
+			mock.patch.object(a, "compute_kinds", return_value={"production": True}),
+		):
+			out = a.search_items("u@x", kind="production")
+		item = out["items"][0]
+		self.assertEqual((item["batch_qty"], item["batch_uom"]), (13.674, "Kg"))
+		self.assertEqual(item["uom_options"], [{"uom": "Kg", "factor": 1.0}, {"uom": "Gram", "factor": 0.001}])
+
+	def test_catalog_size_for_a_realistic_context(self):
+		"""Not an assertion on prose: pins that the units block stays compact (see V5_BACKEND_NOTES)."""
+		butter = [
+			(f"ITEM-{n:03d}", {"item_name": f"Ingredient number {n}", "stock_uom": "Kg", "uoms": ["Carton", "Gram"], "uom_options": [{"uom": "Carton 10 Kg", "factor": 10.0}, {"uom": "Gram", "factor": 0.001}], "rate": 100.0 + n, "rate_uom": "Carton 10 Kg", "rate_factor": 10.0})
+			for n in range(150)
+		]
+		text = a.build_context_text(ctx(purchase_items=dict(butter), stock_items=dict(butter), bom_items=dict(BATCH_ITEMS), aliases=[]))
+		self.assertLess(len(text), 60000)
+
+
+# ── Version 5 review fixes ─────────────────────────────────────────────────────────────────────────────────
+
+
+class V5ReviewFixesTest(unittest.TestCase):
+	def req(self, line, info=None, code="JARS"):
+		raw = request_raw(lines=[{"source_text": "x", "item_code": code, "qty": 0, "uom": "", "confidence": "high", **line}])
+		return a.postprocess(raw, ctx(purchase_items={code: dict(info or JARS_INFO)}))
+
+	def test_a_dozen_is_counted_once_by_qty_text(self):
+		ln = self.req({"qty_text": "3 دستة"})["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["entered_qty"], ln["entered_uom"]), (36.0, "Nos", 3.0, "دستة"))
+
+	def test_a_dozen_is_counted_once_by_qty_and_uom(self):
+		ln = self.req({"qty": 3, "uom": "دستة"})["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["entered_qty"]), (36.0, 3.0))
+
+	def test_a_multiplied_dozen_prefers_the_number_the_note_says(self):
+		for source in ("3 دستة برطمان", "تلات دستة برطمان"):
+			ln = self.req({"qty": 36, "uom": "دستة", "source_text": source})["draft"]["lines"][0]
+			self.assertEqual((ln["qty"], ln["entered_qty"]), (36.0, 3.0), source)
+		ln = self.req({"qty": 24, "uom": "دستة", "source_text": "دستتين برطمان"})["draft"]["lines"][0]
+		self.assertEqual(ln["entered_qty"], 2.0)
+
+	def test_the_note_that_says_batches_beats_a_weight_the_model_wrote(self):
+		line = pline("BISC", qty=3, uom="Kg", text="3 ضربات بسكويت")
+		out = a.postprocess(prod_action(line), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["batches"], ln["qty"]), (3.0, 41.022))
+		self.assertEqual(out["warnings"], [])
+
+	def test_an_ambiguous_batch_note_warns_and_is_low(self):
+		line = pline("BISC", qty=27, uom="Kg", text="ضربتين يعني 27 كيلو")
+		out = a.postprocess(prod_action(line), pctx())
+		self.assertEqual(out["draft"]["lines"][0]["confidence"], "low")
+		self.assertTrue(any("batches" in w for w in out["warnings"]))
+
+	def test_a_unit_the_note_says_beats_the_one_the_model_wrote(self):
+		butter = dict(BUTTER_INFO)
+		raw = purchase_raw(total_on_document=0, lines=[{"source_text": "3 كرتونة زبدة", "item_code": "BUTTER", "qty": 3, "uom": "Kg", "rate": 0, "amount": 0, "confidence": "high"}])
+		out = a.postprocess(raw, ctx(purchase_items={"BUTTER": butter}))
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["confidence"]), (0.0, "low"))
+		self.assertEqual(out["ask_back"], "الكرتونة فيها كام كيلو؟")
+		# when the item HAS that unit it is used, flagged
+		with_carton = {**butter, "uom_options": [*butter["uom_options"], {"uom": "Carton 10 Kg", "factor": 10.0}]}
+		out = a.postprocess(raw, ctx(purchase_items={"BUTTER": with_carton}))
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["uom"], ln["qty"], ln["stock_qty"], ln["confidence"]), ("Carton 10 Kg", 3.0, 30.0, "low"))
+		self.assertTrue(any("you said" in w for w in out["warnings"]))
+
+	def test_a_matching_unit_word_is_not_a_clash(self):
+		raw = purchase_raw(total_on_document=0, lines=[{"source_text": "5 كيلو زبدة", "item_code": "BUTTER", "qty": 5, "uom": "Kg", "rate": 0, "amount": 0, "confidence": "high"}])
+		self.assertEqual(a.postprocess(raw, ctx(purchase_items={"BUTTER": dict(BUTTER_INFO)}))["warnings"], [])
+		eggs = {"item_name": "Eggs", "stock_uom": "piece", "uoms": ["plate"], "uom_options": [{"uom": "plate", "factor": 30.0}]}
+		raw = purchase_raw(total_on_document=0, lines=[{"source_text": "كرتونة بيض", "item_code": "EGG", "qty": 2, "uom": "plate", "rate": 0, "amount": 0, "confidence": "high"}])
+		self.assertEqual(a.postprocess(raw, ctx(purchase_items={"EGG": eggs}))["warnings"], [])
+
+	def test_honest_say_keeps_decimals_and_catches_more_questions(self):
+		ask = "تمام، إنتاج 13.674 كيلو بسكويت، أأكدها؟"
+		self.assertEqual(a.honest_say(ask, ["w"], {"lines": []}), "تمام، إنتاج 13.674 كيلو بسكويت، " + a.NEEDS_REVIEW_AR)
+		self.assertEqual(a.honest_say("إنتاج 13.674 كيلو، أعملها؟", ["w"], {"lines": []}), "إنتاج 13.674 كيلو، " + a.NEEDS_REVIEW_AR)
+		for tail in ("أبعتها؟", "أسجلها؟", "تمام كده؟", "أكمل؟"):
+			self.assertEqual(a.honest_say("تمام، 3 لبن، " + tail, ["w"], {"lines": []}), "تمام، 3 لبن، " + a.NEEDS_REVIEW_AR, tail)
+
+	def test_goods_in_transit_is_not_the_finished_store(self):
+		self.assertIsNone(a._count_concept("Goods In Transit"))
+		self.assertEqual(a._count_concept("finished goods"), "finished")
+
+
+class V5ReviewConfirmTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def test_production_unknown_unit_stops_the_confirm(self):
+		doc = FakeDoc("production")
+		info = {"stock_uom": "Kg", "whole": False, "options": [{"uom": "Kg", "factor": 1.0}]}
+		draft = {"lines": [{"item_code": "SAVO", "bom_name": "B", "qty": 3, "uom": "كرتونة"}]}
+		with mock.patch.object(a.units, "item_units", return_value=info), self.assertRaises(Thrown):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): mock.Mock()})
+
+	def test_production_stores_stock_units_and_the_servers_bom(self):
+		doc = FakeDoc("production")
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		info = {"stock_uom": "Nos", "whole": True, "options": [{"uom": "Nos", "factor": 1.0}, {"uom": "Box", "factor": 12.0}]}
+		draft = {"lines": [{"item_code": "JAR", "bom_name": "BOM-OTHER", "qty": 3, "uom": "Box"}]}
+		got = {"bom": "BOM-JAR-001", "is_batch": False, "batch_stock_qty": 1.0}
+		with mock.patch.object(a.units, "item_units", return_value=info), mock.patch.object(a.units, "bom_batch", return_value=got):
+			self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		sent = fn.call_args.kwargs["lines"][0]
+		self.assertEqual((sent["item_qty"], sent["bom_name"]), (36.0, "BOM-JAR-001"))
+		self.assertEqual((draft["lines"][0]["uom"], draft["lines"][0]["qty"]), ("Nos", 36.0))

@@ -202,7 +202,7 @@ class GateTests(unittest.TestCase):
 
 	def test_pos_user_role_reads_stock_but_not_recipes(self):
 		got = self.tools(access(POS_USER))
-		self.assertEqual(got, ["find_items", "get_stock", "get_item_price", "get_low_stock", "calculate"])
+		self.assertEqual(got, ["find_items", "get_stock", "get_item_price", "get_low_stock", "convert_units", "calculate"])
 		self.assertEqual(ask.run_tool(access(POS_USER), "get_recipe", {"item_code": "TIRA-M"}), {"error": "not allowed"})
 
 	def test_plain_user_only_calculates(self):
@@ -1644,3 +1644,346 @@ class V4SummaryTests(unittest.TestCase):
 		for name in NEW_TOOLS:
 			self.assertIn(name, tools_sent)
 		self.assertEqual(client.calls[0]["tool_choice"], {"type": "auto"})
+
+
+# ── version 5 tools ─────────────────────────────────────────────────────────────────────────────
+
+V5_TOOLS = ("get_where_used", "convert_units")
+
+# Biscuit: a 13.674 Kg batch recipe (qty is per ONE run); Jar: 0.0646 Kg of biscuit per jar.
+V5_ITEMS = {
+	"BISC-MIX": {"name": "BISC-MIX", "item_name": "Butter Biscuit", "stock_uom": "Kg"},
+	"BUTTER": {"name": "BUTTER", "item_name": "Butter", "stock_uom": "Kg"},
+	"JAR-A": {"name": "JAR-A", "item_name": "Jar A", "stock_uom": "Nos"},
+	"JAR-B": {"name": "JAR-B", "item_name": "Jar B", "stock_uom": "Nos"},
+}
+V5_BOMS = {
+	"BISC-MIX": {"name": "BOM-BM", "quantity": 13.674, "uom": "Kg", "is_phantom": False},
+	"JAR-A": {"name": "BOM-JA", "quantity": 1.0, "uom": "Nos", "is_phantom": False},
+	"JAR-B": {"name": "BOM-JB", "quantity": 1.0, "uom": "Nos", "is_phantom": False},
+}
+
+
+def v5_line(parent, code, qty, idx=1):
+	return {
+		"parent": parent, "item_code": code, "item_name": V5_ITEMS[code]["item_name"], "qty": qty, "uom": "Kg",
+		"stock_qty": qty, "stock_uom": "Kg", "conversion_factor": 1, "idx": idx,
+	}
+
+
+V5_LINES = [
+	v5_line("BOM-BM", "BUTTER", 4.5),
+	v5_line("BOM-JA", "BISC-MIX", 0.05),
+	v5_line("BOM-JB", "BISC-MIX", 0.1),
+]
+
+
+def fake_units(factors=None, whole=(), bom=None):
+	"""A stand-in for assistant_units: ``factors`` = {(item, spoken lower): (uom, factor)}."""
+	factors = factors or {}
+	units = mock.Mock()
+
+	def resolve(code, spoken):
+		if not spoken:
+			return {"uom": ITEM_STOCK.get(code, "Kg"), "factor": 1.0, "how": "exact"}
+		hit = factors.get((code, str(spoken).lower()))
+		return {"uom": hit[0], "factor": hit[1], "how": hit[2] if len(hit) > 2 else "item"} if hit else None
+
+	units.resolve_uom.side_effect = resolve
+	units.is_whole.side_effect = lambda u: str(u).lower() in {w.lower() for w in whole}
+	units.bom_batch.side_effect = lambda code: bom(code) if bom else None
+	return units
+
+
+ITEM_STOCK = {"BUTTER": "Kg", "BISC-MIX": "Kg", "JAR-A": "Nos"}
+
+
+def patch_v5(units=None):
+	def default_boms(codes):
+		return {c: V5_BOMS[c] for c in codes if c in V5_BOMS}
+
+	def items(codes):
+		return {c: V5_ITEMS[c] for c in codes if c in V5_ITEMS}
+
+	def parents_using(code):
+		out = []
+		for ln in V5_LINES:
+			if ln["item_code"] == code:
+				bom = next(b for b in V5_BOMS.values() if b["name"] == ln["parent"])
+				item = next(k for k, b in V5_BOMS.items() if b is bom)
+				out.append({**ln, "bom": bom["name"], "parent_item": item, "bom_quantity": bom["quantity"], "bom_uom": bom["uom"]})
+		return out
+
+	patches = [
+		mock.patch.object(ask, "_db_default_boms", side_effect=default_boms),
+		mock.patch.object(ask, "_db_bom_lines", side_effect=lambda names: [x for x in V5_LINES if x["parent"] in names]),
+		mock.patch.object(ask, "_db_items_by_codes", side_effect=items),
+		mock.patch.object(ask, "_db_parents_using", side_effect=parents_using),
+		mock.patch.object(ask, "_units", return_value=units or fake_units()),
+	]
+	return patches
+
+
+class V5Base(unittest.TestCase):
+	units = None
+
+	def setUp(self):
+		self.patches = patch_v5(self.units)
+		for p in self.patches:
+			p.start()
+		self.addCleanup(lambda: [p.stop() for p in self.patches])
+		self.a = access(MANAGER)
+
+
+class V5RecipeBatchTests(V5Base):
+	def test_batches_multiply_the_yield(self):
+		res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 2, "explode": False})
+		self.assertAlmostEqual(res["for_qty"], 27.348, places=6)
+		self.assertEqual(res["batches"], 2.0)
+		self.assertEqual(res["bom_yield"], 13.674)
+		self.assertEqual(res["bom_uom"], "Kg")
+		self.assertTrue(res["is_batch"])
+		self.assertAlmostEqual(res["lines"][0]["qty"], 9.0, places=6)
+
+	def test_one_batch_default_matches_bom_lines(self):
+		res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 1})
+		self.assertAlmostEqual(res["lines"][0]["qty"], 4.5, places=6)
+		self.assertAlmostEqual(res["leaves"][0]["qty"], 4.5, places=6)
+
+	def test_qty_derives_batches(self):
+		res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "qty": 6.837})
+		self.assertAlmostEqual(res["batches"], 0.5, places=6)
+		self.assertAlmostEqual(res["lines"][0]["qty"], 2.25, places=6)
+
+	def test_batches_wins_over_qty(self):
+		res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 1, "qty": 99, "explode": False})
+		self.assertAlmostEqual(res["for_qty"], 13.674, places=6)
+
+	def test_jar_is_not_a_batch(self):
+		res = ask.tool_get_recipe(self.a, {"item_code": "JAR-A", "qty": 10, "explode": False})
+		self.assertFalse(res["is_batch"])
+		self.assertEqual(res["batches"], 10.0)
+		self.assertAlmostEqual(res["lines"][0]["qty"], 0.5, places=6)
+
+	def test_bad_batches(self):
+		self.assertIn("error", ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": -2}))
+		# 0 / null mean "not given": the recipe of one unit, not an error
+		self.assertNotIn("error", ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 0, "qty": 1}))
+		self.assertNotIn("error", ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": None, "qty": 1}))
+		self.assertIn("error", ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 10**9}))
+
+	def test_bom_uom_differs_from_stock_uom_uses_converted_yield(self):
+		units = fake_units(bom=lambda c: {"bom_uom": "Gram", "stock_uom": "Kg", "batch_stock_qty": 2.0, "batch_qty": 2000})
+		with mock.patch.object(ask, "_units", return_value=units):
+			res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 3, "explode": False})
+		self.assertAlmostEqual(res["for_qty"], 6.0, places=6)
+		self.assertEqual(res["yield_in_stock_uom"], 2.0)
+
+	def test_units_service_failure_falls_back_to_raw_yield(self):
+		units = fake_units()
+		units.bom_batch.side_effect = RuntimeError("down")
+		with mock.patch.object(ask, "_units", return_value=units), mock.patch.object(ask, "_log"):
+			res = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 2, "explode": False})
+		self.assertAlmostEqual(res["for_qty"], 27.348, places=6)
+
+	def test_butter_for_two_batches_and_how_many_batches_butter_covers(self):
+		two = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 2})
+		butter = next(x["qty"] for x in two["leaves"] if x["item_code"] == "BUTTER")
+		self.assertAlmostEqual(butter, 9.0, places=6)
+		one = ask.tool_get_recipe(self.a, {"item_code": "BISC-MIX", "batches": 1})
+		per_batch = next(x["qty"] for x in one["leaves"] if x["item_code"] == "BUTTER")
+		self.assertEqual(ask.calculate(f"floor(20 / {per_batch})")["result"], 4)
+
+	def test_schema_offers_batches(self):
+		self.assertIn("batches", ask.TOOL_DEFS["get_recipe"]["input_schema"]["properties"])
+
+	def test_find_items_shows_the_yield(self):
+		with mock.patch.object(ask, "_db_aliases", return_value=[]), mock.patch.object(
+			ask, "_db_items_like", return_value=[V5_ITEMS["BISC-MIX"], V5_ITEMS["BUTTER"]]
+		):
+			res = ask.tool_find_items(self.a, {"query": "biscuit"})
+		by = {i["code"]: i for i in res["items"]}
+		self.assertEqual(by["BISC-MIX"]["bom_yield"], 13.674)
+		self.assertEqual(by["BISC-MIX"]["bom_uom"], "Kg")
+		self.assertNotIn("bom_yield", by["BUTTER"])
+
+
+class V5WhereUsedTests(V5Base):
+	def test_mix_per_jar_and_jars_per_batch(self):
+		res = ask.tool_get_where_used(self.a, {"item_code": "BISC-MIX"})
+		by = {r["parent_code"]: r for r in res["used_in"]}
+		self.assertEqual(res["total"], 2)
+		self.assertFalse(res["truncated"])
+		self.assertEqual(res["batch_yield"], 13.674)
+		self.assertAlmostEqual(by["JAR-A"]["qty_per_unit"], 0.05, places=6)
+		self.assertAlmostEqual(by["JAR-A"]["parents_per_batch"], 273.48, places=4)
+		self.assertAlmostEqual(by["JAR-B"]["parents_per_batch"], 136.74, places=4)
+		self.assertEqual(by["JAR-A"]["parent_uom"], "Nos")
+
+	def test_ingredient_without_own_recipe_has_no_batch_figures(self):
+		res = ask.tool_get_where_used(self.a, {"item_code": "BUTTER"})
+		self.assertEqual(res["used_in"][0]["parent_code"], "BISC-MIX")
+		self.assertNotIn("parents_per_batch", res["used_in"][0])
+		self.assertNotIn("batch_yield", res)
+
+	def test_parent_run_qty_is_divided_by_parent_yield(self):
+		# the biscuit BOM makes 13.674 Kg from 4.5 Kg butter: 0.329 Kg butter per Kg of biscuit
+		res = ask.tool_get_where_used(self.a, {"item_code": "BUTTER"})
+		self.assertAlmostEqual(res["used_in"][0]["qty_per_unit"], 4.5 / 13.674, places=5)
+		self.assertEqual(res["used_in"][0]["qty_per_run"], 4.5)
+
+	def test_rows_are_capped_with_total(self):
+		many = [
+			{"parent": "BOM-X", "parent_item": f"J{i}", "qty": 1, "uom": "Kg", "stock_qty": 1, "stock_uom": "Kg",
+			 "conversion_factor": 1, "bom": "BOM-X", "bom_quantity": 1, "bom_uom": "Nos"}
+			for i in range(ask.MAX_ROWS + 6)
+		]
+		items = {f"J{i}": {"name": f"J{i}", "item_name": f"Jar {i}", "stock_uom": "Nos"} for i in range(len(many))}
+		items["BUTTER"] = V5_ITEMS["BUTTER"]
+		with mock.patch.object(ask, "_db_parents_using", return_value=many), mock.patch.object(
+			ask, "_db_items_by_codes", side_effect=lambda codes: {c: items[c] for c in codes if c in items}
+		):
+			res = ask.tool_get_where_used(self.a, {"item_code": "BUTTER"})
+		self.assertEqual(len(res["used_in"]), ask.MAX_ROWS)
+		self.assertEqual(res["total"], ask.MAX_ROWS + 6)
+		self.assertTrue(res["truncated"])
+		self.assertLess(len(ask.cap_result(res)), ask.TOOL_RESULT_CHARS + 1)
+
+	def test_errors(self):
+		self.assertIn("error", ask.tool_get_where_used(self.a, {}))
+		self.assertEqual(ask.tool_get_where_used(self.a, {"item_code": "NOPE"})["error"], "item not found")
+
+	def test_nothing_uses_it(self):
+		with mock.patch.object(ask, "_db_parents_using", return_value=[]):
+			res = ask.tool_get_where_used(self.a, {"item_code": "JAR-A"})
+		self.assertEqual(res["used_in"], [])
+		self.assertEqual(res["total"], 0)
+
+	def test_gate_is_the_recipe_gate(self):
+		for roles, ok in ((MANAGER, True), (FLOOR, True), (PURCHASER, True), (LINE, False), (POS_USER, False), (NOBODY, False)):
+			self.assertEqual(access(roles, profiles={"D": "D"}).allows("get_where_used"), ok, roles)
+		with mock.patch.dict(ask.TOOL_FUNCS, {"get_where_used": mock.Mock(side_effect=AssertionError("ran"))}):
+			self.assertEqual(ask.run_tool(access(NOBODY), "get_where_used", {"item_code": "X"}), {"error": "not allowed"})
+
+
+class V5ConvertTests(V5Base):
+	units = fake_units(
+		{
+			("BUTTER", "carton"): ("Carton 10 Kg", 10.0, "item"),
+			("BUTTER", "gram"): ("Gram", 0.001, "global"),
+			("BUTTER", "kg"): ("Kg", 1.0, "exact"),
+			("JAR-A", "box"): ("Box", 12.0, "item"),
+			("JAR-A", "nos"): ("Nos", 1.0, "exact"),
+		},
+		whole=("Nos", "Box"),
+	)
+
+	def conv(self, code, qty, f, t):
+		return ask.tool_convert_units(self.a, {"item_code": code, "qty": qty, "from_uom": f, "to_uom": t})
+
+	def test_carton_to_kg(self):
+		res = self.conv("BUTTER", 3, "carton", "kg")
+		self.assertEqual(res["result"], 30.0)
+		self.assertEqual(res["stock_qty"], 30.0)
+		self.assertEqual(res["from_uom"], "Carton 10 Kg")
+		self.assertEqual(res["stock_uom"], "Kg")
+
+	def test_kg_to_carton_both_directions(self):
+		self.assertEqual(self.conv("BUTTER", 25, "kg", "carton")["result"], 2.5)
+
+	def test_gram_to_kg_flags_a_global_match(self):
+		res = self.conv("BUTTER", 500, "gram", "kg")
+		self.assertEqual(res["result"], 0.5)
+		self.assertIn("note", res)
+
+	def test_whole_unit_gets_rounding_hints(self):
+		res = self.conv("JAR-A", 30, "nos", "box")
+		self.assertEqual(res["result"], 2.5)
+		self.assertEqual((res["rounded_up"], res["rounded_down"]), (3, 2))
+
+	def test_unknown_unit_is_an_error_with_a_hint(self):
+		res = self.conv("BUTTER", 3, "شيكارة", "kg")
+		self.assertIn("not set up", res["error"])
+		self.assertIn("hint", res)
+		self.assertNotIn("result", res)
+		self.assertIn("not set up", self.conv("BUTTER", 3, "kg", "bag")["error"])
+
+	def test_validation(self):
+		self.assertIn("error", ask.tool_convert_units(self.a, {"qty": 1, "from_uom": "kg", "to_uom": "gram"}))
+		self.assertIn("error", ask.tool_convert_units(self.a, {"item_code": "BUTTER", "from_uom": "kg", "to_uom": "gram"}))
+		self.assertEqual(self.conv("NOPE", 1, "kg", "gram")["error"], "item not found")
+		self.assertIn("error", self.conv("BUTTER", -1, "kg", "gram"))
+
+	def test_gate_follows_stock_and_never_runs_blocked(self):
+		self.assertTrue(access(POS_USER).allows("convert_units"))
+		self.assertTrue(access(FLOOR).allows("convert_units"))
+		self.assertFalse(access(NOBODY).allows("convert_units"))
+		with mock.patch.dict(ask.TOOL_FUNCS, {"convert_units": mock.Mock(side_effect=AssertionError("ran"))}):
+			self.assertEqual(ask.run_tool(access(NOBODY), "convert_units", {"item_code": "X"}), {"error": "not allowed"})
+
+
+class V5StockUomTests(V5Base):
+	units = V5ConvertTests.units
+
+	def stock(self, **args):
+		rows = [{"warehouse": "A", "actual_qty": 25.0}, {"warehouse": "B", "actual_qty": 5.0}]
+		with mock.patch.object(ask, "_db_bins", return_value=rows):
+			return ask.tool_get_stock(self.a, {"item_code": "BUTTER", **args})
+
+	def test_qty_in_uom(self):
+		res = self.stock(uom="carton")
+		self.assertEqual(res["total"], 30.0)
+		self.assertEqual(res["qty_in_uom"], 3.0)
+		self.assertEqual(res["in_uom"], {"uom": "Carton 10 Kg", "factor": 10.0})
+		self.assertEqual(res["rows"][0]["qty_in_uom"], 2.5)
+
+	def test_unknown_uom_keeps_stock_answer(self):
+		res = self.stock(uom="bag")
+		self.assertIn("uom_error", res)
+		self.assertEqual(res["total"], 30.0)
+		self.assertNotIn("qty_in_uom", res)
+
+	def test_without_uom_nothing_changes(self):
+		res = self.stock()
+		self.assertNotIn("in_uom", res)
+		self.assertNotIn("uom_error", res)
+
+
+class V5WiringTests(unittest.TestCase):
+	def test_every_new_tool_is_wired(self):
+		for name in V5_TOOLS:
+			self.assertIn(name, ask.TOOL_NAMES)
+			self.assertEqual(ask.TOOL_DEFS[name]["input_schema"]["type"], "object")
+		self.assertEqual(set(ask.TOOL_FUNCS), set(ask.TOOL_NAMES))
+		self.assertEqual(set(ask.TOOL_DEFS), set(ask.TOOL_NAMES))
+		self.assertEqual(ask.TOOL_NAMES[-1], "calculate")
+
+	def test_manager_gets_them(self):
+		for name in V5_TOOLS:
+			self.assertTrue(access(MANAGER).allows(name))
+
+	def test_prompt_teaches_batches_and_lists_tools(self):
+		text = ask._system_prompt(access(MANAGER), list(ask.TOOL_NAMES), "ar")
+		for name in V5_TOOLS:
+			self.assertIn(name, text)
+		self.assertIn("ONE batch", text)
+		self.assertIn("batches", text)
+		self.assertIn("تكفي كام ضربة بسكويت", text)
+		self.assertIn("الضربة بتطلع كام برطمان", text)
+		self.assertNotIn("A recipe quantity is per ONE finished unit", text)
+
+	def test_summaries(self):
+		self.assertTrue(ask.summarize_call("get_where_used", {}, {"item_name": "Mix", "total": 2}))
+		text = ask.summarize_call("convert_units", {}, {"qty": 3, "from_uom": "carton", "result": 30, "to_uom": "Kg"})
+		self.assertIn("30", text)
+		self.assertNotIn("\n", text)
+		self.assertEqual(ask.summarize_call("convert_units", {}, {"error": "x"}), "convert_units: x")
+		self.assertIn("ضربة", ask.summarize_call("get_recipe", {}, {"item_name": "B", "for_qty": 27.348, "batches": 2, "lines": []}))
+
+	def test_new_tools_offered_to_the_model(self):
+		client = FakeClient([response([text_block(FINAL)])])
+		with fake_anthropic(client):
+			ask._run_loop("k", "m", access(MANAGER), list(ask.TOOL_NAMES), "الضربة بتطلع كام", "ar", None)
+		sent = [t["name"] for t in client.calls[0]["tools"]]
+		for name in V5_TOOLS:
+			self.assertIn(name, sent)
