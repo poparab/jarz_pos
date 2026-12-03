@@ -575,7 +575,8 @@ def production_when(value: Any, today_: str) -> str | None:
 	if not when:
 		return None
 	day, time_ = when.split(" ", 1)
-	if time_ == "00:00:00":
+	said_a_time = bool(re.search(r"\d{1,2}:\d{2}", to_western_digits(value)))
+	if not said_a_time or time_ == "00:00:00":
 		return None if day >= today_ else f"{day} 12:00:00"
 	return when
 

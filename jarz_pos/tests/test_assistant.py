@@ -296,6 +296,9 @@ class PostprocessTest(unittest.TestCase):
 		# Staging 2026-12-03: "عملنا 40 برطمان مانجو" came back as today 00:00:00.
 		self.assertIsNone(a.production_when("2026-12-03 00:00:00", "2026-12-03"))
 		self.assertIsNone(a.production_when("", "2026-12-03"))
+		# Staging, same day: a bare date came back too.
+		self.assertIsNone(a.production_when("2026-12-03", "2026-12-03"))
+		self.assertEqual(a.production_when("2026-12-01", "2026-12-03"), "2026-12-01 12:00:00")
 		self.assertEqual(a.production_when("2026-12-02T00:00", "2026-12-03"), "2026-12-02 12:00:00")
 		self.assertEqual(a.production_when("2026-12-03 09:30", "2026-12-03"), "2026-12-03 09:30:00")
 
