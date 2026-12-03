@@ -2510,6 +2510,14 @@ def confirm_online_payment(
 
 	if current_status == "Awaiting Payment":
 		intended_label = method_label
+		# The receipt a manager is confirming wins here too, when it names an
+		# online method. Production 2026-12-01, order 22864: the InstaPay
+		# screenshot was uploaded at 15:18, the order was switched to Wallet at
+		# 16:07, and the receipt that carried the proof could never be confirmed
+		# again ("method does not match"). The screenshot is what the manager
+		# checked; the invoice is relabelled to match further down.
+		if proof_method and _is_online_collection_method(_normalize_collection_method(proof_method)):
+			intended_label = proof_method
 	else:
 		if not proof_method:
 			frappe.throw(
@@ -2589,6 +2597,11 @@ def confirm_online_payment(
 	):
 		confirmed_fields["custom_payment_method"] = normalized_method
 	update_submitted_sales_invoice_fields(inv, confirmed_fields)
+	# Any other still-pending receipt on this order is superseded by the one
+	# just confirmed (22864 also carried an empty Wallet receipt): retire it so
+	# it stops being listed as a payment still waiting for a manager. The
+	# confirmed row is spared by the helper itself.
+	retire_pending_payment_receipts(inv.name)
 
 	payload = {
 		"success": True,

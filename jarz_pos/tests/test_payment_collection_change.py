@@ -1494,6 +1494,48 @@ class TestConfirmOnlinePaymentFromTheReceipt(unittest.TestCase):
 		fields = module.update_submitted_sales_invoice_fields.call_args[0][1]
 		self.assertNotIn("custom_payment_method", fields)
 
+	def test_an_awaiting_order_switched_after_the_proof_follows_the_receipt(self):
+		"""Production 2026-12-01, order 22864 (ACC-SINV-2026-20300).
+
+		The InstaPay screenshot was uploaded, then the order was switched to
+		Wallet. Confirming the receipt that carries the proof threw "method does
+		not match" forever; the manager saw only "an error occurred".
+		"""
+		invoice = _FakeInvoice(
+			custom_payment_method="Mobile Wallet",
+			custom_payment_confirmation_status="Awaiting Payment",
+			outstanding_amount=210.0,
+			grand_total=210.0,
+		)
+		module, _ = self._module(invoice, outstanding=210.0, receipt_method="InstaPay")
+		module.retire_pending_payment_receipts = MagicMock(return_value=["PPR-WALLET"])
+
+		result = module.confirm_online_payment("INV-CHANGE-001", "Nasr city", receipt_name="PPR-1")
+
+		self.assertEqual(result["payment_entry"], "ACC-PAY-NEW")
+		self.assertEqual(result["method"], "Instapay")
+		self.assertEqual(
+			module.ensure_uploaded_payment_receipt.call_args.kwargs["payment_method"], "InstaPay"
+		)
+		self.assertEqual(module._get_online_collection_account.call_args[0][0], "Instapay")
+		fields = module.update_submitted_sales_invoice_fields.call_args[0][1]
+		self.assertEqual(fields["custom_payment_method"], "Instapay")
+		# The empty Wallet receipt filed after the switch is retired.
+		module.retire_pending_payment_receipts.assert_called_once_with("INV-CHANGE-001")
+
+	def test_an_awaiting_order_with_no_receipt_named_keeps_its_method(self):
+		invoice = _FakeInvoice(
+			custom_payment_method="Mobile Wallet",
+			custom_payment_confirmation_status="Awaiting Payment",
+			outstanding_amount=480.0,
+			grand_total=480.0,
+		)
+		module, _ = self._module(invoice, receipt_method=None)
+
+		result = module.confirm_online_payment("INV-CHANGE-001", "Dokki")
+
+		self.assertEqual(result["method"], "Mobile Wallet")
+
 	def test_refuses_a_non_awaiting_order_with_no_receipt(self):
 		invoice = _FakeInvoice(custom_payment_method="Cash", custom_payment_confirmation_status="")
 		module, _ = self._module(invoice)
