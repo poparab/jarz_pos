@@ -26,6 +26,7 @@
   "openai_api_key",
   "gemini_api_key",
   "transcription_model",
+  "assistant_whatsapp_enabled",
   "sec_meta",
   "graph_api_version",
   "meta_app_secret",
@@ -182,6 +183,13 @@
    "description": "Leave empty for the provider's default: gpt-4o-transcribe (OpenAI) / gemini-4-hydrogen (Gemini). Gemini falls back to gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-transcribe, gemini-3.5-flash-lite when this model fails."
   },
   {
+   "fieldname": "assistant_whatsapp_enabled",
+   "fieldtype": "Check",
+   "label": "Staff AI Assistant on WhatsApp",
+   "default": "0",
+   "description": "When a staff member's own phone (an Active Employee with that Cell Number and an enabled User who can use the assistant) sends a text or voice note to this WhatsApp number, the AI assistant drafts it and replies with a short summary and a link to confirm in the app. That message never becomes a customer chat. Needs a Gemini key for voice notes. Off by default."
+  },
+  {
    "fieldname": "sec_meta",
    "fieldtype": "Section Break",
    "label": "Meta (WhatsApp / Instagram / Messenger)"
@@ -239,7 +247,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-21 12:00:00.000000",
+ "modified": "2026-12-03 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Chat Settings",

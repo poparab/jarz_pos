@@ -1996,6 +1996,8 @@ def process_webhook(payload: Any = None) -> dict[str, Any]:
 					# 2593109: the owner chose "Don't share chats" on the phone.
 					_note_history_progress(f"error {event.get('error')}")
 					cc.safe_log_error("chat: WhatsApp history sync refused", str(event.get("error") or ""))
+				elif kind == "message" and _staff_assistant_claims(event):
+					continue  # a staff phone talking to the AI assistant: not a customer chat
 				else:
 					action = _persist_message(event, settings, tz)
 					if action:
@@ -2022,6 +2024,17 @@ def process_webhook(payload: Any = None) -> dict[str, Any]:
 			pass
 		cc.safe_log_error("chat: process_webhook failed")
 	return result
+
+
+def _staff_assistant_claims(event: dict[str, Any]) -> bool:
+	"""True when the staff AI assistant (WhatsApp) took this message. Any failure -> customer flow."""
+	try:
+		from jarz_pos.services import assistant_whatsapp
+
+		return bool(assistant_whatsapp.handle_inbound(event))
+	except Exception:
+		cc.safe_log_error("assistant whatsapp: hook failed")
+		return False
 
 
 def _note_history_progress(text: Any) -> None:

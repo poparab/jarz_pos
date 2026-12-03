@@ -20,16 +20,21 @@ def bootstrap() -> dict[str, Any]:
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def search_items(query: str = "", kind: str = "", limit: int = 20) -> dict[str, Any]:
-	"""Items a card's picker may offer for ``kind``, matched on code or name."""
-	return svc.search_items(frappe.session.user, query=query, kind=kind, limit=limit)
+def search_items(query: str = "", kind: str = "", limit: int = 20, pos_profile: str = "") -> dict[str, Any]:
+	"""Items a card's picker may offer for ``kind``, matched on code or name.
+
+	``sales_order`` items carry their ``rate`` on the selling price list of ``pos_profile``.
+	"""
+	return svc.search_items(
+		frappe.session.user, query=query, kind=kind, limit=limit, pos_profile=pos_profile
+	)
 
 
 @frappe.whitelist(methods=["GET", "POST"])
 def search_refs(kind: str = "", query: str = "", limit: int = 20) -> dict[str, Any]:
 	"""Pickers for the Release 2 cards: ``{"results": [{"value", "label", "sub"}]}``.
 
-	``kind``: recurring, employee, party, user, invoice, label or shift_type.
+	``kind``: recurring, employee, party, user, invoice, label, shift_type or customer.
 	"""
 	return svc.search_refs(frappe.session.user, kind=kind, query=query, limit=limit)
 
@@ -43,10 +48,12 @@ def interpret(
 	image_mime: str | None = None,
 	kind: str | None = None,
 	pos_profile: str | None = None,
+	follow_up_of: str | None = None,
 ) -> dict[str, Any]:
 	"""Turn a voice note / photo / text into drafts (base64 media, JSON body).
 
 	The first action fills the v1 fields; further actions of the same note are in ``more``.
+	``follow_up_of`` (an open draft of yours) revises THAT request: the answer to its ``ask_back`` or a voice edit.
 	"""
 	return svc.interpret(
 		frappe.session.user,
@@ -57,7 +64,20 @@ def interpret(
 		image_mime=image_mime,
 		kind=kind,
 		pos_profile=pos_profile,
+		follow_up_of=follow_up_of,
 	)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_request(request: str) -> dict[str, Any]:
+	"""One of your requests in the shape ``interpret`` returns (the WhatsApp deep link opens it)."""
+	return svc.get_request(frappe.session.user, request)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def briefing() -> dict[str, Any]:
+	"""The morning briefing: ``assistant_ask.briefing`` for the logged-in user."""
+	return svc.run_briefing(frappe.session.user)
 
 
 @frappe.whitelist(methods=["POST"])

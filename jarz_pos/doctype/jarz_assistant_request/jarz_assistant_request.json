@@ -18,8 +18,10 @@
   "answer",
   "draft_json",
   "final_json",
+  "view_json",
   "result_doctype",
   "result_name",
+  "undone_by",
   "error",
   "model",
   "transcription_model",
@@ -46,7 +48,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Kind",
-   "options": "purchase_invoice\nexpense\nproduction\ninventory_count\npurchase_request\nsupplier_payment\nstock_transfer\nmonthly_payment\njourney_note\nnew_lead\ntask\norder_note\nlabel_order\nroster_change\nstock_question\nbusiness_question\nunsupported"
+   "options": "purchase_invoice\nexpense\nproduction\ninventory_count\npurchase_request\nsupplier_payment\nstock_transfer\nmonthly_payment\njourney_note\nnew_lead\ntask\norder_note\nlabel_order\nroster_change\napproval\nundo\ndelivery\nsales_order\nstock_question\nbusiness_question\nask\nunsupported"
   },
   {
    "description": "Name of the first request of the same voice note / text (all actions of one note share it).",
@@ -147,11 +149,27 @@
    "fieldname": "output_tokens",
    "fieldtype": "Int",
    "label": "Output Tokens"
+  },
+  {
+   "description": "Set on the ORIGINAL request when an undo request took it back.",
+   "fieldname": "undone_by",
+   "fieldtype": "Link",
+   "label": "Undone By",
+   "options": "Jarz Assistant Request",
+   "read_only": 1
+  },
+  {
+   "fieldname": "view_json",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "View JSON",
+   "read_only": 1,
+   "description": "Warnings, say, ask_back, tools and the raw model action, for get_request and follow-ups."
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-03 22:00:00.000000",
+ "modified": "2026-12-03 23:30:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Assistant Request",

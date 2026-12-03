@@ -2282,14 +2282,14 @@ class ReleaseTwoPostprocessTest(unittest.TestCase):
 class ReleaseTwoActionsTest(unittest.TestCase):
 	def test_several_actions_each_validated_in_order(self):
 		raw = model(
-			action("production", say="a"),
-			action("stock_transfer", say="b"),
+			action("task", say="a", title="Call Ahmed", date="2026-12-04"),
+			action("order_note", say="b", ref_text="16826", body="n"),
 			action("task", say="c", title="Call Milkana", date="2026-12-04"),
 		)
 		outs = a.postprocess_all(raw, r2ctx())
-		self.assertEqual([o["kind"] for o in outs], ["production", "stock_transfer", "task"])
+		self.assertEqual([o["kind"] for o in outs], ["task", "order_note", "task"])
 		self.assertEqual([o["say"] for o in outs], ["a", "b", "c"])
-		self.assertEqual(a.postprocess(raw, r2ctx())["kind"], "production")
+		self.assertEqual(a.postprocess(raw, r2ctx())["kind"], "task")
 
 	def test_at_most_five_actions_and_a_warning(self):
 		outs = a.postprocess_all(model(*[action("task", title=f"t{i}") for i in range(7)]), r2ctx())
@@ -2678,7 +2678,10 @@ class ReleaseTwoConfirmTest(unittest.TestCase):
 		fn.assert_not_called()
 
 	def test_only_production_and_order_note_commit_inside_their_target(self):
-		self.assertEqual(a.COMMITTING_KINDS, frozenset({"production", "order_note"}))
+		# Version 3 adds approval (receipt confirm commits), undo (cancel_invoice commits), sales_order.
+		self.assertEqual(
+			a.COMMITTING_KINDS, frozenset({"production", "order_note", "approval", "undo", "sales_order"})
+		)
 
 	def test_other_new_kinds_are_not_marked_posting(self):
 		doc = FakeDoc("task")
@@ -2966,3 +2969,1080 @@ class ReviewFixesTest(ReleaseTwoConfirmTest):
 		doc = FakeDoc("roster_change", status="Confirmed")
 		doc.result_doctype = "Shift Assignment"
 		self.assertNotIn("None", a._stored_result(doc)["message"])
+
+
+# ── Version 3: ask, approval, undo, delivery, sales_order, weekly roster, ask-back, follow-ups ──────
+
+V3_KINDS = ("ask", "approval", "undo", "delivery", "sales_order")
+PENDING = {
+	"expense": [
+		{"name": "EXP-1", "label": "Rent · Dokki", "amount": 500.0, "who": "Ahmed Ali", "date": "2026-12-02"},
+		{"name": "EXP-2", "label": "Ads", "amount": 900.0, "who": "Mona", "date": "2026-12-03"},
+	],
+	"receipt": [{"name": "REC-1", "label": "16826 · Fatma · Instapay", "amount": 410.0, "who": "Dokki", "date": "2026-12-03"}],
+	"handover": [],
+	"purchase_request": [],
+}
+RECENT = [
+	{"name": "AST-2026-00050", "kind": "production", "result_doctype": "Work Order", "result_name": "WO-1",
+	 "label": "Mango mix", "when": "2026-12-03 10:00", "undone_by": None},
+	{"name": "AST-2026-00049", "kind": "sales_order", "result_doctype": "Sales Invoice", "result_name": "ACC-SINV-2026-17001",
+	 "label": "Mona Adel · 410", "when": "2026-12-03 09:00", "undone_by": None},
+	{"name": "AST-2026-00048", "kind": "expense", "result_doctype": "Jarz Expense Request", "result_name": "EXP-9",
+	 "label": "250", "when": "2026-12-02 09:00", "undone_by": "AST-2026-00060"},
+]
+
+
+def v3ctx(**over):
+	base = r2ctx()
+	base.update(
+		{
+			"input_text": "ايه الخامات لـ 50 تيراميسو",
+			"ask": lambda q: {
+				"answer": "محتاج 5 كيلو جبنة",
+				"say": "5 كيلو جبنة",
+				"rows": [{"label": "جبنة", "value": 5}],
+				"tools": [{"name": "get_recipe", "summary": "tiramisu x50"}],
+				"input_tokens": 10,
+				"output_tokens": 4,
+			},
+			"approval_queues": ["expense", "receipt", "handover", "purchase_request"],
+			"approval_items": PENDING,
+			"recent_confirmed": RECENT,
+			"undo_plan": lambda e: {"undo": "cancel_invoice", "effect": "will cancel", "needs_reason": True, "name": e["result_name"]},
+			"courier_run": lambda: [
+				{"name": "ACC-SINV-2026-16826", "number": "16826", "woo_order_id": None, "customer_name": "Fatma", "outstanding": 450.0},
+				{"name": "ACC-SINV-2026-16900", "number": "16900", "woo_order_id": None, "customer_name": "Ali", "outstanding": 0.0},
+			],
+			"sell_profiles": ["Nasr City"],
+			"sales_items": {
+				"TIRA-M": {"item_name": "Tiramisu Medium", "stock_uom": "Nos", "rate": 100.0},
+				"LOTUS-L": {"item_name": "Lotus Large", "stock_uom": "Nos", "rate": 150.0},
+			},
+			"item_rates": lambda profile, codes, customer=None: {"TIRA-M": 100.0, "LOTUS-L": 150.0},
+			"find_customers": lambda text: {
+				"منى": [{"name": "CUST-1", "label": "Mona Adel", "mobile": "01001234567"}],
+				"عادل": [
+					{"name": "CUST-1", "label": "Mona Adel", "mobile": ""},
+					{"name": "CUST-2", "label": "Adel Samir", "mobile": ""},
+				],
+			}.get(text, []),
+			"customer_address": lambda c: {"name": "ADDR-1", "label": "5 Tahrir St"} if c == "CUST-1" else None,
+			"weekly_preview": lambda payload: {
+				"weekday": "Friday", "start": "2026-12-04", "through": "2026-12-25", "rota_from": "2026-12-26",
+				"change_count": 4, "dates": ["2026-12-04"], "kept_count": 1, "warnings": ["one day kept"],
+			},
+		}
+	)
+	base.update(over)
+	return base
+
+
+class V3SchemaTest(unittest.TestCase):
+	def test_header_keeps_it_flat_and_small(self):
+		header = a.ASSISTANT_SCHEMA["properties"]["actions"]["items"]["properties"]["header"]["properties"]
+		self.assertEqual(header["ask_back"], {"type": "string"})
+		self.assertEqual(header["repeat_weekly"], {"type": "boolean"})
+		self.assertLessEqual(len(header), 45)
+		self.assertNotIn("anyOf", str(a.ASSISTANT_SCHEMA))
+
+	def test_kinds_are_in_enum_db_and_the_request_has_undone_by(self):
+		import json
+		import os
+
+		path = os.path.join(os.path.dirname(__file__), "..", "doctype", "jarz_assistant_request", "jarz_assistant_request.json")
+		with open(path, encoding="utf-8") as fh:
+			fields = {f["fieldname"]: f for f in json.load(fh)["fields"]}
+		self.assertEqual(fields["undone_by"]["options"], "Jarz Assistant Request")
+		for kind in V3_KINDS:
+			self.assertIn(kind, fields["kind"]["options"].split("\n"))
+			self.assertIn(kind, a.SYSTEM_PROMPT)
+		self.assertIn("ask", a.QUESTION_KINDS)
+		self.assertTrue({"approval", "undo", "sales_order"} <= a.COMMITTING_KINDS)
+		self.assertNotIn("delivery", a.COMMITTING_KINDS)
+
+	def test_unflatten_new_kinds(self):
+		def sec(kind, **h):
+			return a.unflatten(action(kind, **h))[kind]
+
+		self.assertEqual(sec("ask", body="كام جبنة؟"), {"question": "كام جبنة؟"})
+		ap = sec("approval", target="reject", ref="expense", ref_text="أحمد", item_codes=["EXP-1"], amount=500, body="no")
+		self.assertEqual((ap["action"], ap["queue"], ap["item_codes"], ap["amount"], ap["reason"]), ("reject", "expense", ["EXP-1"], 500, "no"))
+		self.assertEqual(sec("undo", ref="AST-1", body="r")["reason"], "r")
+		d = sec("delivery", ref_text="16826", amount=450, ref2_text="Fatma")
+		self.assertEqual((d["ref_text"], d["amount"], d["recipient"]), ("16826", 450, "Fatma"))
+		so = sec("sales_order", ref_text="منى", warehouse="Nasr City", target="pickup", payment_option="instapay", remarks="n")
+		self.assertEqual((so["pickup"], so["pos_profile"], so["notes"]), (True, "Nasr City", "n"))
+		self.assertTrue(sec("roster_change", target="day_off", repeat_weekly=True)["repeat_weekly"])
+
+
+class V3GatesTest(unittest.TestCase):
+	def test_v3_kinds(self):
+		base = {"expense": True, "stock_question": True, "business_question": False}
+		out = a.v3_kinds(base, ["expense"], True, ["Nasr City"])
+		self.assertEqual(out, {"ask": True, "approval": True, "undo": True, "delivery": True, "sales_order": True})
+		off = a.v3_kinds({k: False for k in base}, [], False, [])
+		self.assertFalse(any(off.values()))
+		# a user who can only ask business numbers has nothing to undo
+		self.assertFalse(a.v3_kinds({"business_question": True, "stock_question": True}, [], False, [])["undo"])
+
+	def test_compute_kinds_is_unchanged(self):
+		self.assertFalse(set(V3_KINDS) & set(a.compute_kinds({"JARZ Manager"}, ["Nasr City"], True)))
+
+	def test_bootstrap_adds_kinds_queues_and_sell_profiles(self):
+		fake = types.ModuleType("jarz_pos.api.expenses")
+		fake._current_user_pos_profile_names = lambda: ["Nasr City"]
+		with (
+			fake_module("jarz_pos.api.expenses", fake),
+			mock.patch.object(frappe, "get_roles", return_value=["Sales User"], create=True),
+			mock.patch.object(a, "user_profiles", return_value={"Nasr City": "Nasr City - J"}),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch.object(a, "transfer_sides", return_value={"from": [], "to": []}),
+			mock.patch.object(a, "can_create_task", return_value=False),
+			mock.patch.object(a, "approval_queue_keys", return_value=["receipt"]),
+			mock.patch.object(a, "can_deliver", return_value=False),
+			mock.patch.object(a, "sellable_profiles", return_value=["Nasr City"]),
+		):
+			out = a.bootstrap("u@x")
+		for kind in V3_KINDS:
+			self.assertIn(kind, out["kinds"])
+		self.assertTrue(out["kinds"]["approval"] and out["kinds"]["sales_order"] and out["kinds"]["ask"])
+		self.assertFalse(out["kinds"]["delivery"])
+		self.assertEqual((out["approval_queues"], out["sales_order_profiles"]), (["receipt"], ["Nasr City"]))
+
+	def test_context_lists_pending_recent_and_sales_items(self):
+		text = a.build_context_text(v3ctx())
+		for shown in ("PENDING APPROVALS", "expense | EXP-1", "RECENT CONFIRMED", "AST-2026-00049 | sales_order",
+			"already undone", "SALES ITEMS", "TIRA-M | Tiramisu Medium"):
+			self.assertIn(shown, text)
+		quiet = a.build_context_text(v3ctx(kinds={k: False for k in a.ALL_KINDS if k != "unsupported"}))
+		for hidden in ("PENDING APPROVALS", "RECENT CONFIRMED", "SALES ITEMS"):
+			self.assertNotIn(hidden, quiet)
+
+	def test_capabilities_name_the_new_abilities(self):
+		text = a.capabilities_answer({"approval": True, "ask": True})
+		self.assertIn("الموافقة", text)
+		self.assertIn("سؤال", text)
+
+
+class V3PostprocessTest(unittest.TestCase):
+	def run_one(self, act, **over):
+		return a.postprocess(model(act), v3ctx(**over))
+
+	def test_ask_calls_the_ask_module_and_keeps_its_say_rows_tools(self):
+		out = self.run_one(action("ask", body="ايه الخامات لـ 50 تيراميسو"))
+		self.assertEqual((out["kind"], out["answer"], out["say"]), ("ask", "محتاج 5 كيلو جبنة", "5 كيلو جبنة"))
+		self.assertEqual(out["rows"], [{"label": "جبنة", "value": "5"}])
+		self.assertEqual(out["tools"], [{"name": "get_recipe", "summary": "tiramisu x50"}])
+		self.assertEqual(out["tokens"], (10, 4))
+		self.assertIsNone(out["draft"])
+
+	def test_ask_falls_back_to_the_input_and_survives_a_failure(self):
+		seen = []
+		self.run_one(action("ask"), ask=lambda q: seen.append(q) or {"answer": "x"})
+		self.assertEqual(seen, ["ايه الخامات لـ 50 تيراميسو"])
+
+		def boom(q):
+			raise RuntimeError("down")
+
+		with mock.patch.object(frappe, "log_error", create=True):
+			out = self.run_one(action("ask", body="q"), ask=boom)
+		self.assertIn("مقدرتش", out["answer"])
+		self.assertEqual(out["rows"], [])
+
+	def test_ask_not_allowed_becomes_unsupported(self):
+		ks = {k: True for k in a.ALL_KINDS if k != "unsupported"}
+		ks["ask"] = False
+		out = a.postprocess(model(action("ask", body="q")), v3ctx(kinds=ks))
+		self.assertEqual(out["kind"], "unsupported")
+
+	def test_approval_picks_the_items_the_model_named(self):
+		out = self.run_one(action("approval", target="approve", ref="expense", item_codes=["EXP-2"]))
+		d = out["draft"]
+		self.assertEqual((d["action"], d["queue"], [i["name"] for i in d["items"]]), ("approve", "expense", ["EXP-2"]))
+		self.assertTrue(d["items"][0]["selected"])
+		self.assertFalse(out["ask_back"])
+
+	def test_approval_filters_by_words_amount_and_warns_without_a_filter(self):
+		d = self.run_one(action("approval", target="approve", ref="expense", ref_text="ahmed"))["draft"]
+		self.assertEqual([i["name"] for i in d["items"]], ["EXP-1"])
+		d = self.run_one(action("approval", target="approve", ref="expense", amount=900))["draft"]
+		self.assertEqual([i["name"] for i in d["items"]], ["EXP-2"])
+		out = self.run_one(action("approval", target="approve", ref="expense"))
+		self.assertEqual(len(out["draft"]["items"]), 2)
+		self.assertTrue(any("No filter" in w for w in out["warnings"]))
+		out = self.run_one(action("approval", target="approve", ref="expense", ref_text="zzz"))
+		self.assertEqual(out["draft"]["items"], [])
+		self.assertTrue(any("No pending" in w for w in out["warnings"]))
+
+	def test_approval_queue_gate_reject_reason_and_ask_back(self):
+		out = self.run_one(action("approval", target="approve", ref="receipt"), approval_queues=["expense", "handover"])
+		self.assertIsNone(out["draft"]["queue"])
+		self.assertTrue(out["ask_back"])  # which queue
+		out = self.run_one(action("approval", target="reject", ref="expense", item_codes=["EXP-1"]))
+		self.assertTrue(any("reason" in w for w in out["warnings"]))
+		self.assertIn("سبب", out["ask_back"])
+		self.assertEqual(out["say"], out["ask_back"])
+		out = self.run_one(action("approval", target="reject", ref="expense", item_codes=["EXP-1"], body="مكرر"))
+		self.assertEqual((out["draft"]["reason"], out["ask_back"]), ("مكرر", None))
+
+	def test_undo_last_and_named_and_answers(self):
+		out = self.run_one(action("undo"))
+		# the newest standing request is a production: it cannot be undone
+		self.assertEqual(out["kind"], "undo")
+		self.assertIsNone(out["draft"])
+		self.assertIn("الإنتاج", out["answer"])
+		self.assertEqual(out["say"], out["answer"])
+		out = self.run_one(action("undo", ref="AST-2026-00049", body="غلط"))
+		d = out["draft"]
+		self.assertEqual((d["original"], d["original_kind"], d["result_name"], d["undo"]), ("AST-2026-00049", "sales_order", "ACC-SINV-2026-17001", "cancel_invoice"))
+		self.assertEqual((d["effect"], d["reason"], d["label"]), ("will cancel", "غلط", "Mona Adel · 410"))
+		d = self.run_one(action("undo", ref_text="mona"))["draft"]
+		self.assertEqual(d["original"], "AST-2026-00049")
+		out = self.run_one(action("undo", ref="AST-2026-00048"))
+		self.assertIn("اتلغى", out["answer"])
+		out = self.run_one(action("undo", ref_text="nothing like it"))
+		self.assertIn("مش لاقي", out["answer"])
+		out = self.run_one(action("undo"), recent_confirmed=[])
+		self.assertIn("مفيش", out["answer"])
+
+	def test_undo_plan_error_is_an_answer(self):
+		out = self.run_one(action("undo", ref="AST-2026-00049"), undo_plan=lambda e: {"error": "already cancelled"})
+		self.assertEqual((out["draft"], out["answer"]), (None, "already cancelled"))
+
+	def test_undoable_entry_rules(self):
+		self.assertTrue(a.undoable_entry({"kind": "task"}))
+		self.assertFalse(a.undoable_entry({"kind": "production"}))
+		self.assertTrue(a.undoable_entry({"kind": "roster_change", "result_doctype": "Jarz Roster Day Off"}))
+		self.assertFalse(a.undoable_entry({"kind": "roster_change", "result_doctype": "Shift Assignment"}))
+		self.assertFalse(a.undoable_entry({"kind": "roster_change", "result_doctype": "Jarz Roster Day Off", "repeat_weekly": True}))
+
+	def test_delivery_matches_the_run_and_warns_on_amounts(self):
+		out = self.run_one(action("delivery", ref_text="16826", amount=450))
+		d = out["draft"]
+		self.assertEqual((d["invoice"], d["collected_amount"], d["outstanding"]), ("ACC-SINV-2026-16826", 450.0, 450.0))
+		self.assertEqual(out["warnings"], [])
+		out = self.run_one(action("delivery", ref_text="16826", amount=400, ref2_text="Fatma"))
+		self.assertTrue(any("400" in w and "450" in w for w in out["warnings"]))
+		self.assertEqual(out["draft"]["recipient_name"], "Fatma")
+		out = self.run_one(action("delivery", ref_text="16826"))
+		self.assertTrue(any("not said" in w for w in out["warnings"]))
+		out = self.run_one(action("delivery", ref_text="99999", amount=1))
+		self.assertIsNone(out["draft"]["invoice"])
+		self.assertTrue(out["ask_back"])
+
+	def sales(self, **h):
+		line = {"source_text": "2 تيراميسو ميديم", "item_code": "TIRA-M", "qty": 2, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}
+		line2 = {**line, "source_text": "1 لوتس لارج", "item_code": "LOTUS-L", "qty": 1}
+		act = action("sales_order", ref_text="منى", datetime="2026-12-04 17:00:00", payment_option="cash", **h)
+		act["lines"] = [line, line2]
+		return self.run_one(act)
+
+	def test_sales_order_prices_on_the_server_and_resolves_customer_and_address(self):
+		out = self.sales()
+		d = out["draft"]
+		self.assertEqual((d["customer"], d["customer_label"], d["pos_profile"]), ("CUST-1", "Mona Adel", "Nasr City"))
+		self.assertEqual([(ln["item_code"], ln["qty"], ln["rate"], ln["amount"]) for ln in d["lines"]], [("TIRA-M", 2.0, 100.0, 200.0), ("LOTUS-L", 1.0, 150.0, 150.0)])
+		self.assertEqual((d["total"], d["payment_type"], d["pickup"], d["shipping_address"]), (350.0, "cash", 0, "ADDR-1"))
+		self.assertEqual((d["delivery_datetime"], out["warnings"], out["ask_back"]), ("2026-12-04 17:00:00", [], None))
+
+	def test_sales_order_problems(self):
+		d = self.run_one(action("sales_order", ref_text="عادل"))
+		self.assertIsNone(d["draft"]["customer"])
+		self.assertTrue(any("Several customers" in w for w in d["warnings"]))
+		bundle = action("sales_order", ref_text="منى", datetime="2026-12-04 17:00:00")
+		bundle["lines"] = [{"source_text": "بوكس", "item_code": "BUNDLE-1", "qty": 1, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+		out = self.run_one(bundle)
+		self.assertIsNone(out["draft"]["lines"][0]["item_code"])
+		self.assertEqual(out["draft"]["lines"][0]["confidence"], "low")
+		self.assertTrue(out["ask_back"])
+		out = self.run_one(action("sales_order", ref_text="منى", target="pickup", payment_option="instapay"))
+		self.assertEqual((out["draft"]["pickup"], out["draft"]["payment_type"]), (1, "online"))
+		self.assertFalse(any("shipping" in w for w in out["warnings"]))
+		out = self.run_one(action("sales_order", ref_text="منى", datetime="2026-12-04 17:00:00"), customer_address=lambda c: None)
+		self.assertTrue(any("no shipping address" in w for w in out["warnings"]))
+		out = self.run_one(action("sales_order", ref_text="منى", datetime="2026-11-01 17:00:00"))
+		self.assertIsNone(out["draft"]["delivery_datetime"])
+		out = self.run_one(action("sales_order"))
+		self.assertEqual(out["ask_back"], "الأوردر لمين؟")
+
+	def test_weekly_roster_runs_the_preview(self):
+		seen = []
+		out = self.run_one(
+			action("roster_change", target="day_off", ref="HR-EMP-00012", date="2026-12-04", repeat_weekly=True),
+			weekly_preview=lambda p: seen.append(p) or v3ctx()["weekly_preview"](p),
+		)
+		d = out["draft"]
+		self.assertTrue(d["repeat_weekly"])
+		self.assertEqual(seen[0]["action"], "day_off")
+		self.assertEqual((seen[0]["employee"], seen[0]["date"], seen[0]["off_type"]), ("HR-EMP-00012", "2026-12-04", "Weekly Off"))
+		self.assertEqual((d["preview"]["change_count"], d["preview"]["kept_count"]), (4, 1))
+		self.assertIn("كل أسبوع", d["preview"]["text"])
+		self.assertIn("one day kept", out["warnings"])
+		plain = self.run_one(action("roster_change", target="day_off", ref="HR-EMP-00012", date="2026-12-04"))
+		self.assertFalse(plain["draft"]["repeat_weekly"])
+		self.assertNotIn("preview", plain["draft"])
+
+	def test_weekly_preview_error_is_a_warning(self):
+		out = self.run_one(
+			action("roster_change", target="shift", ref="HR-EMP-00012", date="2026-12-04", shift_type="Branch Evening", repeat_weekly=True),
+			weekly_preview=lambda p: {"error": "no access"},
+		)
+		self.assertIsNone(out["draft"]["preview"])
+		self.assertTrue(any("no access" in w for w in out["warnings"]))
+		self.assertEqual(a.weekly_payload(out["draft"])["action"], "assign")
+
+	def test_model_ask_back_wins_and_becomes_the_say(self):
+		act = action("stock_transfer", say="x", from_warehouse="Factory - J", ask_back="أي فرع؟")
+		act["lines"] = [{"source_text": "10 مانجو", "item_code": "MILK", "qty": 10, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+		out = self.run_one(act)
+		self.assertEqual((out["ask_back"], out["say"]), ("أي فرع؟", "أي فرع؟"))
+		act["header"]["ask_back"] = ""
+		out = self.run_one(act)
+		self.assertEqual(out["ask_back"], "أي فرع؟")  # the server noticed the missing branch
+		act["header"]["to_warehouse"] = "Dokki - J"
+		out = self.run_one(act)
+		self.assertIsNone(out["ask_back"])
+		self.assertEqual(out["say"], "x")
+
+	def test_no_ask_back_on_answers(self):
+		out = self.run_one(action("business_question", target="cash", ask_back="x"))
+		self.assertIsNone(out["ask_back"])
+
+
+class V3RequestDoc(FakeRequestDoc):
+	def __init__(self, data):
+		super().__init__(data)
+		self.draft_json = data.get("draft_json")
+		self.view_json = data.get("view_json")
+		self.batch = data.get("batch")
+		self.answer = data.get("answer")
+		self.final_json = None
+		self.error = None
+		self.undone_by = None
+
+
+class V3InterpretTest(unittest.TestCase):
+	def run_interpret(self, model_data, prior=None, text="note", **kw):
+		docs = []
+
+		def get_doc(*args, **k):
+			if isinstance(args[0], dict):
+				doc = V3RequestDoc(args[0])
+				doc.name = f"AST-2026-0020{len(docs)}"
+				docs.append(doc)
+				return doc
+			return prior
+
+		settings = types.ModuleType("jarz_pos.services.chat_settings")
+		settings.get_chat_settings = lambda: {"anthropic_api_key": "k", "draft_model": "m"}
+		media = types.ModuleType("jarz_pos.services.chat_media")
+		calls = []
+
+		def claude(*args):
+			calls.append(args)
+			return {"data": model_data, "latency_ms": 5, "input_tokens": 7, "output_tokens": 9}
+
+		db = SimpleNamespace(commit=mock.Mock(), exists=lambda *a, **k: True)
+		with (
+			mock.patch.dict(sys.modules, {"jarz_pos.services.chat_settings": settings, "jarz_pos.services.chat_media": media}),
+			mock.patch("jarz_pos.services.chat_settings", settings, create=True),
+			mock.patch("jarz_pos.services.chat_media", media, create=True),
+			mock.patch.object(a, "load_context", return_value=v3ctx()),
+			mock.patch.object(a, "call_claude", side_effect=claude),
+			mock.patch.object(frappe, "get_doc", side_effect=get_doc, create=True),
+			mock.patch.object(frappe, "db", db, create=True),
+			mock.patch.object(frappe, "get_roles", return_value=[], create=True),
+		):
+			out = a.interpret("u@x", text=text, **kw)
+		return out, docs, calls
+
+	def draft(self, **over):
+		doc = V3RequestDoc({"status": "Draft", "kind": "stock_transfer", "user": "u@x", "input_text": "حول 10 مانجو"})
+		doc.name = "AST-2026-00100"
+		doc.transcript = None
+		doc.batch = doc.name
+		doc.pos_profile = None
+		doc.view_json = a._view_meta(
+			{"warnings": [], "say": "أي فرع؟", "ask_back": "أي فرع؟", "tools": None, "raw": {"kind": "stock_transfer", "header": {"to_warehouse": ""}}}
+		)
+		doc.draft_json = '{"to_warehouse": null, "lines": []}'
+		for k, v in over.items():
+			setattr(doc, k, v)
+		return doc
+
+	def test_ask_is_answered_and_stored_for_get_request(self):
+		out, docs, _calls = self.run_interpret(model(action("ask", body="q")))
+		self.assertEqual(docs[0].status, "Answered")
+		self.assertEqual((out["kind"], out["answer"], out["tools"][0]["name"]), ("ask", "محتاج 5 كيلو جبنة", "get_recipe"))
+		self.assertEqual(docs[0].input_tokens, 7 + 10)
+		view = a.request_view(docs[0])
+		self.assertEqual((view["kind"], view["rows"], view["draft"], view["status"], view["more"]), ("ask", [{"label": "جبنة", "value": "5"}], None, "Answered", []))
+		self.assertEqual(view["tools"], out["tools"])
+
+	def test_ask_back_is_returned_and_stored(self):
+		act = action("stock_transfer", say="x", from_warehouse="Factory - J", ask_back="أي فرع؟")
+		act["lines"] = [{"source_text": "10 مانجو", "item_code": "MILK", "qty": 10, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+		out, docs, _c = self.run_interpret(model(act))
+		self.assertEqual((out["ask_back"], out["say"], docs[0].status), ("أي فرع؟", "أي فرع؟", "Draft"))
+		view = a.request_view(docs[0])
+		self.assertEqual((view["ask_back"], view["draft"]["to_warehouse"]), ("أي فرع؟", None))
+		self.assertIn("Pick the branch the stock goes to", view["warnings"])
+
+	def test_follow_up_revises_the_same_request_and_never_creates_another(self):
+		prior = self.draft()
+		act = action("stock_transfer", say="تمام", from_warehouse="Factory - J", to_warehouse="Dokki - J")
+		act["lines"] = [{"source_text": "10 مانجو", "item_code": "MILK", "qty": 10, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+		extra = action("task", title="t")
+		out, docs, calls = self.run_interpret(model(act, extra), prior=prior, text="الدقي", follow_up_of="AST-2026-00100")
+		self.assertEqual(docs, [])  # no new request rows
+		self.assertEqual((out["request"], out["more"], out["batch"]), ("AST-2026-00100", [], "AST-2026-00100"))
+		self.assertEqual((out["draft"]["to_warehouse"], out["ask_back"]), ("Dokki - J", None))
+		self.assertEqual((prior.status, prior.kind), ("Draft", "stock_transfer"))
+		self.assertIn("الدقي", prior.transcript)
+		self.assertIn("Dokki - J", prior.draft_json)
+		prompt = calls[0][3]
+		self.assertIn("REVISION", prompt)
+		self.assertIn("You asked him: أي فرع؟", prompt)
+		self.assertIn('"to_warehouse"', prompt)
+		self.assertIn("الدقي", prompt)
+
+	def test_follow_up_only_on_an_open_draft_and_a_failure_leaves_it_alone(self):
+		for status in ("Confirmed", "Answered", "Discarded", "Posting"):
+			with self.assertRaises(Thrown):
+				self.run_interpret(model(action("task", title="t")), prior=self.draft(status=status), follow_up_of="AST-2026-00100")
+		prior = self.draft()
+		before = (prior.draft_json, prior.status)
+		settings = types.ModuleType("jarz_pos.services.chat_settings")
+		settings.get_chat_settings = lambda: {"anthropic_api_key": "k", "draft_model": "m"}
+		media = types.ModuleType("jarz_pos.services.chat_media")
+		with (
+			mock.patch.dict(sys.modules, {"jarz_pos.services.chat_settings": settings, "jarz_pos.services.chat_media": media}),
+			mock.patch("jarz_pos.services.chat_settings", settings, create=True),
+			mock.patch("jarz_pos.services.chat_media", media, create=True),
+			mock.patch.object(a, "load_context", return_value=v3ctx()),
+			mock.patch.object(a, "call_claude", side_effect=RuntimeError("api down")),
+			mock.patch.object(frappe, "get_doc", return_value=prior, create=True),
+			mock.patch.object(frappe, "db", SimpleNamespace(commit=mock.Mock(), exists=lambda *a, **k: True), create=True),
+			mock.patch.object(frappe, "get_roles", return_value=[], create=True),
+			mock.patch.object(frappe, "log_error", create=True),
+			self.assertRaises(Thrown),
+		):
+			a.interpret("u@x", text="x", follow_up_of="AST-2026-00100")
+		self.assertEqual((prior.draft_json, prior.status), before)
+
+	def test_follow_up_on_a_failed_request_keeps_it_failed_and_its_progress(self):
+		import json
+
+		progress = json.dumps({"_produced": [{"item_code": "A", "qty": 3, "work_order": "WO-1"}]})
+		prior = self.draft(status="Failed", error="boom")
+		prior.final_json = progress
+		act = action("stock_transfer", say="تمام", from_warehouse="Factory - J", to_warehouse="Dokki - J")
+		act["lines"] = [{"source_text": "10 مانجو", "item_code": "MILK", "qty": 10, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+		out, docs, _c = self.run_interpret(model(act), prior=prior, text="الدقي", follow_up_of="AST-2026-00100")
+		self.assertEqual((prior.status, prior.final_json), ("Failed", progress))
+		self.assertIn("Dokki - J", prior.draft_json)
+
+	def test_follow_up_of_someone_elses_request_is_refused(self):
+		prior = self.draft(user="other@x")
+		with self.assertRaises(Exception):
+			self.run_interpret(model(action("task", title="t")), prior=prior, follow_up_of="AST-2026-00100")
+
+	def test_request_view_of_confirmed_and_failed(self):
+		doc = self.draft(status="Confirmed", result_doctype="Stock Entry", result_name="STE-1")
+		doc.final_json = '{"to_warehouse": "Dokki - J", "_produced": []}'
+		view = a.request_view(doc)
+		self.assertEqual((view["result_name"], view["draft"], view["ask_back"]), ("STE-1", {"to_warehouse": "Dokki - J"}, None))
+		doc = self.draft(status="Failed", error="boom")
+		self.assertEqual(a.request_view(doc)["error"], "boom")
+
+	def test_interpret_for_user_switches_and_restores_the_session_user(self):
+		seen = []
+		real_user = frappe.session.user
+
+		with (
+			mock.patch.object(frappe, "set_user", side_effect=seen.append, create=True),
+			mock.patch.object(a, "interpret", return_value={"request": "R"}) as inner,
+		):
+			out = a.interpret_for_user("staff@x", text="hi", audio_b64="QQ==", audio_mime="audio/ogg", source="whatsapp")
+		self.assertEqual(out, {"request": "R"})
+		self.assertEqual(seen, ["staff@x", real_user])
+		self.assertEqual(inner.call_args.kwargs["source"], "whatsapp")
+		self.assertEqual(inner.call_args.kwargs["audio_data"], "QQ==")
+		seen.clear()
+		with (
+			mock.patch.object(frappe, "set_user", side_effect=seen.append, create=True),
+			mock.patch.object(a, "interpret", side_effect=RuntimeError("x")),
+			self.assertRaises(RuntimeError),
+		):
+			a.interpret_for_user("staff@x", text="hi")
+		self.assertEqual(seen[-1], real_user)
+
+
+class V3ConfirmTest(unittest.TestCase):
+	def run_confirm(self, doc, draft, fns, extra_get_doc=None, patches=()):
+		def target(module, func):
+			return fns[(module, func)]
+
+		db = SimpleNamespace(
+			exists=lambda *a, **k: True,
+			commit=mock.Mock(),
+			savepoint=mock.Mock(),
+			rollback=mock.Mock(),
+			set_value=mock.Mock(),
+		)
+		self.db = db
+
+		def get_doc(*args, **k):
+			if len(args) > 1 and extra_get_doc and args[1] in extra_get_doc:
+				return extra_get_doc[args[1]]
+			return doc
+
+		with (
+			mock.patch.object(a, "_target", side_effect=target),
+			mock.patch.object(a, "learn_aliases"),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch.object(frappe, "db", db, create=True),
+			mock.patch.object(frappe, "get_doc", side_effect=get_doc, create=True),
+			mock.patch.object(frappe, "get_roles", return_value=[], create=True),
+			mock.patch.object(frappe, "log_error", create=True),
+			mock.patch("frappe.utils.now_datetime", return_value=datetime.datetime(2026, 12, 3, 12, 0)),
+		):
+			for p in patches:
+				p.start()
+			try:
+				return a.confirm("u@x", doc.name, draft)
+			finally:
+				for p in patches:
+					p.stop()
+
+	def items(self, *names):
+		return [{"name": n, "label": f"L-{n}", "selected": True} for n in names]
+
+	def test_approval_dispatch_per_queue_and_action(self):
+		table = {
+			("expenses", "approve_expense"): mock.Mock(return_value={"success": True}),
+			("expenses", "reject_expense"): mock.Mock(return_value={"success": True}),
+			("payment_receipts", "confirm_receipt"): mock.Mock(return_value={"success": True}),
+			("payment_receipts", "reject_receipt"): mock.Mock(return_value={"success": True}),
+			("stock_handover", "respond"): mock.Mock(return_value={}),
+			("purchase_request", "acknowledge_request"): mock.Mock(return_value={"success": True}),
+			("purchase_request", "stop_request"): mock.Mock(return_value={"success": True}),
+		}
+		cases = [
+			("expense", "approve", ("expenses", "approve_expense"), {"name": "X1"}),
+			("expense", "reject", ("expenses", "reject_expense"), {"name": "X1", "reason": "r"}),
+			("receipt", "approve", ("payment_receipts", "confirm_receipt"), {"receipt_name": "X1"}),
+			("receipt", "reject", ("payment_receipts", "reject_receipt"), {"receipt_name": "X1", "reason": "r"}),
+			("handover", "approve", ("stock_handover", "respond"), {"name": "X1", "action": "confirm", "reason": None}),
+			("handover", "reject", ("stock_handover", "respond"), {"name": "X1", "action": "reject", "reason": "r"}),
+			("purchase_request", "approve", ("purchase_request", "acknowledge_request"), {"name": "X1"}),
+			("purchase_request", "reject", ("purchase_request", "stop_request"), {"name": "X1", "reason": "r"}),
+		]
+		for queue, action_, key, kwargs in cases:
+			table[key].reset_mock()
+			doc = FakeDoc("approval")
+			out = self.run_confirm(doc, {"action": action_, "queue": queue, "reason": "r", "items": self.items("X1")}, table)
+			self.assertEqual(table[key].call_args.kwargs, kwargs, (queue, action_))
+			self.assertEqual(doc.status, "Confirmed")
+			self.assertEqual(out["result"]["items"], [{"name": "X1", "label": "L-X1", "ok": True, "error": None}])
+
+	def test_approval_validation(self):
+		fn = mock.Mock(return_value={"success": True})
+		table = {("expenses", "reject_expense"): fn, ("expenses", "approve_expense"): fn}
+		bad = [
+			{"action": "reject", "queue": "expense", "reason": "", "items": self.items("X1")},
+			{"action": "approve", "queue": "expense", "items": []},
+			{"action": "approve", "queue": "expense", "items": [{"name": "X1", "selected": False}]},
+			{"action": "nope", "queue": "expense", "items": self.items("X1")},
+			{"action": "approve", "queue": "elsewhere", "items": self.items("X1")},
+			{"action": "approve", "queue": "expense", "items": self.items(*[f"X{i}" for i in range(21)])},
+		]
+		for draft in bad:
+			doc = FakeDoc("approval")
+			with self.assertRaises(Thrown):
+				self.run_confirm(doc, draft, table)
+			self.assertEqual(doc.status, "Draft")
+		fn.assert_not_called()
+
+	def test_approval_is_posting_checkpointed_per_item_and_skips_done_items_on_retry(self):
+		import json
+
+		doc = FakeDoc("approval")
+		seen = []
+		calls = []
+
+		def approve(name):
+			seen.append(doc.status)
+			calls.append(name)
+			if name == "X2":
+				raise Thrown("not allowed")
+			return {"success": True}
+
+		draft = {"action": "approve", "queue": "expense", "items": self.items("X1", "X2", "X3")}
+		with self.assertRaises(Thrown) as err:
+			self.run_confirm(doc, draft, {("expenses", "approve_expense"): approve})
+		self.assertEqual(calls, ["X1", "X2", "X3"])
+		self.assertEqual(set(seen), {"Posting"})
+		self.assertEqual(doc.status, "Failed")
+		self.assertIn("X2: not allowed", str(err.exception))
+		kept = json.loads(doc.final_json)["_done"]
+		self.assertEqual([p["name"] for p in kept], ["X1", "X3"])
+		calls.clear()
+		table = {("expenses", "approve_expense"): lambda name: calls.append(name) or {"success": True}}
+		out = self.run_confirm(doc, draft, table)
+		self.assertEqual(calls, ["X2"])
+		self.assertEqual(doc.status, "Confirmed")
+		self.assertEqual([i["name"] for i in out["result"]["items"]], ["X1", "X3", "X2"])
+
+	def test_approval_refused_answer_counts_as_a_failure_and_rolls_back_the_item(self):
+		doc = FakeDoc("approval")
+		table = {("expenses", "approve_expense"): lambda name: {"success": False, "error": "closed month"}}
+		with self.assertRaises(Thrown) as err:
+			self.run_confirm(doc, {"action": "approve", "queue": "expense", "items": self.items("X1")}, table)
+		self.assertIn("closed month", str(err.exception))
+		self.assertEqual(doc.status, "Failed")
+		self.db.rollback.assert_called()
+
+	def undo_doc(self, kind="sales_order", **over):
+		orig = FakeDoc(kind, status="Confirmed")
+		orig.name = "AST-2026-00049"
+		orig.result_doctype, orig.result_name = "Sales Invoice", "ACC-SINV-1"
+		orig.final_json = '{"customer_label": "Mona", "total": 410}'
+		orig.undone_by = None
+		for k, v in over.items():
+			setattr(orig, k, v)
+		return orig
+
+	def test_undo_runs_the_plan_and_marks_the_original(self):
+		doc = FakeDoc("undo")
+		cancel = mock.Mock(return_value={"success": True})
+		plan = {"undo": "cancel_invoice", "name": "ACC-SINV-1", "needs_reason": True, "effect": "e"}
+		out = self.run_confirm(
+			doc,
+			{"original": "AST-2026-00049", "reason": "wrong customer"},
+			{("kanban", "cancel_invoice"): cancel},
+			{"AST-2026-00049": self.undo_doc()},
+			[mock.patch.object(a, "undo_plan", return_value=plan)],
+		)
+		self.assertEqual(cancel.call_args.kwargs, {"invoice_id": "ACC-SINV-1", "reason": "wrong customer"})
+		self.db.set_value.assert_called_once_with(a.REQUEST, "AST-2026-00049", "undone_by", doc.name)  # claimed, never released
+		self.assertTrue(self.db.commit.called)
+		self.assertEqual((doc.status, out["result_name"], out["result_doctype"]), ("Confirmed", "ACC-SINV-1", "Sales Invoice"))
+
+	def test_undo_refusals(self):
+		plan = {"undo": "cancel_invoice", "name": "N", "needs_reason": True, "effect": "e"}
+		cancel = mock.Mock(return_value={"success": True})
+		cases = [
+			(self.undo_doc(undone_by="AST-2026-00060"), {"original": "AST-2026-00049", "reason": "r"}, plan),
+			(self.undo_doc(status="Draft"), {"original": "AST-2026-00049", "reason": "r"}, plan),
+			(self.undo_doc(user="other@x"), {"original": "AST-2026-00049", "reason": "r"}, plan),
+			(self.undo_doc(), {"original": "AST-2026-00049", "reason": ""}, plan),
+			(self.undo_doc(), {"original": "AST-2026-00049", "reason": "r"}, {"error": "already cancelled"}),
+			(self.undo_doc(), {"original": "", "reason": "r"}, plan),
+		]
+		for orig, draft, p in cases:
+			doc = FakeDoc("undo")
+			with self.assertRaises(Thrown):
+				self.run_confirm(doc, draft, {("kanban", "cancel_invoice"): cancel}, {"AST-2026-00049": orig}, [mock.patch.object(a, "undo_plan", return_value=p)])
+		cancel.assert_not_called()
+
+	def test_a_refused_cancel_is_a_failure_and_marks_nothing(self):
+		doc = FakeDoc("undo")
+		cancel = mock.Mock(return_value={"success": False, "error": "Invoice already dispatched"})
+		with self.assertRaises(Thrown) as err:
+			self.run_confirm(
+				doc,
+				{"original": "AST-2026-00049", "reason": "r"},
+				{("kanban", "cancel_invoice"): cancel},
+				{"AST-2026-00049": self.undo_doc()},
+				[mock.patch.object(a, "undo_plan", return_value={"undo": "cancel_invoice", "name": "N", "needs_reason": True})],
+			)
+		self.assertIn("dispatched", str(err.exception))
+		self.assertEqual(doc.status, "Failed")
+		calls = [c.args for c in self.db.set_value.call_args_list]
+		self.assertEqual(calls, [(a.REQUEST, "AST-2026-00049", "undone_by", doc.name), (a.REQUEST, "AST-2026-00049", "undone_by", None)])
+
+	def test_undo_claim_is_committed_before_the_target_runs(self):
+		order = []
+		doc = FakeDoc("undo")
+		cancel = mock.Mock(side_effect=lambda **kw: order.append(("run", list(self.db.set_value.call_args_list))) or {"success": True})
+		self.run_confirm(
+			doc, {"original": "AST-2026-00049", "reason": "r"}, {("kanban", "cancel_invoice"): cancel},
+			{"AST-2026-00049": self.undo_doc()},
+			[mock.patch.object(a, "undo_plan", return_value={"undo": "cancel_invoice", "name": "N", "needs_reason": True})],
+		)
+		self.assertEqual(len(order[0][1]), 1)  # the claim was already written when the target ran
+
+	def test_undo_resume_with_own_claim_is_allowed(self):
+		doc = FakeDoc("undo")
+		cancel = mock.Mock(return_value={"success": True})
+		self.run_confirm(
+			doc, {"original": "AST-2026-00049", "reason": "r"}, {("kanban", "cancel_invoice"): cancel},
+			{"AST-2026-00049": self.undo_doc(undone_by=doc.name)},
+			[mock.patch.object(a, "undo_plan", return_value={"undo": "cancel_invoice", "name": "N", "needs_reason": True})],
+		)
+		cancel.assert_called_once()
+		self.db.set_value.assert_not_called()
+
+	def test_undo_refuses_and_refreshes_the_card_when_the_state_moved_on(self):
+		import json
+
+		doc = FakeDoc("undo")
+		cancel = mock.Mock(return_value={"success": True})
+		reject = mock.Mock()
+		newplan = {"undo": "cancel_expense", "name": "X1", "needs_reason": True, "effect": "Cancel the posted expense"}
+		with self.assertRaises(Thrown) as err:
+			self.run_confirm(
+				doc,
+				{"original": "AST-2026-00049", "reason": "r", "undo": "reject_expense"},
+				{("expenses", "cancel_expense"): cancel, ("expenses", "reject_expense"): reject},
+				{"AST-2026-00049": self.undo_doc(kind="expense", result_doctype="Jarz Expense Request")},
+				[mock.patch.object(a, "undo_plan", return_value=newplan)],
+			)
+		self.assertIn("Cancel the posted expense", str(err.exception))
+		cancel.assert_not_called()
+		reject.assert_not_called()
+		self.db.set_value.assert_not_called()
+		self.assertEqual(json.loads(doc.draft_json)["undo"], "cancel_expense")
+
+	def test_run_undo_maps_every_method(self):
+		keys = {
+			"reject_expense": (("expenses", "reject_expense"), {"name", "reason"}),
+			"cancel_expense": (("expenses", "cancel_expense"), {"name", "reason"}),
+			"delete_journey_note": (("journey", "delete_journey_note"), {"name"}),
+			"archive_task": (("tasks", "archive_task"), {"name", "archived"}),
+			"cancel_print_order": (("labels", "update_print_order"), {"print_order", "status"}),
+			"clear_day_off": (("roster", "clear_day_off"), {"employee", "date"}),
+			"cancel_handover": (("stock_handover", "cancel"), {"name"}),
+			"stop_request": (("purchase_request", "stop_request"), {"name", "reason"}),
+			"return_purchase_invoice": (("purchase", "return_purchase_invoice"), {"purchase_invoice", "reason"}),
+			"cancel_payment": (("monthly_expenses", "cancel_expense_payment"), {"name", "reason"}),
+			"cancel_invoice": (("kanban", "cancel_invoice"), {"invoice_id", "reason"}),
+		}
+		for key, (target_key, kwargs) in keys.items():
+			fn = mock.Mock(return_value={"ok": True})
+			asked = []
+
+			def pick(m, f, fn=fn, asked=asked):
+				asked.append((m, f))
+				return fn
+
+			with mock.patch.object(a, "_target", side_effect=pick):
+				a._run_undo({"undo": key, "name": "N", "employee": "E", "date": "2026-12-04"}, "why")
+			self.assertEqual(asked, [target_key], key)
+			self.assertEqual(set(fn.call_args.kwargs), kwargs, key)
+		with self.assertRaises(a.DraftInvalid):
+			a._run_undo({"undo": "bogus", "name": "N"}, "r")
+
+	def test_undo_plan_by_kind_uses_the_live_state(self):
+		def plan(kind, doctype, name="N", **values):
+			def get_value(dt, n, fields, as_dict=False):
+				return values if isinstance(fields, list) else values.get(fields)
+
+			db = SimpleNamespace(exists=lambda *a, **k: values.get("_exists", True), get_value=get_value)
+			with mock.patch.object(frappe, "db", db, create=True):
+				return a.undo_plan({"kind": kind, "result_doctype": doctype, "result_name": name, "label": "L"})
+
+		self.assertEqual(plan("expense", "Jarz Expense Request", docstatus=0, rejected_on=None)["undo"], "reject_expense")
+		self.assertEqual(plan("expense", "Jarz Expense Request", docstatus=1, rejected_on=None)["undo"], "cancel_expense")
+		self.assertIn("اتلغى", plan("expense", "Jarz Expense Request", docstatus=2, rejected_on=None)["error"])
+		self.assertIn("اترفض", plan("expense", "Jarz Expense Request", docstatus=0, rejected_on="2026-12-01")["error"])
+		self.assertEqual(plan("task", "Jarz Task")["undo"], "archive_task")
+		pi = plan("purchase_invoice", "Purchase Invoice", docstatus=1, is_return=0, _exists=True)
+		self.assertEqual(pi["undo"], "return_purchase_invoice") if "undo" in pi else self.assertIn("error", pi)
+		self.assertTrue(plan("sales_order", "Sales Invoice", docstatus=2)["already"])
+		self.assertTrue(plan("sales_order", "Sales Invoice", docstatus=1)["needs_reason"])
+		day = plan("roster_change", "Jarz Roster Day Off", employee="E1", off_date=datetime.date(2026, 12, 4))
+		self.assertEqual((day["undo"], day["employee"], day["date"]), ("clear_day_off", "E1", "2026-12-04"))
+		self.assertIn("error", plan("production", "Work Order"))
+		self.assertIn("error", plan("task", "Jarz Task", _exists=False))
+		self.assertIn("error", plan("task", "Jarz Task", name=None))
+
+	def delivery_run(self, doc, draft, svc, required=False):
+		service = mock.Mock()
+		service.delivery_code_required.return_value = required
+		service.mark_invoice_delivered = svc
+		perm = mock.Mock()
+		out = self.run_confirm(
+			doc, draft, {("courier_delivery", "_ensure_courier_delivery_permission"): perm},
+			patches=[mock.patch.object(a, "_delivery_service", return_value=service)],
+		)
+		return out, perm
+
+	def test_delivery_goes_through_the_enforcing_service_with_gps_and_request_id(self):
+		doc = FakeDoc("delivery")
+		fn = mock.Mock(return_value={"success": True})
+		draft = {"invoice": "ACC-SINV-1", "collected_amount": 450, "recipient_name": "Fatma", "latitude": "30.1", "longitude": 31.2, "accuracy_m": 8, "delivery_code": "٤٥٦٧"}
+		out, perm = self.delivery_run(doc, draft, fn, required=True)
+		perm.assert_called_once()
+		self.assertEqual(fn.call_args.args, ("ACC-SINV-1",))
+		self.assertEqual(
+			fn.call_args.kwargs,
+			{"collected_amount": 450.0, "recipient_name": "Fatma", "latitude": 30.1, "longitude": 31.2, "accuracy_m": 8.0, "request_id": doc.name, "delivery_code": "4567", "enforce_code": True},
+		)
+		self.assertEqual((doc.status, out["result_name"]), ("Confirmed", "ACC-SINV-1"))
+
+	def test_delivery_requires_the_code_when_the_setting_is_on(self):
+		fn = mock.Mock(return_value={"success": True})
+		doc = FakeDoc("delivery")
+		with self.assertRaises(Thrown):
+			self.delivery_run(doc, {"invoice": "I"}, fn, required=True)
+		fn.assert_not_called()
+		self.assertEqual(doc.status, "Draft")
+		self.delivery_run(FakeDoc("delivery"), {"invoice": "I"}, fn, required=False)
+		self.assertIsNone(fn.call_args.kwargs["delivery_code"])
+		self.assertTrue(fn.call_args.kwargs["enforce_code"])
+
+	def test_delivery_without_gps_or_amount_and_a_refusal(self):
+		fn = mock.Mock(return_value={"success": True})
+		self.delivery_run(FakeDoc("delivery"), {"invoice": "I"}, fn)
+		kw = fn.call_args.kwargs
+		self.assertEqual((kw["collected_amount"], kw["latitude"], kw["recipient_name"]), (None, None, None))
+		refused = mock.Mock(return_value={"success": False, "error": "Wrong delivery code"})
+		doc = FakeDoc("delivery")
+		with self.assertRaises(Thrown):
+			self.delivery_run(doc, {"invoice": "I"}, refused)
+		self.assertEqual(doc.status, "Failed")
+		doc2 = FakeDoc("delivery", status="Failed")
+		fn2 = mock.Mock(return_value={"success": True})
+		self.delivery_run(doc2, {"invoice": "I"}, fn2)
+		self.assertNotEqual(fn2.call_args.kwargs["request_id"], doc2.name)
+		with self.assertRaises(Thrown):
+			self.delivery_run(FakeDoc("delivery"), {"invoice": "I", "collected_amount": -1}, fn)
+
+	def test_delivery_draft_carries_the_code_and_asks_for_it(self):
+		out = a.postprocess(model(action("delivery", ref_text="16826", amount=450, body="٤٥٦٧")), v3ctx(delivery_code_required=lambda: True))
+		self.assertEqual((out["draft"]["delivery_code_required"], out["draft"]["delivery_code"]), (True, "4567"))
+		self.assertEqual(a.default_ask_back("delivery", {"invoice": "I", "delivery_code_required": True, "delivery_code": None}), "الكود كام؟")
+		self.assertIsNone(a.default_ask_back("delivery", {"invoice": "I", "delivery_code_required": True, "delivery_code": "1"}))
+		self.assertIsNone(a.default_ask_back("delivery", {"invoice": "I", "delivery_code_required": False, "delivery_code": None}))
+
+	def test_handover_queue_hides_what_respond_refuses(self):
+		res = {"waiting_for_me": [
+			{"name": "H1", "can_respond": True, "kind": "Handover", "items": []},
+			{"name": "H2", "can_respond": True, "kind": "Dispatch", "items": []},
+			{"name": "H3", "can_confirm_named": True, "kind": "Handover", "items": []},
+		]}
+		mod = types.ModuleType("jarz_pos.api.stock_handover")
+		mod.list_handovers = lambda: res
+		with mock.patch.dict(sys.modules, {"jarz_pos.api.stock_handover": mod}), mock.patch("jarz_pos.api.stock_handover", mod, create=True):
+			rows = a._pending_of("handover")
+		self.assertEqual([r["name"] for r in rows], ["H1"])
+
+	def test_sales_catalog_excludes_other_customers_prices(self):
+		seen = {}
+
+		def sql(query, params, as_dict=False):
+			seen["q"], seen["p"] = query, params
+			return []
+
+		with mock.patch.object(frappe, "db", SimpleNamespace(sql=sql), create=True):
+			a.sales_catalog("PL", customer="CUST-1")
+		self.assertIn("ip.customer", seen["q"])
+		self.assertEqual(seen["p"]["customer"], "CUST-1")
+
+	def test_resume_never_repeats_done_work_even_when_the_status_is_draft(self):
+		import json
+
+		# production: a produced line recorded in final_json is not made again
+		doc = FakeDoc("production")
+		doc.final_json = json.dumps({"_produced": [{"item_code": "A", "qty": 3, "work_order": "WO-1"}]})
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-2"}]})
+		draft = {"lines": [{"item_code": "A", "bom_name": "B1", "qty": 3}, {"item_code": "C", "bom_name": "B2", "qty": 1}]}
+		self.run_confirm(doc, draft, {("manufacturing", "produce_now"): fn})
+		self.assertEqual([ln["item_code"] for ln in fn.call_args.kwargs["lines"]], ["C"])
+		# approval: a decided item is not decided again
+		doc = FakeDoc("approval")
+		doc.final_json = json.dumps({"_done": [{"name": "X1", "label": "L-X1", "ok": True, "error": None}]})
+		calls = []
+		table = {("expenses", "approve_expense"): lambda name: calls.append(name) or {"success": True}}
+		self.run_confirm(doc, {"action": "approve", "queue": "expense", "items": self.items("X1", "X2")}, table)
+		self.assertEqual(calls, ["X2"])
+		# sales_order: the checkpointed invoice is reused, no second invoice
+		doc = FakeDoc("sales_order")
+		doc.final_json = json.dumps({"_done": [{"invoice": "ACC-SINV-5"}]})
+		creator = mock.Mock()
+		with mock.patch.object(a, "_find_prior_invoice", return_value=None):
+			out = self.run_confirm(doc, self.so_draft(), {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(creator))
+		creator.assert_not_called()
+		self.assertEqual(out["result_name"], "ACC-SINV-5")
+
+	def so_draft(self, **over):
+		d = {
+			"customer": "CUST-1", "pos_profile": "Nasr City", "pickup": 0, "payment_type": "cash",
+			"delivery_datetime": "2026-12-04 17:00:00", "shipping_address": "ADDR-1", "notes": None,
+			"lines": [{"item_code": "TIRA-M", "qty": 2, "rate": 1}, {"item_code": "LOTUS-L", "qty": 1, "rate": 1}],
+		}
+		d.update(over)
+		return d
+
+	def so_patches(self, creator, *more):
+		return [
+			mock.patch.object(a, "item_rates", return_value={"TIRA-M": 100.0, "LOTUS-L": 150.0}),
+			mock.patch.object(a, "_invoice_creator", return_value=creator),
+			mock.patch.object(a, "_check_territory"),
+			*more,
+		]
+
+	def test_sales_order_creates_with_server_rates_and_the_guards(self):
+		import json
+
+		doc = FakeDoc("sales_order")
+		seen = []
+		creator = mock.Mock(side_effect=lambda **kw: seen.append(doc.status) or {"success": True, "invoice_name": "ACC-SINV-9"})
+		guard = mock.Mock()
+		out = self.run_confirm(doc, self.so_draft(), {("invoices", "_guard_branch_sale"): guard}, patches=self.so_patches(creator))
+		kw = creator.call_args.kwargs
+		self.assertEqual(json.loads(kw["cart_json"]), [{"item_code": "TIRA-M", "qty": 2.0, "rate": 100.0}, {"item_code": "LOTUS-L", "qty": 1.0, "rate": 150.0}])
+		self.assertEqual(
+			(kw["customer_name"], kw["pos_profile_name"], kw["required_delivery_datetime"], kw["shipping_address_name"], kw["payment_type"], kw["pickup"], kw["channel"]),
+			("CUST-1", "Nasr City", "2026-12-04 17:00:00", "ADDR-1", "cash", False, "flutter"),
+		)
+		guard.assert_called_once_with("Nasr City", action_label="creating an order")
+		self.assertEqual(seen, ["Posting"])
+		self.assertEqual((doc.status, out["result_doctype"], out["result_name"]), ("Confirmed", "Sales Invoice", "ACC-SINV-9"))
+
+	def test_sales_order_validation(self):
+		creator = mock.Mock()
+		guard = mock.Mock()
+		bad = [
+			self.so_draft(lines=[]),
+			self.so_draft(payment_type="card"),
+			self.so_draft(shipping_address=None),
+			self.so_draft(delivery_datetime=None),
+			self.so_draft(lines=[{"item_code": "TIRA-M", "qty": 0}]),
+			self.so_draft(lines=[{"item_code": "NOPRICE", "qty": 1}]),
+		]
+		for draft in bad:
+			doc = FakeDoc("sales_order")
+			with self.assertRaises(Thrown):
+				self.run_confirm(doc, draft, {("invoices", "_guard_branch_sale"): guard}, patches=self.so_patches(creator))
+		for missing in ("customer", "pos_profile"):
+			with self.assertRaises(Thrown):
+				self.run_confirm(
+					FakeDoc("sales_order"), self.so_draft(**{missing: None}), {("invoices", "_guard_branch_sale"): guard},
+					patches=self.so_patches(creator),
+				)
+		creator.assert_not_called()
+		creator = mock.Mock(return_value={"success": True, "invoice_name": "I"})
+		self.run_confirm(
+			FakeDoc("sales_order"), self.so_draft(pickup=1, shipping_address=None, delivery_datetime=None),
+			{("invoices", "_guard_branch_sale"): guard}, patches=self.so_patches(creator),
+		)
+		self.assertTrue(creator.call_args.kwargs["pickup"])
+
+	def test_sales_order_a_refused_guard_creates_nothing(self):
+		def refuse(profile, action_label):
+			raise Thrown("No open shift")
+
+		creator = mock.Mock()
+		doc = FakeDoc("sales_order")
+		with self.assertRaises(Thrown):
+			self.run_confirm(doc, self.so_draft(), {("invoices", "_guard_branch_sale"): refuse}, patches=self.so_patches(creator))
+		creator.assert_not_called()
+		self.assertEqual(doc.status, "Failed")
+
+	def test_sales_order_retry_finds_the_invoice_instead_of_creating_another(self):
+		doc = FakeDoc("sales_order", status="Failed")
+		creator = mock.Mock()
+		with mock.patch.object(a, "_find_prior_invoice", return_value="ACC-SINV-7") as find:
+			out = self.run_confirm(doc, self.so_draft(), {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(creator))
+		creator.assert_not_called()
+		find.assert_called_once()
+		self.assertEqual((out["result_name"], doc.status), ("ACC-SINV-7", "Confirmed"))
+
+	def test_sales_order_first_attempt_does_not_search_and_a_recorded_invoice_is_reused(self):
+		import json
+
+		creator = mock.Mock(return_value={"success": True, "invoice_name": "I1"})
+		with mock.patch.object(a, "_find_prior_invoice") as find:
+			self.run_confirm(FakeDoc("sales_order"), self.so_draft(), {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(creator))
+		find.assert_not_called()
+		doc = FakeDoc("sales_order", status="Failed")
+		doc.final_json = json.dumps({"_done": [{"invoice": "ACC-SINV-5"}]})
+		creator2 = mock.Mock()
+		out = self.run_confirm(doc, self.so_draft(), {("invoices", "_guard_branch_sale"): mock.Mock()}, patches=self.so_patches(creator2))
+		creator2.assert_not_called()
+		self.assertEqual(out["result_name"], "ACC-SINV-5")
+
+	def test_sales_order_checkpoints_the_invoice_before_the_note(self):
+		import json
+
+		doc = FakeDoc("sales_order")
+		finals = []
+		creator = mock.Mock(return_value={"success": True, "invoice_name": "ACC-SINV-3"})
+
+		def note(**kw):
+			finals.append(json.loads(doc.final_json))
+			raise Thrown("note failed")
+
+		out = self.run_confirm(
+			doc, self.so_draft(notes="بدون سكر"),
+			{("invoices", "_guard_branch_sale"): mock.Mock(), ("kanban", "add_invoice_note"): note},
+			patches=self.so_patches(creator),
+		)
+		self.assertEqual(finals[0]["_done"], [{"invoice": "ACC-SINV-3"}])
+		self.assertEqual((doc.status, out["result"]["note_saved"]), ("Confirmed", False))
+
+	def test_find_prior_invoice_compares_the_item_set(self):
+		doc = FakeDoc("sales_order")
+		doc.creation = datetime.datetime(2026, 12, 3, 11, 0)
+		cart = [{"item_code": "A", "qty": 2.0}, {"item_code": "B", "qty": 1.0}]
+
+		def get_all(doctype, **kw):
+			if doctype == "Sales Invoice":
+				return ["SI-1", "SI-2"]
+			return {
+				"SI-1": [{"item_code": "A", "qty": 2}],
+				"SI-2": [{"item_code": "A", "qty": 2}, {"item_code": "B", "qty": 1}],
+			}[kw["filters"]["parent"]]
+
+		with mock.patch.object(frappe, "get_all", side_effect=get_all, create=True):
+			self.assertEqual(a._find_prior_invoice(doc, "C", cart), "SI-2")
+			self.assertIsNone(a._find_prior_invoice(doc, "C", [{"item_code": "A", "qty": 3.0}, {"item_code": "B", "qty": 1.0}]))
+
+	def test_weekly_roster_confirm_runs_dry_run_zero(self):
+		import json
+
+		doc = FakeDoc("roster_change")
+		fn = mock.Mock(return_value={"success": True, "applied": True, "change_count": 4, "start": "2026-12-04"})
+		draft = {"action": "day_off", "employee": "E1", "date": "2026-12-04", "off_type": "Weekly Off", "repeat_weekly": True, "preview": {"x": 1}}
+		out = self.run_confirm(doc, draft, {("roster", "apply_weekly_change"): fn, ("roster", "set_day_off"): mock.Mock(side_effect=AssertionError)})
+		self.assertEqual(fn.call_args.kwargs["dry_run"], 0)
+		self.assertEqual(json.loads(fn.call_args.kwargs["payload"]), {"employee": "E1", "date": "2026-12-04", "action": "day_off", "off_type": "Weekly Off"})
+		self.assertEqual((doc.status, out["result_doctype"], out["result_name"]), ("Confirmed", None, None))
+		self.assertIn("4 day", out["message"])
+		shift = {"action": "shift", "employee": "E1", "date": "2026-12-04", "shift_type": "Branch Evening", "repeat_weekly": True}
+		fn.reset_mock()
+		self.run_confirm(FakeDoc("roster_change"), shift, {("roster", "apply_weekly_change"): fn})
+		self.assertEqual(json.loads(fn.call_args.kwargs["payload"])["action"], "assign")
+
+
+class V3PromptTest(unittest.TestCase):
+	def test_prompt_teaches_ask_back_weekly_and_the_question_kinds(self):
+		for needle in ("ask_back", "كل جمعة", "repeat_weekly", "PENDING APPROVALS", "RECENT CONFIRMED", "SALES ITEMS", "ask:"):
+			self.assertIn(needle, a.SYSTEM_PROMPT)
+		self.assertIn("REQUIRED", a.SYSTEM_PROMPT)
+
+	def test_revision_block(self):
+		text = a.user_prompt_text("خليها 25", None, None, False, {"raw": {"kind": "production"}, "draft": {"lines": []}, "ask_back": "كام؟"})
+		self.assertTrue(text.startswith("REVISION"))
+		self.assertIn("You asked him: كام؟", text)
+		self.assertNotIn("REVISION", a.user_prompt_text("x", None, None, False))
+
+
+class V3EndpointsTest(unittest.TestCase):
+	def test_endpoints_exist_and_delegate(self):
+		from jarz_pos.api import assistant as api
+
+		with mock.patch.object(frappe, "session", SimpleNamespace(user="u@x")):
+			with mock.patch.object(a, "get_request", return_value={"request": "R"}) as g:
+				self.assertEqual(api.get_request("R"), {"request": "R"})
+				g.assert_called_once_with("u@x", "R")
+			with mock.patch.object(a, "run_briefing", return_value={"answer": "b"}) as b:
+				self.assertEqual(api.briefing(), {"answer": "b"})
+				b.assert_called_once_with("u@x")
+			with mock.patch.object(a, "interpret", return_value={}) as i:
+				api.interpret(text="x", follow_up_of="AST-1")
+				self.assertEqual(i.call_args.kwargs["follow_up_of"], "AST-1")

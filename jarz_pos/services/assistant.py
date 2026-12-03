@@ -50,8 +50,14 @@ ACTION_KINDS = (
 	"order_note",
 	"label_order",
 	"roster_change",
+	# Version 3
+	"approval",
+	"undo",
+	"delivery",
+	"sales_order",
 )
-QUESTION_KINDS = ("stock_question", "business_question")
+#: ``ask`` is read-only Q&A answered by ``assistant_ask`` (tools, never writes).
+QUESTION_KINDS = ("stock_question", "business_question", "ask")
 ALL_KINDS = (*ACTION_KINDS, *QUESTION_KINDS, "unsupported")
 CONFIDENCE = ("high", "medium", "low")
 PAYMENT_OPTIONS = ("cash", "instapay")
@@ -61,10 +67,17 @@ ANSWER_KINDS = (*QUESTION_KINDS, "unsupported")
 #: requests are marked ``Posting`` (committed) before the target runs. ``production`` commits per line,
 #: ``kanban.add_invoice_note`` commits after inserting the note. Every other target was grepped for
 #: ``frappe.db.commit`` (2026-12-03) and does not.
-COMMITTING_KINDS = frozenset({"production", "order_note"})
+#: Version 3: ``approval`` (``confirm_receipt`` commits, and every item is checkpointed), ``undo``
+#: (``kanban.cancel_invoice`` commits) and ``sales_order`` (the invoice must never be created twice).
+COMMITTING_KINDS = frozenset({"production", "order_note", "approval", "undo", "sales_order"})
 MAX_ACTIONS = 5
 BUSINESS_TOPICS = ("sales", "cash", "supplier_owed")
 PRIORITIES = ("Normal", "High", "Urgent")
+APPROVAL_QUEUES = ("expense", "receipt", "handover", "purchase_request")
+MAX_APPROVAL_ITEMS = 20
+MAX_RECENT = 15
+#: The progress record a COMMITTING kind keeps in ``final_json``: what earlier attempts already did.
+PROGRESS_KEY = {"production": "_produced", "approval": "_done", "sales_order": "_done"}
 
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _MARKS = re.compile("[ً-ٰٟـ]")  # Arabic diacritics and tatweel
@@ -74,7 +87,9 @@ STAFF_INSTRUCTION = (
 	"This is a short voice note from a staff member of an Egyptian dessert company, in Egyptian Arabic, "
 	"about purchases from suppliers, expenses, production batches, stock counts, purchase requests (things "
 	"we need to buy), payments to suppliers, sending stock to branches, a question about stock or sales, "
-	"rent or salary payments, visits to B2B customers, tasks, order notes, label orders or shift changes. "
+	"rent or salary payments, visits to B2B customers, tasks, order notes, label orders, shift changes, "
+	"approving or rejecting requests, taking back something done, a courier's delivery, phone orders for "
+	"customers, or any question about recipes, quantities, prices or numbers. "
 	"Transcribe it verbatim. Write every number as Western digits (0-9), never Arabic-Indic. "
 	"Keep item and supplier names exactly as spoken. Output only the transcript, nothing else."
 )
@@ -156,6 +171,9 @@ _ITEM = _obj(
 				"off_type": _STR,
 				"cover_shift_type": _STR,
 				"priority": _STR,
+				# Version 3
+				"ask_back": _STR,
+				"repeat_weekly": {"type": "boolean"},
 			}
 		),
 		"lines": {
@@ -314,6 +332,32 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"off_type": h.get("off_type"),
 			"cover_shift_type": h.get("cover_shift_type"),
 			"notes": h.get("body"),
+			"repeat_weekly": h.get("repeat_weekly"),
+		},
+		"ask": lambda: {"question": h.get("body")},
+		"approval": lambda: {
+			"action": h.get("target"),
+			"queue": h.get("ref"),
+			"ref_text": h.get("ref_text"),
+			"item_codes": h.get("item_codes") or [],
+			"amount": h.get("amount"),
+			"reason": h.get("body"),
+		},
+		"undo": lambda: {"ref": h.get("ref"), "ref_text": h.get("ref_text"), "reason": h.get("body")},
+		"delivery": lambda: {
+			"ref_text": h.get("ref_text"),
+			"amount": h.get("amount"),
+			"recipient": h.get("ref2_text"),
+			"code": h.get("body"),
+		},
+		"sales_order": lambda: {
+			"ref_text": h.get("ref_text"),
+			"pos_profile": h.get("warehouse"),
+			"pickup": h.get("target") == "pickup",
+			"datetime": h.get("datetime"),
+			"payment_option": h.get("payment_option"),
+			"notes": h.get("remarks"),
+			"lines": pick("source_text", "item_code", "qty", "confidence"),
 		},
 		"business_question": lambda: {
 			"topic": h.get("target"),
@@ -366,8 +410,20 @@ month ("ادفع إيجار الدقي لشهر 12", "قبضنا بلال مرت
 شيفت 2 بكرة").
 - business_question: a question about numbers: sales (`target` sales), the cash balance of the branches \
 (cash), or what we owe suppliers (supplier_owed).
-- unsupported: anything else (or a kind the user may not use, see ALLOWED KINDS). Put a short Arabic \
-sentence in `answer` saying what you can do. If the user passed a forced kind, produce that kind.
+- ask: any other READ-ONLY question that needs looking things up or working something out: a recipe or the \
+ingredients for a quantity ("عايز اعمل 50 تيراميسو محتاج كام جبنة؟"), "هل المانجو يكفي لـ 30 جار؟", a price, how \
+much was produced, a comparison, anything with arithmetic. A plain stock count is stock_question and \
+sales / cash / supplier-owed figures are business_question; everything else that asks is `ask`.
+- approval: approving or rejecting what waits for the user's decision: expenses, InstaPay receipts, stock \
+handovers to confirm, item / purchase requests ("وافق على مصروفات أحمد", "ارفض إيصال 16826", "أكد استلام تحويل الدقي").
+- undo: taking back something already confirmed through the assistant ("الغي آخر حاجة", "الغي فاتورة ميلكانا \
+اللي لسه عاملها").
+- delivery: a courier saying he delivered an order and how much he collected ("سلمت 16826 وخدت 450 كاش").
+- sales_order: a phone / B2B ORDER for a customer: items, delivery time, cash or online ("أوردر لمنى عادل 2 \
+تيراميسو ميديم و1 لوتس لارج، توصيل بكرة 5 كاش").
+- unsupported: a request to DO something that is none of the above (or a kind the user may not use, see ALLOWED \
+KINDS). A question is never unsupported: use ask. Put a short Arabic sentence in `answer` saying what you can \
+do. If the user passed a forced kind, produce that kind.
 Each action has `kind`, `note`, `answer`, `say`, `header` and `lines`. Fill only the header fields the chosen \
 kind uses and leave every other field "" (text), 0 (number) or false. `answer` is "" except for unsupported. \
 `say` is ONE short spoken sentence in the user's language and dialect summarising what the draft is, with the \
@@ -402,10 +458,24 @@ body (a note, "" if none); no lines.
 - roster_change: target ("day_off" or "shift"), ref (the employee's id copied from ROSTER EMPLOYEES), ref_text, \
 ref2 (the covering colleague's id), ref2_text, date, shift_type (for "shift": the shift to set, copied from \
 SHIFT TYPES), off_type (for "day_off", copied from OFF TYPES), cover_shift_type (the shift the cover works), \
-body (notes); no lines.
+body (notes), repeat_weekly (true when it repeats every week: "كل جمعة", "كل أسبوع", "every Friday"; then `date` \
+is the first such day); no lines.
 - business_question: target (sales, cash or supplier_owed), period_from and period_to (sales; both "" = today), \
 warehouse (a branch when one is named, copied from USER POS PROFILES), supplier, supplier_text; no lines.
-Unused line fields are 0 or "".
+- ask: body (the whole question as the user said it, with every number); nothing else.
+- approval: target ("approve" or "reject"), ref (the queue: expense, receipt, handover or purchase_request), \
+item_codes (the ids copied from PENDING APPROVALS of that queue that the user means; [] = everything that \
+ref_text matches, or the whole queue when no ref_text), ref_text (the person, branch or order number as said), \
+amount (0 = not said), body (the reason, for a reject); no lines.
+- undo: ref (the id copied from RECENT CONFIRMED; "" = the last one), ref_text (what the user calls it, "" for \
+"the last thing"), body (the reason, "" if none); no lines.
+- delivery: ref_text (the order number), amount (the cash collected, 0 = not said), ref2_text (who received it, \
+"" if not said), body (the customer's delivery code if he said it, digits only, else ""); no lines.
+- sales_order: ref_text (the customer's name or phone as said), warehouse (the branch from USER POS PROFILES, "" = \
+default), target ("pickup" when the customer collects from the branch, else "delivery"), datetime (delivery date \
+and time "YYYY-MM-DD HH:MM:SS", "" if not said), payment_option (cash or instapay), remarks (a note); lines: \
+source_text, item_code (copied from SALES ITEMS), qty, confidence; no prices (the server prices them).
+Every kind may also fill `ask_back` (see rule 18). Unused line fields are 0 or "".
 
 Rules:
 1. Never invent items, suppliers, employees or accounts. `item_code`, `supplier`, `reason_account` and every \
@@ -442,7 +512,24 @@ from (for example "من العهدة" = the custody account); otherwise "".
 15. A kind that is not in ALLOWED KINDS must not be produced: make that action `unsupported` with an `answer` \
 saying so. A reminder about a B2B lead or customer is a journey_note with next_action and next_action_date \
 when task is not allowed.
-16. Names in the lists and in the database are mostly written in Latin letters (employees, leads, customers, labels, suppliers): match an Arabic-spelled name to its list entry by sound (منة = Menna, سيجما = Sigma). For a `ref_text` that has no list to copy from (journey_note, order_note, new_lead), write the name as said and, when it sounds foreign, its likely Latin spelling after a slash: "سيجما / Sigma"."""
+16. Names in the lists and in the database are mostly written in Latin letters (employees, leads, customers, labels, suppliers): match an Arabic-spelled name to its list entry by sound (منة = Menna, سيجما = Sigma). For a `ref_text` that has no list to copy from (journey_note, order_note, new_lead), write the name as said and, when it sounds foreign, its likely Latin spelling after a slash: "سيجما / Sigma".
+17. Choosing between the question kinds: a stock count of items = stock_question; sales, branch cash or what \
+we owe suppliers = business_question; a recipe, an ingredient quantity, a price, production totals, "will it \
+be enough", a calculation, a comparison = ask. unsupported is only for a request to DO something we cannot.
+18. `ask_back` is "" almost always. Fill it with ONE short question in the user's own dialect ONLY when a \
+REQUIRED field of the action is truly missing or ambiguous and no list gives one clear answer: the branch of \
+a transfer ("أي فرع؟"), the quantity ("كام كيلو؟"), which employee, which order, the amount of a payment, \
+which queue. Never ask about an optional field, never ask what the user already said. Still fill every \
+other field you know. When the user answers a question you asked, the message carries the previous action: \
+return the SAME action with the answer applied, as the only action.
+19. A day off or a shift that repeats every week ("بلال أجازة كل جمعة", "منة شيفت الصبح كل اتنين") is \
+roster_change with repeat_weekly true and `date` = the next such weekday from DAYS.
+20. approval: copy the ids from PENDING APPROVALS; "كل" / "all" without a name = leave item_codes [] and \
+ref_text "". A reject always needs a reason in `body`; when the user gave none, leave "" and set ask_back.
+21. sales_order: a bare hour for delivery ("5", "الساعة 5") is the afternoon unless he says morning (5 = 17:00); bundles, boxes and offers (بوكس، عرض، باكدج) are not supported: leave their `item_code` "". \
+The customer, the address and the prices are looked up by the server; do not invent them.
+22. undo: only things confirmed through the assistant (see RECENT CONFIRMED); "الغي" about anything else is \
+unsupported."""
 
 DEFAULT_CAPABILITIES_AR = {
 	"purchase_invoice": "تسجيل فاتورة شراء من مورد",
@@ -461,6 +548,11 @@ DEFAULT_CAPABILITIES_AR = {
 	"label_order": "طلب طباعة ليبل لعميل",
 	"roster_change": "تغيير شيفت أو أجازة",
 	"business_question": "الاستعلام عن المبيعات أو رصيد الكاش أو مستحقات الموردين",
+	"ask": "الإجابة عن أي سؤال: وصفات وكميات خامات وأسعار وحسابات",
+	"approval": "الموافقة أو الرفض على المصروفات والإيصالات والتحويلات وطلبات الشراء",
+	"undo": "التراجع عن آخر حاجة أكدتها",
+	"delivery": "تسجيل تسليم أوردر وتحصيل المبلغ",
+	"sales_order": "تسجيل أوردر تليفون لعميل",
 }
 
 
@@ -681,6 +773,7 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 				f"{o['account']} | {o.get('label')} | {o.get('category')}" for o in ctx["payment_sources"]
 			]
 	lines += _release2_context(ctx)
+	lines += _v3_context(ctx)
 	if ctx["aliases"]:
 		lines.append("\nALIASES learned from past confirmations (wording -> item_code, kind, supplier):")
 		lines += [
@@ -761,6 +854,33 @@ def _release2_context(ctx: dict[str, Any]) -> list[str]:
 	return lines
 
 
+def _v3_context(ctx: dict[str, Any]) -> list[str]:
+	"""Context lines for the Version 3 kinds; each block only when the user may use that kind."""
+	kinds = ctx["kinds"]
+	lines: list[str] = []
+	if kinds.get("approval"):
+		pending = ctx.get("approval_items") or {}
+		lines.append("\nPENDING APPROVALS (queue | id | label | who | amount | date):")
+		for queue in ctx.get("approval_queues") or []:
+			for it in (pending.get(queue) or [])[:MAX_APPROVAL_ITEMS]:
+				amount = _fmt_qty(it.get("amount")) if it.get("amount") is not None else ""
+				lines.append(
+					f"{queue} | {it['name']} | {it.get('label') or ''} | {it.get('who') or ''} | {amount} | {it.get('date') or ''}"
+				)
+	if kinds.get("undo"):
+		lines.append("\nRECENT CONFIRMED (id | kind | what | undoable | when):")
+		for e in (ctx.get("recent_confirmed") or [])[:MAX_RECENT]:
+			state = "already undone" if e.get("undone_by") else ("yes" if undoable_entry(e) else "no")
+			lines.append(f"{e['name']} | {e.get('kind')} | {e.get('label') or ''} | {state} | {e.get('when') or ''}")
+	if kinds.get("sales_order"):
+		lines.append("\nSALES PROFILES (name | warehouse): " + "; ".join(
+			f"{n} | {(ctx.get('profiles') or {}).get(n, '')}" for n in ctx.get("sell_profiles") or []
+		))
+		lines.append("SALES ITEMS (code | name | uom):")
+		lines += [f"{c} | {i.get('item_name')} | {i.get('stock_uom')}" for c, i in (ctx.get("sales_items") or {}).items()]
+	return lines
+
+
 def _item_line(code: str, info: dict[str, Any], rate: bool = True) -> str:
 	others = ",".join(u for u in _item_uoms(info) if u != info.get("stock_uom"))
 	line = f"{code} | {info.get('item_name')} | {info.get('stock_uom')} | {others}"
@@ -769,9 +889,31 @@ def _item_line(code: str, info: dict[str, Any], rate: bool = True) -> str:
 	return line
 
 
-def user_prompt_text(text: str | None, kind: str | None, transcript: str | None, has_image: bool) -> str:
+def revision_text(revision: dict[str, Any]) -> str:
+	"""The block that turns a prompt into "revise this action" (a follow-up answer or a voice edit)."""
+	parts = [
+		"REVISION: the user is answering a question or correcting the action below. Return exactly ONE "
+		"action: the revised one, in the same schema and of the same kind unless he clearly asks for something "
+		"else. Keep every field of the previous action except what he changed or answered.",
+		"Previous action (JSON): " + json.dumps(revision.get("raw") or {}, ensure_ascii=False)[:6000],
+		"What the user sees now (JSON): " + json.dumps(revision.get("draft"), ensure_ascii=False, default=str)[:4000],
+	]
+	if revision.get("ask_back"):
+		parts.append("You asked him: " + str(revision["ask_back"]))
+	return "\n".join(parts)
+
+
+def user_prompt_text(
+	text: str | None,
+	kind: str | None,
+	transcript: str | None,
+	has_image: bool,
+	revision: dict[str, Any] | None = None,
+) -> str:
 	"""The user turn text: the typed words and/or the transcript, fenced as data."""
 	parts = []
+	if revision:
+		parts.append(revision_text(revision))
 	if kind:
 		parts.append(f"Forced kind: {kind}")
 	if has_image:
@@ -814,6 +956,9 @@ def _postprocess_one(
 	``stock_rows(codes, warehouses)``, ``bill_exists(supplier, bill_no)`` and
 	``made_today(codes)``; the Release 2 kinds use the optional ones documented at ``load_context``.
 	"""
+	raw_item = raw
+	header = raw.get("header") if isinstance(raw, dict) else None
+	ask_back = _text(header.get("ask_back")) if isinstance(header, dict) else None
 	raw = unflatten(raw)
 	warnings: list[str] = []
 	gated = (*ACTION_KINDS, *QUESTION_KINDS)
@@ -835,6 +980,10 @@ def _postprocess_one(
 		"warnings": warnings,
 		"draft": None,
 		"rows": None,
+		"ask_back": None,
+		"tools": None,
+		"tokens": (0, 0),
+		"raw": raw_item,
 	}
 	drafts: dict[str, Callable[[dict[str, Any], dict[str, Any], list[str]], dict[str, Any]]] = {
 		"purchase_invoice": _purchase,
@@ -851,18 +1000,31 @@ def _postprocess_one(
 		"order_note": _order_note,
 		"label_order": _label_order,
 		"roster_change": _roster_change,
+		"approval": _approval,
+		"delivery": _delivery,
+		"sales_order": _sales_order,
 	}
 	if kind in drafts:
 		out["draft"] = drafts[kind](raw[kind], ctx, warnings)
+	elif kind == "ask":
+		res = _ask(raw["ask"], ctx, warnings)
+		out.update(answer=res["answer"], rows=res["rows"], tools=res["tools"], say=res["say"], tokens=res["tokens"])
+	elif kind == "undo":
+		out["draft"], out["answer"] = _undo(raw["undo"], ctx, warnings)
 	elif kind == "stock_question":
 		out["rows"], out["answer"] = _stock_question(raw["stock_question"], ctx)
 	elif kind == "business_question":
 		out["rows"], out["answer"] = _business_question(raw["business_question"], ctx, warnings)
 	else:
 		out["answer"] = _text(raw.get("answer")) or capabilities_answer(ctx["kinds"])
-	if kind in ANSWER_KINDS:
+	if (kind in ANSWER_KINDS and kind != "ask") or (kind == "undo" and out["draft"] is None):
 		# What is spoken for an answer is the answer itself, never the model's paraphrase of it.
 		out["say"] = out["answer"]
+	if kind in ACTION_KINDS and out["draft"] is not None:
+		# One short question when the draft cannot do without a field: the model's, else the server's.
+		out["ask_back"] = ask_back or default_ask_back(kind, out["draft"])
+		if out["ask_back"]:
+			out["say"] = out["ask_back"]
 	return out
 
 
@@ -1629,7 +1791,7 @@ def _roster_change(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]
 		warnings.append("Pick the date")
 	elif day < ctx["today"]:
 		warnings.append("The date is in the past")
-	return {
+	draft = {
 		"action": action,
 		"employee": emp,
 		"employee_name": people.get(emp) if emp else None,
@@ -1641,7 +1803,448 @@ def _roster_change(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]
 		"covered_by_name": people.get(cover) if cover else None,
 		"cover_shift_type": cover_shift,
 		"notes": _text(sec.get("notes")),
+		"repeat_weekly": bool(sec.get("repeat_weekly")),
 	}
+	if draft["repeat_weekly"]:
+		draft["preview"] = _weekly_preview(draft, ctx, warnings)
+	return draft
+
+
+def weekly_payload(draft: dict[str, Any]) -> dict[str, Any]:
+	"""The ``roster.apply_weekly_change`` payload of a roster draft (a shift is an ``assign``)."""
+	payload: dict[str, Any] = {
+		"employee": draft.get("employee"),
+		"date": draft.get("date"),
+		"action": "assign" if draft.get("action") == "shift" else "day_off",
+	}
+	if draft.get("action") == "shift":
+		payload["shift_type"] = draft.get("shift_type")
+	else:
+		payload["off_type"] = draft.get("off_type") or "Weekly Off"
+		if draft.get("covered_by"):
+			payload["covered_by"] = draft.get("covered_by")
+			payload["cover_shift_type"] = draft.get("cover_shift_type")
+		if draft.get("notes"):
+			payload["notes"] = draft.get("notes")
+	return payload
+
+
+def _weekly_preview(draft: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any] | None:
+	"""Run the roster's own dry run for a weekly change and show what it reports (nothing is written)."""
+	fn = ctx.get("weekly_preview")
+	ready = draft.get("employee") and draft.get("date") and (draft.get("shift_type") or draft.get("action") == "day_off")
+	if not fn or not ready:
+		return None
+	res = fn(weekly_payload(draft)) or {}
+	if res.get("error"):
+		warnings.append(f"Weekly preview: {res['error']}")
+		return None
+	for w in res.get("warnings") or []:
+		warnings.append(str(w.get("message") if isinstance(w, dict) else w)[:200])
+	count = int(res.get("change_count") or 0)
+	return {
+		"weekday": res.get("weekday"),
+		"start": res.get("start"),
+		"through": res.get("through"),
+		"rota_from": res.get("rota_from"),
+		"change_count": count,
+		"dates": list(res.get("dates") or [])[:8],
+		"kept_count": int(res.get("kept_count") or 0),
+		"text": (
+			f"هيتكرر كل أسبوع من {res.get('start')}: {count} يوم دلوقتي، وبعدها في جدول الشيفتات."
+			+ (f" {int(res.get('kept_count') or 0)} يوم معدّل يدوي هيفضل زي ما هو." if res.get("kept_count") else "")
+		),
+	}
+
+
+# ── Version 3: ask, approval, undo, delivery, sales_order ─────────────────
+
+
+def _ask_failed(text: str = "مقدرتش أجاوب على السؤال ده دلوقتي، جرب تاني بعد شوية.") -> dict[str, Any]:
+	return {"answer": text, "say": text, "rows": [], "tools": [], "tokens": (0, 0)}
+
+
+def _ask(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""Read-only Q&A through ``assistant_ask.answer`` (its tools re-check every gate); never writes."""
+	question = _text(sec.get("question")) or _text(ctx.get("input_text"))
+	if not question:
+		return _ask_failed("اكتب أو قول السؤال بالتفصيل.")
+	fn = ctx.get("ask")
+	if not fn:
+		return _ask_failed()
+	try:
+		res = fn(question) or {}
+	except frappe.PermissionError:
+		return _ask_failed("السؤال ده مش متاح لحسابك.")
+	except Exception as exc:
+		# One failing question must not fail a whole multi-action note.
+		frappe.log_error(title="assistant: ask failed", message=f"{type(exc).__name__}: {exc}"[:500])
+		return _ask_failed()
+	answer = _text(res.get("answer")) or "معنديش إجابة على السؤال ده."
+	rows = [
+		{"label": str(r.get("label") or ""), "value": str(r.get("value") if r.get("value") is not None else "")}
+		for r in res.get("rows") or []
+		if isinstance(r, dict)
+	]
+	tools = [
+		{"name": str(t.get("name") or ""), "summary": str(t.get("summary") or "")}
+		for t in res.get("tools") or []
+		if isinstance(t, dict)
+	]
+	return {
+		"answer": answer,
+		"say": _text(res.get("say")) or answer,
+		"rows": rows,
+		"tools": tools,
+		"tokens": (int(res.get("input_tokens") or 0), int(res.get("output_tokens") or 0)),
+	}
+
+
+def _tokens(text: Any) -> list[str]:
+	return [t for t in normalize_alias(text).split(" ") if t]
+
+
+def _hay(*parts: Any) -> str:
+	return normalize_alias(" ".join(str(p if p is not None else "") for p in parts))
+
+
+def _approval(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""The pending items of one queue the user means, each ticked; the queue lists are the server's own."""
+	allowed = [q for q in (ctx.get("approval_queues") or []) if q in APPROVAL_QUEUES]
+	pending = ctx.get("approval_items") or {}
+	action = sec.get("action") if sec.get("action") in ("approve", "reject") else None
+	if not action:
+		warnings.append("Say whether to approve or reject")
+	queue = sec.get("queue") if sec.get("queue") in APPROVAL_QUEUES else None
+	if queue and queue not in allowed:
+		warnings.append(f"You cannot decide {queue} requests")
+		queue = None
+	if not queue and len(allowed) == 1:
+		queue = allowed[0]
+	if not queue:
+		warnings.append("Pick what to approve: expenses, receipts, handovers or purchase requests")
+	items = [dict(i) for i in (pending.get(queue) or [])] if queue else []
+	picked = {str(c).strip() for c in sec.get("item_codes") or [] if str(c or "").strip()}
+	said = _text(to_western_digits(sec.get("ref_text")))
+	amount = round(_num(sec.get("amount")), 2)
+	filtered = False
+	if picked:
+		items = [i for i in items if i["name"] in picked]
+		filtered = True
+	elif said:
+		tokens = _tokens(said)
+		items = [i for i in items if all(t in _hay(i.get("label"), i.get("who"), i.get("name"), i.get("date"), i.get("amount")) for t in tokens)]
+		filtered = True
+	if amount > 0:
+		items = [i for i in items if abs(_num(i.get("amount")) - amount) < 0.01]
+		filtered = True
+	if queue and not items:
+		warnings.append(
+			"No pending request matches what you said" if filtered else "Nothing is waiting in this queue"
+		)
+	elif queue and not filtered:
+		warnings.append(f"No filter was said: all {min(len(items), MAX_APPROVAL_ITEMS)} waiting items are ticked")
+	if len(items) > MAX_APPROVAL_ITEMS:
+		warnings.append(f"Only the first {MAX_APPROVAL_ITEMS} of {len(items)} matches are listed")
+		items = items[:MAX_APPROVAL_ITEMS]
+	reason = _text(sec.get("reason"))
+	if action == "reject" and not reason:
+		warnings.append("A reason is required to reject")
+	return {
+		"action": action,
+		"queue": queue,
+		"reason": reason,
+		"items": [
+			{
+				"name": i["name"],
+				"label": i.get("label"),
+				"amount": i.get("amount"),
+				"who": i.get("who"),
+				"date": i.get("date"),
+				"selected": True,
+			}
+			for i in items
+		],
+	}
+
+
+#: Kinds the assistant can take back (anything else gets an explanation, see ``undo_plan``).
+UNDO_KINDS = (
+	"expense",
+	"journey_note",
+	"task",
+	"label_order",
+	"roster_change",
+	"stock_transfer",
+	"purchase_request",
+	"purchase_invoice",
+	"monthly_payment",
+	"sales_order",
+)
+UNDO_EXPLAIN = {
+	"production": "الإنتاج اللي اتسجل مينفعش يتلغى من المساعد. لو في غلط اعمل تسوية من شاشة التصنيع.",
+	"inventory_count": "الجرد اللي اتسجل مينفعش يتلغى من المساعد. اعمل جرد جديد من شاشة الجرد.",
+	"supplier_payment": "دفعة المورد اللي اتسجلت مينفعش تتلغى من المساعد. راجعها من شاشة المشتريات.",
+	"order_note": "ملاحظة الأوردر مينفعش تتشال من المساعد. افتح الأوردر في التطبيق.",
+	"new_lead": "العميل المحتمل اللي اتضاف مينفعش يتمسح من المساعد. من شاشة العملاء علّمه مش مناسب.",
+	"approval": "الموافقة أو الرفض مينفعش يتراجع عنه من المساعد.",
+	"delivery": "تسليم الأوردر مينفعش يتلغى من المساعد. كلم المدير.",
+}
+UNDO_FILLER = frozenset(
+	{"فاتوره", "فاتورة", "اوردر", "الاوردر", "اخر", "اخيره", "الاخيره", "اللي", "لسه", "عاملها", "عاملها", "invoice", "order"}
+)
+UNDO_DEFAULT_EXPLAIN = "مينفعش ألغي ده من المساعد، افتح التطبيق وعدّله من شاشته."
+
+
+def undoable_entry(entry: dict[str, Any]) -> bool:
+	"""Whether a recent confirmed request is of a kind the assistant can take back (cheap, no database)."""
+	kind = entry.get("kind")
+	if kind == "roster_change":
+		return entry.get("result_doctype") == "Jarz Roster Day Off" and not entry.get("repeat_weekly")
+	return kind in UNDO_KINDS
+
+
+def _undo(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> tuple[dict[str, Any] | None, str | None]:
+	"""``(draft, None)`` for the request to take back, or ``(None, explanation)`` when it cannot be."""
+	recent = ctx.get("recent_confirmed") or []
+	if not recent:
+		return None, "مفيش حاجة اتأكدت من المساعد عشان ألغيها."
+	ref, said = _text(sec.get("ref")), _text(to_western_digits(sec.get("ref_text")))
+	entry = None
+	if ref:
+		entry = next((e for e in recent if e.get("name") == ref), None)
+	if entry is None and said:
+		tokens = _tokens(said)
+
+		def hay_of(e: dict[str, Any]) -> str:
+			return _hay(e.get("label"), e.get("result_name"), e.get("kind"), e.get("name"))
+
+		found = [e for e in recent if all(t in hay_of(e) for t in tokens)]
+		if not found:
+			# "فاتورة ميلكانا": drop the filler words and match on what is left (newest first)
+			key = [t for t in tokens if len(t) > 2 and t not in UNDO_FILLER]
+			found = [e for e in recent if key and any(t in hay_of(e) for t in key)]
+		if len(found) > 1:
+			warnings.append(f"Several confirmed requests match '{said}': the newest was picked")
+		entry = found[0] if found else None
+	elif entry is None and not ref:
+		# "the last thing": the newest request that is still standing, even when it cannot be undone.
+		entry = next((e for e in recent if not e.get("undone_by")), None)
+	if entry is None:
+		return None, "مش لاقي الحاجة دي في آخر اللي أكدته من المساعد."
+	if entry.get("undone_by"):
+		return None, "ده اتلغى قبل كده."
+	if not undoable_entry(entry):
+		return None, UNDO_EXPLAIN.get(entry.get("kind"), UNDO_DEFAULT_EXPLAIN)
+	plan = (ctx.get("undo_plan") or undo_plan)(entry)
+	if plan.get("error"):
+		return None, str(plan["error"])
+	return undo_draft(entry, plan, _text(sec.get("reason"))), None
+
+
+def undo_draft(entry: dict[str, Any], plan: dict[str, Any], reason: str | None) -> dict[str, Any]:
+	return {
+		"original": entry["name"],
+		"original_kind": entry["kind"],
+		"result_doctype": entry.get("result_doctype"),
+		"result_name": entry.get("result_name"),
+		"label": entry.get("label"),
+		"undo": plan["undo"],
+		"effect": plan["effect"],
+		"needs_reason": bool(plan.get("needs_reason")),
+		"reason": reason,
+	}
+
+
+def _number_of(invoice: str) -> str:
+	"""The order number staff say: the digits after the last dash of a Sales Invoice name."""
+	return str(invoice or "").rsplit("-", 1)[-1]
+
+
+def _delivery(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""The invoice of the courier's own run named by number; the collected amount is checked against it."""
+	run = (ctx["courier_run"]() if ctx.get("courier_run") else []) or []
+	said = _text(to_western_digits(sec.get("ref_text")))
+	digits = re.sub(r"\D", "", said or "")
+	found = [
+		r
+		for r in run
+		if digits and digits in (str(r.get("number") or ""), _number_of(r["name"]), str(r.get("woo_order_id") or ""))
+	]
+	if not found and said and not digits:
+		found = [r for r in run if all(t in _hay(r.get("customer_name")) for t in _tokens(said))]
+	if not found and not said and len(run) == 1:
+		found = run
+	inv = found[0] if found else None
+	if len(found) > 1:
+		warnings.append("Several of your orders match: " + ", ".join(str(r.get("number") or r["name"]) for r in found[:5]))
+		inv = None
+	if not inv:
+		warnings.append("Pick the order: it is not on your delivery run" if said else "Say which order you delivered")
+	code_required = bool(ctx["delivery_code_required"]()) if ctx.get("delivery_code_required") else False
+	collected = round(_num(sec.get("amount")), 2)
+	outstanding = round(_num(inv.get("outstanding")), 2) if inv else None
+	if inv and collected <= 0 and outstanding:
+		warnings.append(f"The collected amount was not said; the customer owes {_fmt_money(outstanding)}")
+	elif inv and outstanding is not None and abs(collected - outstanding) > 0.01 and collected > 0:
+		warnings.append(
+			f"You collected {_fmt_money(collected)} but the order shows {_fmt_money(outstanding)} to collect"
+		)
+	return {
+		"invoice": inv["name"] if inv else None,
+		"invoice_label": (
+			f"{inv.get('number') or _number_of(inv['name'])} · {inv.get('customer_name') or ''} · {_fmt_money(outstanding)}"
+			if inv
+			else None
+		),
+		"invoice_text": said,
+		"collected_amount": collected if collected > 0 else None,
+		"outstanding": outstanding,
+		"recipient_name": _text(sec.get("recipient")),
+		"delivery_code_required": code_required,
+		"delivery_code": re.sub(r"\D", "", to_western_digits(sec.get("code"))) or None,
+	}
+
+
+def _pick_customer(text: str | None, ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any] | None:
+	if not text:
+		warnings.append("Pick the customer")
+		return None
+	found = (ctx["find_customers"](text) if ctx.get("find_customers") else []) or []
+	exact = [c for c in found if (c.get("label") or "").casefold() == text.casefold() or str(c.get("mobile") or "") == re.sub(r"\D", "", text)]
+	if len(exact) == 1:
+		return exact[0]
+	if len(found) == 1:
+		return found[0]
+	if found:
+		warnings.append(
+			f"Several customers match '{text}': " + ", ".join(str(c.get("label")) for c in found[:5]) + " (pick one)"
+		)
+	else:
+		warnings.append(f"No customer matches '{text}'")
+	return None
+
+
+def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""A phone order: customer, priced lines, slot, address, payment. Prices and addresses are the server's."""
+	said = _text(sec.get("ref_text"))
+	customer = _pick_customer(said, ctx, warnings)
+	profiles: list[str] = list(ctx.get("sell_profiles") or [])
+	wanted = _profile_filter(sec.get("pos_profile"), ctx.get("profiles") or {})
+	profile = wanted if wanted in profiles else None
+	if wanted and not profile:
+		warnings.append(f"You cannot sell on '{wanted}' right now (no open shift or not your branch)")
+	if not profile and ctx.get("request_profile") in profiles:
+		profile = ctx["request_profile"]
+	if not profile and profiles:
+		profile = profiles[0]
+	if not profile:
+		warnings.append("Pick the branch")
+	catalog: dict[str, dict[str, Any]] = ctx.get("sales_items") or {}
+	rates = (ctx["item_rates"](profile, list(catalog), customer["name"] if customer else None) if ctx.get("item_rates") and profile else {}) or {}
+	lines = []
+	for n, ln in enumerate(sec.get("lines") or [], 1):
+		code = _text(ln.get("item_code"))
+		info = catalog.get(code) if code else None
+		source = _text(ln.get("source_text"))
+		qty = _num(ln.get("qty"))
+		low = info is None or qty <= 0
+		if code and not info:
+			warnings.append(f"Line {n}: '{code}' cannot be sold from here (bundles are not supported)")
+		elif not info:
+			warnings.append(f"Line {n}: '{source or ''}' was not matched to an item")
+		elif qty <= 0:
+			warnings.append(f"Line {n}: quantity is missing")
+		rate = rates.get(code) if info else None
+		if info and rate is None:
+			warnings.append(f"Line {n}: {code} has no price on this branch's price list")
+			low = True
+		lines.append(
+			{
+				"source_text": source,
+				"item_code": code if info else None,
+				"item_name": info.get("item_name") if info else None,
+				"qty": qty,
+				"rate": rate,
+				"amount": round(qty * rate, 2) if rate is not None and qty > 0 else None,
+				"confidence": _conf(ln.get("confidence"), low),
+			}
+		)
+	if not lines:
+		warnings.append("The order has no items")
+	pickup = 1 if sec.get("pickup") else 0
+	address = (ctx["customer_address"](customer["name"]) if ctx.get("customer_address") and customer else None) or None
+	if customer and not pickup and not address:
+		warnings.append("This customer has no shipping address: add one in the app or make it a pickup")
+	slot = _datetime(sec.get("datetime"))
+	if slot and slot[:10] < ctx["today"]:
+		warnings.append("The delivery time is in the past; it was cleared")
+		slot = None
+	if not slot and not pickup:
+		warnings.append("Pick the delivery date and time")
+	pay = sec.get("payment_option")
+	payment_type = "online" if pay == "instapay" else "cash"
+	return {
+		"customer": customer["name"] if customer else None,
+		"customer_label": customer.get("label") if customer else None,
+		"customer_text": said,
+		"pos_profile": profile,
+		"lines": lines,
+		"delivery_datetime": slot,
+		"shipping_address": address.get("name") if address else None,
+		"shipping_address_label": address.get("label") if address else None,
+		"pickup": pickup,
+		"payment_type": payment_type,
+		"total": round(sum(ln["amount"] or 0 for ln in lines), 2),
+		"notes": _text(sec.get("notes")),
+	}
+
+
+def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
+	"""A question for the one thing a draft cannot do without, when the model did not ask (Egyptian Arabic)."""
+	if not draft:
+		return None
+	lines = [ln for ln in draft.get("lines") or [] if isinstance(ln, dict)]
+	if kind in ("production", "purchase_request", "stock_transfer", "inventory_count"):
+		qty_key = "counted_qty" if kind == "inventory_count" else "qty"
+		if kind == "stock_transfer" and not draft.get("to_warehouse"):
+			return "أي فرع؟"
+		if kind == "stock_transfer" and not draft.get("from_warehouse"):
+			return "هتبعت من فين؟"
+		if not any(ln.get("item_code") for ln in lines):
+			return "أي صنف بالظبط؟"
+		if any(ln.get("item_code") and _num(ln.get(qty_key)) <= 0 for ln in lines):
+			return "كام الكمية؟"
+	elif kind == "expense" and _num(draft.get("amount")) <= 0:
+		return "كام المبلغ؟"
+	elif kind == "supplier_payment":
+		if not draft.get("supplier"):
+			return "تدفع لأنهي مورد؟"
+		if _num(draft.get("amount")) <= 0:
+			return "كام المبلغ؟"
+	elif kind == "roster_change":
+		if not draft.get("employee"):
+			return "مين الموظف؟"
+		if not draft.get("date"):
+			return "في أنهي يوم؟"
+	elif kind == "approval":
+		if not draft.get("action"):
+			return "توافق ولا ترفض؟"
+		if not draft.get("queue"):
+			return "تقصد مصروفات ولا إيصالات ولا تحويلات ولا طلبات شراء؟"
+		if draft.get("action") == "reject" and not draft.get("reason"):
+			return "إيه سبب الرفض؟"
+	elif kind == "delivery":
+		if not draft.get("invoice"):
+			return "أنهي أوردر سلمته؟"
+		if draft.get("delivery_code_required") and not draft.get("delivery_code"):
+			return "الكود كام؟"
+	elif kind == "sales_order":
+		if not draft.get("customer") and not draft.get("customer_text"):
+			return "الأوردر لمين؟"
+		if not any(ln.get("item_code") for ln in lines):
+			return "إيه الأصناف والكميات؟"
+	return None
 
 
 def _business_question(
@@ -2303,6 +2906,503 @@ def cash_summary() -> dict[str, Any]:
 	return manager.get_manager_dashboard_summary()
 
 
+# ── Version 3: lookups for approval, undo, delivery, sales_order, weekly roster, ask ──────────────
+
+
+def v3_kinds(
+	base: dict[str, bool],
+	queues: list[str],
+	can_deliver: bool = False,
+	sell_profiles: list[str] | None = None,
+) -> dict[str, bool]:
+	"""The Version 3 kinds from the original ones and the live gates of their targets.
+
+	``ask`` follows the assistant at all (every tool re-checks its own gate); ``undo`` follows any kind the
+	assistant can confirm (the undo itself runs the target's own gate).
+	"""
+	return {
+		"ask": any(base.values()),
+		"approval": bool(queues),
+		"undo": any(v for k, v in base.items() if k in ACTION_KINDS),
+		"delivery": bool(can_deliver),
+		"sales_order": bool(sell_profiles),
+	}
+
+
+def _gate(fn: Callable[[], Any]) -> bool:
+	try:
+		return bool(fn())
+	except Exception:
+		return False
+
+
+def approval_queue_keys(can_transfer: bool = False) -> list[str]:
+	"""Which approval queues the caller may decide, each by the gate of the endpoint that acts on it."""
+	from jarz_pos.constants import ROLES
+
+	out: list[str] = []
+	try:
+		from jarz_pos.api import expenses
+
+		if _gate(expenses._is_manager):
+			out.append("expense")
+	except Exception:
+		pass
+	try:
+		from jarz_pos.api import payment_receipts
+
+		if _gate(lambda: payment_receipts._has_payment_receipt_confirm_access(None)):
+			out.append("receipt")
+	except Exception:
+		pass
+	# The handover screen's gate depends on sides and shifts, not only roles (``list_handovers`` marks
+	# each row ``can_respond``); the role part is what a user with no side at all lacks.
+	if can_transfer or _gate(lambda: set(frappe.get_roles()) & set(ROLES.STOCK_TRANSFER)):
+		out.append("handover")
+	try:
+		from jarz_pos.api import purchase_request
+
+		if _gate(purchase_request._can_review):
+			out.append("purchase_request")
+	except Exception:
+		pass
+	return out
+
+
+def _user_names(users: list[Any]) -> dict[str, str]:
+	wanted = sorted({str(u) for u in users if u})
+	if not wanted:
+		return {}
+	try:
+		rows = frappe.get_all(
+			"User", filters={"name": ["in", wanted]}, fields=["name", "full_name"], limit_page_length=0
+		)
+	except Exception:
+		return {}
+	return {r["name"]: r.get("full_name") or r["name"] for r in rows}
+
+
+def _day(value: Any) -> str | None:
+	return str(value)[:10] if value else None
+
+
+def approval_pending(queues: list[str]) -> dict[str, list[dict[str, Any]]]:
+	"""The waiting items of each queue as ``{name, label, amount, who, date}`` (the queue's own list, newest first)."""
+	out: dict[str, list[dict[str, Any]]] = {}
+	for queue in queues:
+		try:
+			out[queue] = _pending_of(queue)[:MAX_APPROVAL_ITEMS * 2]
+		except Exception as exc:
+			_log_lookup(f"approval {queue}", exc)
+			out[queue] = []
+	return out
+
+
+def _pending_of(queue: str) -> list[dict[str, Any]]:
+	from jarz_pos.constants import STATUS
+
+	if queue == "expense":
+		rows = frappe.get_all(
+			"Jarz Expense Request",
+			filters={"docstatus": 0, "status": STATUS.PENDING_APPROVAL},
+			fields=["name", "amount", "reason_label", "reason_account", "requested_by", "expense_date", "pos_profile", "remarks"],
+			order_by="creation desc",
+			limit_page_length=60,
+		)
+		names = _user_names([r.get("requested_by") for r in rows])
+		return [
+			{
+				"name": r["name"],
+				"label": " · ".join(
+					str(x) for x in (r.get("reason_label") or r.get("reason_account"), r.get("pos_profile"), r.get("remarks")) if x
+				)[:120],
+				"amount": round(float(r.get("amount") or 0), 2),
+				"who": names.get(r.get("requested_by")) or r.get("requested_by"),
+				"date": _day(r.get("expense_date")),
+			}
+			for r in rows
+		]
+	if queue == "receipt":
+		from jarz_pos.api import payment_receipts
+
+		rows = payment_receipts.list_payment_receipts(status=payment_receipts.RECEIPT_STATUS_UNCONFIRMED) or []
+		names = _user_names([r.get("uploaded_by") for r in rows])
+		return [
+			{
+				"name": r["name"],
+				"label": " · ".join(
+					str(x)
+					for x in (
+						_number_of(r.get("invoice_id") or ""),
+						r.get("woo_order_id"),
+						r.get("customer_name"),
+						r.get("payment_method"),
+						r.get("pos_profile"),
+					)
+					if x
+				)[:120],
+				"amount": round(float(r.get("amount") or 0), 2),
+				"who": names.get(r.get("uploaded_by")) or r.get("uploaded_by"),
+				"date": _day(r.get("upload_date") or r.get("creation")),
+			}
+			for r in rows
+			if r.get("can_confirm", True)
+		]
+	if queue == "handover":
+		from jarz_pos.api import stock_handover
+
+		res = stock_handover.list_handovers() or {}
+		return [
+			{
+				"name": r["name"],
+				"label": f"{r.get('from_label') or ''} → {r.get('to_label') or r.get('intended_to_label') or ''} · "
+				+ ", ".join(f"{_fmt_qty(i.get('qty'))} {i.get('item_name') or i.get('item_code')}" for i in (r.get("items") or [])[:4]),
+				"amount": None,
+				"who": r.get("declared_by_name"),
+				"date": _day(r.get("declared_at")),
+			}
+			for r in res.get("waiting_for_me") or []
+			# respond() refuses transit sends (_respond_dispatch: "Use the transit board" / "Use the manager match").
+			if r.get("can_respond") and r.get("kind") != "Dispatch"
+		]
+	if queue == "purchase_request":
+		from jarz_pos.api import purchase_request
+
+		res = purchase_request.list_requests(status="open", limit=60) or {}
+		return [
+			{
+				"name": r["name"],
+				"label": ", ".join(f"{_fmt_qty(i.get('qty'))} {i.get('item_name') or i.get('item_code')}" for i in (r.get("items") or [])[:4])
+				+ (f" · {r.get('pos_profile')}" if r.get("pos_profile") else ""),
+				"amount": None,
+				"who": r.get("requested_by"),
+				"date": _day(r.get("transaction_date")),
+			}
+			for r in res.get("requests") or []
+			if not r.get("acknowledged_at") and not r.get("acknowledged_by")
+		]
+	return []
+
+
+def request_label(kind: str, final: dict[str, Any]) -> str:
+	"""A short human label of a confirmed request, from its final draft (for the undo card and the prompt)."""
+	f = final or {}
+
+	def first(*keys: str) -> str:
+		for key in keys:
+			val = f.get(key)
+			if val not in (None, ""):
+				return str(val)
+		return ""
+
+	lines = [ln for ln in f.get("lines") or [] if isinstance(ln, dict)]
+	names = ", ".join(str(ln.get("item_name") or ln.get("item_code")) for ln in lines[:3] if ln.get("item_code"))
+	if kind == "sales_order":
+		return " · ".join(x for x in (first("customer_label", "customer_text"), _fmt_money(f.get("total")), names) if x)[:140]
+	if kind in ("production", "stock_transfer", "purchase_request", "inventory_count"):
+		extra = first("to_label") if kind == "stock_transfer" else ""
+		return " · ".join(x for x in (names, extra) if x)[:140]
+	if kind == "purchase_invoice":
+		return " · ".join(x for x in (first("supplier_text", "supplier"), names) if x)[:140]
+	if kind in ("expense", "monthly_payment"):
+		return " · ".join(
+			x for x in (first("remarks", "reason_account", "target_text", "employee_name"), _fmt_money(f.get("amount"))) if x
+		)[:140]
+	if kind == "task":
+		return first("title")[:140]
+	if kind == "journey_note":
+		return " · ".join(x for x in (first("reference_label", "reference_text"), first("note")) if x)[:140]
+	if kind == "label_order":
+		return " · ".join(x for x in (first("customer"), first("label_text"), f"{first('qty_sheets')} sheets") if x)[:140]
+	if kind == "roster_change":
+		return " · ".join(x for x in (first("employee_name", "employee_text"), first("date")) if x)[:140]
+	if kind == "supplier_payment":
+		return " · ".join(x for x in (first("supplier_text", "supplier"), _fmt_money(f.get("amount"))) if x)[:140]
+	return first("note", "title", "invoice_label")[:140]
+
+
+def _loads(value: Any) -> dict[str, Any]:
+	if isinstance(value, dict):
+		return value
+	try:
+		out = json.loads(value) if value else {}
+	except (TypeError, ValueError):
+		return {}
+	return out if isinstance(out, dict) else {}
+
+
+def recent_confirmed(user: str, limit: int = MAX_RECENT) -> list[dict[str, Any]]:
+	"""The user's newest Confirmed requests (never an undo itself), newest first."""
+	rows = frappe.get_all(
+		REQUEST,
+		filters={"user": user, "status": "Confirmed", "kind": ["!=", "undo"]},
+		fields=["name", "kind", "result_doctype", "result_name", "final_json", "modified", "undone_by"],
+		order_by="modified desc",
+		limit_page_length=limit,
+	)
+	out = []
+	for r in rows:
+		final = _loads(r.get("final_json"))
+		out.append(
+			{
+				"name": r["name"],
+				"kind": r["kind"],
+				"result_doctype": r.get("result_doctype"),
+				"result_name": r.get("result_name"),
+				"label": request_label(r["kind"], final),
+				"when": str(r.get("modified") or "")[:16],
+				"undone_by": r.get("undone_by") or None,
+				"repeat_weekly": bool(final.get("repeat_weekly")),
+			}
+		)
+	return out
+
+
+def undo_plan(entry: dict[str, Any]) -> dict[str, Any]:
+	"""How to take back one confirmed request, from the LIVE state of what it created.
+
+	Returns ``{"undo": key, "effect": sentence, "needs_reason": bool, "name": target, ...}`` or ``{"error": text}``.
+	The draft's own ``undo`` key is never trusted: confirm calls this again.
+	"""
+	kind, doctype, name = entry.get("kind"), entry.get("result_doctype"), entry.get("result_name")
+	label = entry.get("label") or name or ""
+	if not undoable_entry(entry):
+		return {"error": UNDO_EXPLAIN.get(kind, UNDO_DEFAULT_EXPLAIN)}
+	if not name or not doctype:
+		return {"error": "مفيش مستند مسجل للطلب ده عشان ألغيه."}
+	if not frappe.db.exists(doctype, name):
+		return {"error": "المستند اللي اتعمل اتمسح قبل كده."}
+	plan: dict[str, Any] = {"name": name, "needs_reason": False}
+	if kind == "expense":
+		docstatus, rejected = None, None
+		row = frappe.db.get_value(doctype, name, ["docstatus", "rejected_on"], as_dict=True) or {}
+		docstatus, rejected = row.get("docstatus"), row.get("rejected_on")
+		if docstatus == 2:
+			return {"error": "المصروف ده اتلغى قبل كده."}
+		if docstatus == 0 and rejected:
+			return {"error": "المصروف ده اترفض قبل كده."}
+		if docstatus == 0:
+			plan.update(undo="reject_expense", needs_reason=True, effect=f"هيتم رفض طلب المصروف ({label}) لأنه لسه ماتدفعش.")
+		else:
+			plan.update(undo="cancel_expense", needs_reason=True, effect=f"هيتم إلغاء المصروف المعتمد ({label}) وعكس قيد اليومية بتاعه.")
+	elif kind == "journey_note":
+		plan.update(undo="delete_journey_note", effect=f"هيتم حذف ملاحظة الزيارة ({label}).")
+	elif kind == "task":
+		plan.update(undo="archive_task", effect=f"هيتم أرشفة المهمة ({label}).")
+	elif kind == "label_order":
+		plan.update(undo="cancel_print_order", effect=f"هيتم إلغاء طلب طباعة الليبل ({label}).")
+	elif kind == "roster_change":
+		row = frappe.db.get_value(doctype, name, ["employee", "off_date"], as_dict=True) or {}
+		if not row.get("employee") or not row.get("off_date"):
+			return {"error": "الأجازة دي اتشالت قبل كده."}
+		plan.update(
+			undo="clear_day_off",
+			employee=row["employee"],
+			date=str(row["off_date"])[:10],
+			effect=f"هيتم إلغاء الأجازة ({label}) ورجوع الموظف ومن غطاه لشيفتاتهم الأصلية.",
+		)
+	elif kind == "stock_transfer":
+		plan.update(undo="cancel_handover", effect=f"هيتم سحب تحويل المخزون ({label}) طالما لسه مستني الرد ومحدش عدّل عليه.")
+	elif kind == "purchase_request":
+		plan.update(undo="stop_request", effect=f"هيتم إيقاف طلب الشراء ({label}).")
+	elif kind == "purchase_invoice":
+		row = frappe.db.get_value(doctype, name, ["docstatus", "is_return"], as_dict=True) or {}
+		if row.get("docstatus") != 1 or row.get("is_return"):
+			return {"error": "فاتورة الشراء دي مش قابلة للمرتجع."}
+		if frappe.db.exists(doctype, {"return_against": name, "docstatus": 1}):
+			return {"error": "فاتورة الشراء دي اتعمل لها مرتجع قبل كده."}
+		plan.update(
+			undo="return_purchase_invoice",
+			needs_reason=False,
+			effect=f"هيتم عمل إشعار مدين (مرتجع كامل) لفاتورة الشراء ({label}) بكل بنودها.",
+		)
+	elif kind == "monthly_payment":
+		if frappe.db.get_value(doctype, name, "docstatus") == 2:
+			return {"error": "الدفعة دي اتلغت قبل كده."}
+		plan.update(undo="cancel_payment", needs_reason=True, effect=f"هيتم إلغاء الدفعة ({label}) وعكس قيدها.")
+	elif kind == "sales_order":
+		if frappe.db.get_value(doctype, name, "docstatus") == 2:
+			plan.update(undo="cancel_invoice", already=True, effect=f"الفاتورة ({label}) ملغية فعلاً.")
+		else:
+			plan.update(
+				undo="cancel_invoice",
+				needs_reason=True,
+				effect=f"هيتم إلغاء فاتورة البيع ({label}) وده ممكن بس قبل خروجها للتوصيل.",
+			)
+	return plan
+
+
+def delivery_code_required() -> bool:
+	"""``Jarz POS Settings.require_delivery_code``: the courier app asks the customer's code when it is on."""
+	from jarz_pos.services import courier_delivery
+
+	return bool(courier_delivery.delivery_code_required())
+
+
+def can_deliver() -> bool:
+	"""``courier_identity.resolve_delivery_courier()`` finds the caller (the delivery Employee Group)."""
+	try:
+		from jarz_pos.services import courier_identity
+
+		return bool(courier_identity.resolve_delivery_courier())
+	except Exception:
+		return False
+
+
+def courier_run(user: str) -> list[dict[str, Any]]:
+	"""The caller's own live stops (``get_courier_run_filters``), newest first."""
+	from jarz_pos.services import courier_identity
+
+	filters = courier_identity.get_courier_run_filters(user)
+	fields = ["name", "customer_name", "grand_total", "outstanding_amount"]
+	has_woo = frappe.get_meta("Sales Invoice").has_field("woo_order_id")
+	if has_woo:
+		fields.append("woo_order_id")
+	rows = frappe.get_all(
+		"Sales Invoice", filters=filters, fields=fields, order_by="creation desc", limit_page_length=50
+	)
+	return [
+		{
+			"name": r["name"],
+			"number": str(r.get("woo_order_id") or "") or _number_of(r["name"]),
+			"woo_order_id": r.get("woo_order_id"),
+			"customer_name": r.get("customer_name"),
+			"outstanding": round(float(r.get("outstanding_amount") or 0), 2),
+			"grand_total": round(float(r.get("grand_total") or 0), 2),
+		}
+		for r in rows
+	]
+
+
+def sellable_profiles(names: list[str]) -> list[str]:
+	"""POS profiles the caller may sell on right now: the order guard (own branch + open shift) passes."""
+	try:
+		from jarz_pos.api.invoices import _guard_branch_sale
+	except Exception:
+		return []
+	out = []
+	for name in names:
+		try:
+			_guard_branch_sale(name, action_label="creating an order")
+			out.append(name)
+		except Exception:
+			continue
+	return out
+
+
+def profile_price_list(profile: str | None) -> str | None:
+	if not profile:
+		return None
+	return frappe.db.get_value("POS Profile", profile, "selling_price_list") or None
+
+
+def sales_catalog(
+	price_list: str | None, query: str = "", limit: int = 0, customer: str | None = None
+) -> dict[str, dict[str, Any]]:
+	"""``{item_code: {item_name, stock_uom, rate}}`` sold on ``price_list`` today (bundles are left out)."""
+	if not price_list:
+		return {}
+	text = " ".join(str(query or "").split())[:80]
+	rows = frappe.db.sql(
+		"""select ip.item_code, i.item_name, i.stock_uom, ip.price_list_rate as rate
+		from `tabItem Price` ip join `tabItem` i on i.name = ip.item_code
+		where ip.price_list = %(pl)s and ip.selling = 1 and i.disabled = 0 and i.is_sales_item = 1
+		and (ip.valid_from is null or ip.valid_from <= %(day)s)
+		and (ip.valid_upto is null or ip.valid_upto >= %(day)s)
+		and (ip.uom is null or ip.uom = '' or ip.uom = i.stock_uom)
+		and (ip.customer is null or ip.customer = '' or ip.customer = %(customer)s)
+		and not exists (select 1 from `tabJarz Bundle` b where b.name = ip.item_code)
+		and (%(q)s = '' or ip.item_code like %(like)s or i.item_name like %(like)s)
+		order by i.item_name, (ip.customer = %(customer)s) desc, ip.valid_from desc"""
+		+ (" limit %(limit)s" if limit else ""),
+		{"pl": price_list, "day": today(), "q": text, "like": _like(text), "limit": limit, "customer": customer or ""},
+		as_dict=True,
+	)
+	out: dict[str, dict[str, Any]] = {}
+	for r in rows:
+		out.setdefault(
+			r["item_code"],
+			{"item_name": r["item_name"], "stock_uom": r["stock_uom"], "rate": float(r.get("rate") or 0)},
+		)
+	return out
+
+
+def item_rates(profile: str | None, codes: list[str], customer: str | None = None) -> dict[str, float]:
+	"""Today's selling rate of each item on the profile's selling price list (the server's price, never the draft's)."""
+	price_list = profile_price_list(profile)
+	if not price_list or not codes:
+		return {}
+	wanted = set(codes)
+	return {c: i["rate"] for c, i in sales_catalog(price_list, customer=customer).items() if c in wanted}
+
+
+def find_customers(text: str, limit: int = 8) -> list[dict[str, Any]]:
+	"""Enabled customers whose name or mobile matches ``text`` (a phone matches on its last 9 digits)."""
+	text = " ".join(str(text or "").split())[:80]
+	if not text:
+		return []
+	or_filters = [["Customer", "customer_name", "like", _like(n)] for n in _variants(text)]
+	digits = re.sub(r"\D", "", to_western_digits(text))
+	if len(digits) >= 8:
+		or_filters.append(["Customer", "mobile_no", "like", _like(digits[-9:])])
+	try:
+		rows = frappe.get_all(
+			"Customer",
+			filters={"disabled": 0},
+			or_filters=or_filters,
+			fields=["name", "customer_name", "mobile_no", "territory"],
+			order_by="modified desc",
+			limit_page_length=limit,
+		)
+	except Exception as exc:
+		_log_lookup("customers", exc)
+		return []
+	return [
+		{
+			"name": r["name"],
+			"label": r.get("customer_name") or r["name"],
+			"mobile": re.sub(r"\D", "", r.get("mobile_no") or ""),
+			"territory": r.get("territory"),
+		}
+		for r in rows
+	]
+
+
+def customer_address(customer: str) -> dict[str, Any] | None:
+	"""The customer's default shipping address (the POS's own resolution), ``{name, label}``."""
+	try:
+		from jarz_pos.utils.customer_address_utils import format_address_text, resolve_customer_shipping_address
+
+		row = resolve_customer_shipping_address(customer)
+		return {"name": row["name"], "label": format_address_text(row)[:200]} if row else None
+	except Exception as exc:
+		_log_lookup("customer address", exc)
+		return None
+
+
+def weekly_preview(payload: dict[str, Any]) -> dict[str, Any]:
+	"""``roster.apply_weekly_change(payload, dry_run=1)``: its own gates, nothing written."""
+	try:
+		return _target("roster", "apply_weekly_change")(payload=json.dumps(payload), dry_run=1) or {}
+	except Exception as exc:
+		return {"error": str(exc)[:300] or type(exc).__name__}
+
+
+def ask_for(user: str) -> Callable[[str], dict[str, Any]]:
+	"""``ask(question)`` -> ``assistant_ask.answer(user, question)`` (imported lazily: B2 owns that module)."""
+
+	def ask(question: str) -> dict[str, Any]:
+		module = importlib.import_module("jarz_pos.services.assistant_ask")
+		return module.answer(user, question, lang="ar")
+
+	return ask
+
+
+def run_briefing(user: str, date: str | None = None) -> dict[str, Any]:
+	module = importlib.import_module("jarz_pos.services.assistant_ask")
+	return module.briefing(user, date=date) if date else module.briefing(user)
+
+
 def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	"""Everything the prompt and the post-processing need, read once per request."""
 	from jarz_pos.api import expenses
@@ -2312,13 +3412,17 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	profile_names = expenses._current_user_pos_profile_names()
 	transfer = transfer_sides()
 	kinds = compute_kinds(roles, profile_names, bool(transfer["from"]), can_create_task(user, roles))
+	profiles = user_profiles(roles)
+	queues = approval_queue_keys(bool(transfer["from"]))
+	sell_profiles = sellable_profiles(list(profiles))
+	kinds.update(v3_kinds(kinds, queues, can_deliver(), sell_profiles))
 	is_manager = ROLES.JARZ_MANAGER in roles
 	ctx: dict[str, Any] = {
 		"kinds": kinds,
 		"today": today(),
 		"is_manager": is_manager,
 		"request_profile": pos_profile,
-		"profiles": user_profiles(roles),
+		"profiles": profiles,
 		"suppliers": {},
 		"payables": {},
 		"purchase_items": {},
@@ -2351,7 +3455,32 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"roster": {},
 		"sales_report": sales_report,
 		"cash_summary": cash_summary,
+		# Version 3
+		"input_text": None,
+		"ask": ask_for(user) if kinds["ask"] else None,
+		"weekly_preview": weekly_preview,
+		"approval_queues": queues,
+		"approval_items": {},
+		"recent_confirmed": [],
+		"undo_plan": undo_plan,
+		"courier_run": (lambda: courier_run(user)) if kinds["delivery"] else None,
+		"delivery_code_required": delivery_code_required if kinds["delivery"] else None,
+		"sell_profiles": sell_profiles,
+		"sales_items": {},
+		"item_rates": item_rates,
+		"find_customers": find_customers,
+		"customer_address": customer_address,
 	}
+	if kinds["approval"]:
+		ctx["approval_items"] = approval_pending(queues)
+	if kinds["undo"]:
+		try:
+			ctx["recent_confirmed"] = recent_confirmed(user)
+		except Exception as exc:
+			_log_lookup("recent requests", exc)
+	if kinds["sales_order"]:
+		primary = pos_profile if pos_profile in sell_profiles else sell_profiles[0]
+		ctx["sales_items"] = sales_catalog(profile_price_list(primary))
 	if kinds["supplier_payment"]:
 		ctx["payables"] = _payables()
 	if kinds["purchase_invoice"] or kinds["supplier_payment"]:
@@ -2430,6 +3559,9 @@ def bootstrap(user: str) -> dict[str, Any]:
 		can_create_task(user, roles),
 	)
 	roster = roster_options() if kinds["roster_change"] else {}
+	queues = approval_queue_keys(bool(transfer["from"]))
+	sell_profiles = sellable_profiles(list(profiles))
+	kinds.update(v3_kinds(kinds, queues, can_deliver(), sell_profiles))
 	return {
 		"kinds": kinds,
 		"pos_profiles": [{"name": n, "warehouse": w} for n, w in profiles.items()],
@@ -2445,6 +3577,9 @@ def bootstrap(user: str) -> dict[str, Any]:
 			"off_types": roster.get("off_types") or [],
 		},
 		"business_topics": business_topics(roles) if kinds["business_question"] else [],
+		# Version 3
+		"approval_queues": queues,
+		"sales_order_profiles": sell_profiles,
 	}
 
 
@@ -2455,7 +3590,7 @@ ITEM_FLAG_BY_KIND = {
 	"purchase_invoice": "is_purchase_item",
 	"purchase_request": "is_purchase_item",
 }
-ITEM_KINDS = (*ITEM_FLAG_BY_KIND, "production")
+ITEM_KINDS = (*ITEM_FLAG_BY_KIND, "production", "sales_order")
 MAX_SEARCH_LIMIT = 100
 
 
@@ -2463,15 +3598,20 @@ def _like(query: str) -> str:
 	return "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def search_items(user: str, query: str = "", kind: str = "", limit: int = 20) -> dict[str, Any]:
+def search_items(
+	user: str, query: str = "", kind: str = "", limit: int = 20, pos_profile: str = ""
+) -> dict[str, Any]:
 	"""Items for a card's picker: the items that kind accepts, matched on code or name.
 
-	Gate: the user may use that kind (the same gates as ``bootstrap``).
+	Gate: the user may use that kind (the same gates as ``bootstrap``). ``sales_order`` items carry
+	their ``rate`` on the selling price list of ``pos_profile`` (default: the first branch the user may sell on).
 	"""
 	kind = (kind or "").strip()
 	if kind not in ITEM_KINDS:
 		frappe.throw(_("Unknown kind"))
 	roles = set(frappe.get_roles(user))
+	if kind == "sales_order":
+		return _search_sales_items(roles, query, limit, pos_profile)
 	from jarz_pos.api import expenses
 
 	can_transfer = bool(transfer_sides()["from"]) if kind == "stock_transfer" else False
@@ -2533,6 +3673,32 @@ def search_items(user: str, query: str = "", kind: str = "", limit: int = 20) ->
 	}
 
 
+def _search_sales_items(roles: set[str], query: Any, limit: Any, pos_profile: str) -> dict[str, Any]:
+	sell = sellable_profiles(list(user_profiles(roles)))
+	if not sell:
+		frappe.throw(_("You are not allowed to use this assistant function"), frappe.PermissionError)
+	try:
+		limit = max(1, min(int(limit or 20), MAX_SEARCH_LIMIT))
+	except (TypeError, ValueError):
+		limit = 20
+	chosen = pos_profile if pos_profile in sell else sell[0]
+	catalog = sales_catalog(profile_price_list(chosen), query, limit)
+	return {
+		"pos_profile": chosen,
+		"items": [
+			{
+				"item_code": code,
+				"item_name": info["item_name"],
+				"stock_uom": info["stock_uom"],
+				"uoms": [info["stock_uom"]],
+				"bom_name": None,
+				"rate": info["rate"],
+			}
+			for code, info in catalog.items()
+		],
+	}
+
+
 #: Pickers for the Release 2 cards: ``search_refs`` kind -> the assistant kind(s) whose gate it shares.
 REF_KINDS = {
 	"recurring": ("monthly_payment",),
@@ -2542,6 +3708,7 @@ REF_KINDS = {
 	"invoice": ("order_note",),
 	"label": ("label_order",),
 	"shift_type": ("roster_change",),
+	"customer": ("sales_order",),
 }
 
 
@@ -2559,6 +3726,8 @@ def search_refs(user: str, kind: str = "", query: str = "", limit: int = 20) -> 
 	kinds = compute_kinds(
 		roles, expenses._current_user_pos_profile_names(), False, can_create_task(user, roles)
 	)
+	if kind == "customer":
+		kinds["sales_order"] = bool(sellable_profiles(list(user_profiles(roles))))
 	if not any(kinds.get(k) for k in REF_KINDS[kind]):
 		frappe.throw(_("You are not allowed to use this assistant function"), frappe.PermissionError)
 	try:
@@ -2619,6 +3788,8 @@ def search_refs(user: str, kind: str = "", query: str = "", limit: int = 20) -> 
 			for k, v in label_rows().items()
 			if hit(v.get("customer_name"), v.get("label_title"), v.get("item"), k)
 		]
+	elif kind == "customer":
+		out = [row(c["name"], c["label"], c.get("mobile") or c.get("territory")) for c in find_customers(text, limit)]
 	elif kind == "shift_type":
 		try:
 			from jarz_pos.api import roster
@@ -2673,6 +3844,37 @@ def _fail(doc: Any, message: str, user_message: str | None = None) -> None:
 	frappe.throw(user_message or message)
 
 
+def _is_answered(out: dict[str, Any]) -> bool:
+	"""An answer is not a draft: nothing to confirm, so it must not sit in the Draft list."""
+	return out["kind"] in ANSWER_KINDS or out["draft"] is None
+
+
+def _stored_draft(out: dict[str, Any]) -> str:
+	return json.dumps(out["draft"] if out["draft"] is not None else out["rows"], ensure_ascii=False)
+
+
+def _view_meta(out: dict[str, Any], source: str | None = None) -> str:
+	"""What ``get_request`` needs to rebuild the interpret response and what a follow-up revises."""
+	return json.dumps(
+		{
+			"warnings": out["warnings"],
+			"say": out.get("say"),
+			"ask_back": out.get("ask_back"),
+			"tools": out.get("tools"),
+			"raw": out.get("raw"),
+			"source": source,
+		},
+		ensure_ascii=False,
+		default=str,
+	)
+
+
+def _soft_fail(doc: Any, message: str, user_message: str | None = None) -> None:
+	"""A failed follow-up leaves the draft exactly as it was: only the caller is told."""
+	frappe.log_error(title="assistant: follow-up failed", message=f"{doc.name} {message}"[:500])
+	frappe.throw(user_message or message)
+
+
 def interpret(
 	user: str,
 	text: str | None = None,
@@ -2682,8 +3884,14 @@ def interpret(
 	image_mime: str | None = None,
 	kind: str | None = None,
 	pos_profile: str | None = None,
+	follow_up_of: str | None = None,
+	source: str | None = None,
 ) -> dict[str, Any]:
-	"""Turn one input into a draft. Creates the Request row first, fills it as it goes."""
+	"""Turn one input into a draft. Creates the Request row first, fills it as it goes.
+
+	``follow_up_of`` (an open Draft / Failed request of this user) revises THAT request instead of making a
+	new one: the answer to an ``ask_back`` question, or a spoken edit ("خليها 25 مش 30").
+	"""
 	from jarz_pos.services import chat_media
 	from jarz_pos.services.chat_settings import get_chat_settings
 
@@ -2692,6 +3900,15 @@ def interpret(
 		frappe.throw(_("Send a voice note, a photo or some text"))
 	if kind and kind not in ACTION_KINDS + QUESTION_KINDS:
 		frappe.throw(_("Unknown kind"))
+	prior = None
+	if follow_up_of:
+		prior = _load_request(follow_up_of, user, lock=False)
+		if prior.status not in ("Draft", "Failed") or prior.kind not in ACTION_KINDS:
+			frappe.throw(_("Only an open draft can be revised"))
+		if image_data:
+			frappe.throw(_("A correction is spoken or typed"))
+		kind = None
+		pos_profile = pos_profile or prior.pos_profile
 	audio = _decode(audio_data, MAX_AUDIO_BYTES, "voice note") if audio_data else None
 	image = _decode(image_data, MAX_IMAGE_BYTES, "photo") if image_data else None
 	image_type = None
@@ -2712,65 +3929,84 @@ def interpret(
 	if kind and not ctx["kinds"].get(kind):
 		frappe.throw(_("You are not allowed to use this assistant function"), frappe.PermissionError)
 
-	doc = frappe.get_doc(
-		{
-			"doctype": REQUEST,
-			"user": user,
-			"status": "Draft",
-			"kind": kind or "unsupported",
-			"pos_profile": pos_profile if pos_profile in ctx["profiles"] else None,
-			"input_text": text,
-			"model": model,
-		}
-	)
-	doc.insert(ignore_permissions=True)
-	frappe.db.commit()
+	if prior:
+		doc = prior
+		fail: Callable[..., None] = _soft_fail
+	else:
+		doc = frappe.get_doc(
+			{
+				"doctype": REQUEST,
+				"user": user,
+				"status": "Draft",
+				"kind": kind or "unsupported",
+				"pos_profile": pos_profile if pos_profile in ctx["profiles"] else None,
+				"input_text": text,
+				"model": model,
+			}
+		)
+		doc.insert(ignore_permissions=True)
+		frappe.db.commit()
+		fail = _fail
 	ctx["request_profile"] = doc.pos_profile or pos_profile
 	started = time.monotonic()
 
 	try:
 		if audio:
-			doc.audio_file = _attach(doc.name, audio, f"{doc.name}.{_audio_ext(audio_mime)}")
+			url = _attach(doc.name, audio, f"{doc.name}{'-edit' if prior else ''}.{_audio_ext(audio_mime)}")
+			if not prior:
+				doc.audio_file = url
 		if image:
 			doc.image_file = _attach(
 				doc.name, image, f"{doc.name}.{(image_type or 'image/jpeg').split('/')[1]}"
 			)
-		doc.save(ignore_permissions=True)
+		if not prior:
+			doc.save(ignore_permissions=True)
 	except Exception as exc:
 		frappe.log_error(
 			title="assistant: attaching input failed", message=f"{doc.name} {type(exc).__name__}"
 		)
-		_fail(
-			doc, f"Saving the input failed: {type(exc).__name__}", _("Could not save your input, try again")
-		)
+		fail(doc, f"Saving the input failed: {type(exc).__name__}", _("Could not save your input, try again"))
 
 	transcript = None
 	if audio:
 		from jarz_pos.services.chat_transcribe import transcribe_bytes
 
 		try:
-			transcript, doc.transcription_model = transcribe_bytes(
+			transcript, transcription_model = transcribe_bytes(
 				audio,
 				audio_mime,
 				file_name=f"{doc.name}.{_audio_ext(audio_mime)}",
 				instruction=STAFF_INSTRUCTION,
 			)
+			if not prior:
+				doc.transcription_model = transcription_model
 		except Exception as exc:
-			_fail(
+			fail(
 				doc,
 				f"Transcription failed: {type(exc).__name__}: {str(exc)[:300]}",
 				_("Could not understand the voice note, please try again or type it"),
 			)
-		doc.transcript = (transcript or "")[:1000]
+		if not prior:
+			doc.transcript = (transcript or "")[:1000]
 		if not (transcript or "").strip() and not (text or image):
-			_fail(doc, "Empty transcript", _("The voice note was silent or unclear, please try again"))
+			fail(doc, "Empty transcript", _("The voice note was silent or unclear, please try again"))
+	ctx["input_text"] = " ".join(x for x in (transcript, text) if x) or None
 
+	revision = None
+	if prior:
+		view = _loads(getattr(prior, "view_json", None))
+		stored = _loads_any(getattr(prior, "draft_json", None))
+		revision = {
+			"raw": view.get("raw"),
+			"draft": stored if isinstance(stored, dict) else None,
+			"ask_back": view.get("ask_back"),
+		}
 	try:
 		result = call_claude(
 			api_key,
 			model,
 			build_context_text(ctx),
-			user_prompt_text(text, kind, transcript, bool(image)),
+			user_prompt_text(text, kind, transcript, bool(image), revision),
 			chat_media.image_block(image, image_type) if image else None,
 		)
 		outs = postprocess_all(result["data"], ctx, kind)
@@ -2778,25 +4014,38 @@ def interpret(
 		frappe.log_error(
 			title="assistant: model call failed", message=f"{doc.name} {type(exc).__name__}: {str(exc)[:500]}"
 		)
-		_fail(
+		fail(
 			doc,
 			f"{type(exc).__name__}: {str(exc)[:500]}",
 			_("The assistant could not read this, please try again"),
 		)
 
+	was_failed = False
+	if prior:
+		# A correction never creates requests: the first action replaces the draft of the SAME request.
+		# The row is locked only now (not during the model call) and its status is checked again.
+		outs = outs[:1]
+		doc = _load_request(follow_up_of, user)
+		if doc.status not in ("Draft", "Failed") or doc.kind not in ACTION_KINDS:
+			frappe.throw(_("Only an open draft can be revised"))
+		was_failed = doc.status == "Failed"
+		old = doc.transcript or doc.input_text or ""
+		new = transcript or text or ""
+		doc.transcript = f"{old}\n{new}".strip()[:2000]
 	out = outs[0]
 	doc.kind = out["kind"]
-	# An answer is not a draft: nothing to confirm, so it must not sit in the Draft list.
-	doc.status = "Answered" if out["kind"] in ANSWER_KINDS else "Draft"
+	doc.status = "Answered" if _is_answered(out) else ("Failed" if was_failed else "Draft")
 	doc.answer = out["answer"]
-	doc.draft_json = json.dumps(out["draft"] if out["draft"] is not None else out["rows"], ensure_ascii=False)
+	doc.draft_json = _stored_draft(out)
+	doc.view_json = _view_meta(out, source)
 	doc.latency_ms = int((time.monotonic() - started) * 1000)
-	doc.input_tokens = result["input_tokens"]
-	doc.output_tokens = result["output_tokens"]
+	doc.input_tokens = result["input_tokens"] + sum(o["tokens"][0] for o in outs)
+	doc.output_tokens = result["output_tokens"] + sum(o["tokens"][1] for o in outs)
 	if not doc.transcript and out["transcript_note"]:
 		doc.transcript = out["transcript_note"][:1000]
 	# One request per action; they share the transcript and point at the first one through ``batch``.
-	doc.batch = doc.name
+	if not prior:
+		doc.batch = doc.name
 	doc.save(ignore_permissions=True)
 	more_docs = []
 	for extra in outs[1:]:
@@ -2804,15 +4053,14 @@ def interpret(
 			{
 				"doctype": REQUEST,
 				"user": user,
-				"status": "Answered" if extra["kind"] in ANSWER_KINDS else "Draft",
+				"status": "Answered" if _is_answered(extra) else "Draft",
 				"kind": extra["kind"],
 				"pos_profile": doc.pos_profile,
 				"input_text": text,
 				"transcript": doc.transcript,
 				"answer": extra["answer"],
-				"draft_json": json.dumps(
-					extra["draft"] if extra["draft"] is not None else extra["rows"], ensure_ascii=False
-				),
+				"draft_json": _stored_draft(extra),
+				"view_json": _view_meta(extra, source),
 				"model": model,
 				"transcription_model": getattr(doc, "transcription_model", None),
 				"batch": doc.name,
@@ -2827,6 +4075,47 @@ def interpret(
 	}
 
 
+def interpret_for_user(
+	user: str,
+	*,
+	text: str | None = None,
+	audio_b64: str | None = None,
+	audio_mime: str | None = None,
+	source: str = "whatsapp",
+	follow_up_of: str | None = None,
+) -> dict[str, Any]:
+	"""Exactly what the ``interpret`` endpoint runs, as ``user`` (the session user is set and restored).
+
+	For a caller that is not the logged-in user (the WhatsApp bridge runs as Administrator). The user's own
+	gates apply: every role / profile check reads ``frappe.session.user``.
+	"""
+	previous = frappe.session.user
+	switched = previous != user
+	if switched:
+		frappe.set_user(user)
+	try:
+		return interpret(
+			user,
+			text=text,
+			audio_data=audio_b64,
+			audio_mime=audio_mime,
+			source=source,
+			follow_up_of=follow_up_of,
+		)
+	finally:
+		if switched:
+			frappe.set_user(previous)
+
+
+def _loads_any(value: Any) -> Any:
+	if isinstance(value, (dict, list)):
+		return value
+	try:
+		return json.loads(value) if value else None
+	except (TypeError, ValueError):
+		return None
+
+
 def _action_view(doc: Any, out: dict[str, Any]) -> dict[str, Any]:
 	"""One action as ``interpret`` returns it (the first one is also the whole v1 response)."""
 	return {
@@ -2838,8 +4127,48 @@ def _action_view(doc: Any, out: dict[str, Any]) -> dict[str, Any]:
 		"draft": out["draft"],
 		"rows": out["rows"],
 		"say": out.get("say"),
+		"ask_back": out.get("ask_back"),
+		"tools": out.get("tools"),
 		"batch": doc.batch or doc.name,
 	}
+
+
+def request_view(doc: Any) -> dict[str, Any]:
+	"""A stored request in the shape ``interpret`` returns an action in (``get_request``, the deep link)."""
+	view = _loads(getattr(doc, "view_json", None))
+	stored = _loads_any(getattr(doc, "draft_json", None))
+	answered = doc.status == "Answered" or doc.kind in ANSWER_KINDS
+	draft = None if answered else (stored if isinstance(stored, dict) else None)
+	if doc.status == "Confirmed":
+		final = _loads(getattr(doc, "final_json", None))
+		final = {k: v for k, v in final.items() if k not in PROGRESS_KEY.values()}
+		draft = final or draft
+	out = {
+		"request": doc.name,
+		"kind": doc.kind,
+		"transcript": getattr(doc, "transcript", None) or None,
+		"answer": getattr(doc, "answer", None),
+		"warnings": view.get("warnings") or [],
+		"draft": draft,
+		"rows": stored if answered and isinstance(stored, list) else None,
+		"say": view.get("say") or (getattr(doc, "answer", None) if answered else None),
+		"ask_back": view.get("ask_back") if doc.status in ("Draft", "Failed") else None,
+		"tools": view.get("tools"),
+		"batch": getattr(doc, "batch", None) or doc.name,
+		"status": doc.status,
+		"more": [],
+	}
+	if doc.status == "Confirmed":
+		out["result_doctype"] = getattr(doc, "result_doctype", None)
+		out["result_name"] = getattr(doc, "result_name", None)
+	if doc.status == "Failed":
+		out["error"] = getattr(doc, "error", None)
+	return out
+
+
+def get_request(user: str, request: str) -> dict[str, Any]:
+	"""The caller's own request as ``interpret`` shows it (a System Manager may read any)."""
+	return request_view(_load_request(request, user, lock=False))
 
 
 def _audio_ext(mime: Any) -> str:
@@ -3327,6 +4656,8 @@ def _confirm_roster(draft: dict[str, Any]) -> dict[str, Any]:
 		shift = _text(draft.get("shift_type"))
 		if not shift:
 			_invalid(_("Choose the shift"))
+		if draft.get("repeat_weekly"):
+			return _confirm_weekly(draft)
 		res = _target("roster", "assign_shift")(employee=emp, date=day, shift_type=shift)
 		return {
 			"doctype": "Shift Assignment",
@@ -3340,6 +4671,8 @@ def _confirm_roster(draft: dict[str, Any]) -> dict[str, Any]:
 		_invalid(_("Choose the colleague who covers"))
 	if cover and not cover_shift:
 		_invalid(_("Choose the shift the cover works"))
+	if draft.get("repeat_weekly"):
+		return _confirm_weekly(draft)
 	res = _target("roster", "set_day_off")(
 		employee=emp,
 		date=day,
@@ -3354,6 +4687,424 @@ def _confirm_roster(draft: dict[str, Any]) -> dict[str, Any]:
 
 class AssistantConfirmError(Exception):
 	"""An endpoint refused or failed; the message is for the user."""
+
+
+APPROVAL_DOCTYPES = {
+	"expense": "Jarz Expense Request",
+	"receipt": "POS Payment Receipt",
+	"handover": "Jarz Stock Handover",
+	"purchase_request": "Material Request",
+}
+ITEM_SAVEPOINT = "jarz_assistant_item"
+
+
+def _check_refused(res: Any) -> None:
+	"""Some targets answer ``{"success": False, "error": ...}`` instead of raising."""
+	if isinstance(res, dict) and res.get("success") is False:
+		raise AssistantConfirmError(str(res.get("error") or res.get("message") or "The request was refused")[:300])
+
+
+def _approval_call(queue: str, action: str, name: str, reason: str | None) -> Any:
+	"""Decide ONE item through the endpoint that owns its queue (its own gate runs)."""
+	if queue == "expense":
+		if action == "approve":
+			res = _target("expenses", "approve_expense")(name=name)
+		else:
+			res = _target("expenses", "reject_expense")(name=name, reason=reason)
+	elif queue == "receipt":
+		if action == "approve":
+			res = _target("payment_receipts", "confirm_receipt")(receipt_name=name)
+		else:
+			res = _target("payment_receipts", "reject_receipt")(receipt_name=name, reason=reason)
+	elif queue == "handover":
+		res = _target("stock_handover", "respond")(
+			name=name, action="confirm" if action == "approve" else "reject", reason=reason if action == "reject" else None
+		)
+	else:
+		if action == "approve":
+			res = _target("purchase_request", "acknowledge_request")(name=name)
+		else:
+			res = _target("purchase_request", "stop_request")(name=name, reason=reason)
+	_check_refused(res)
+	return res
+
+
+def _rollback_item() -> None:
+	try:
+		frappe.db.rollback(save_point=ITEM_SAVEPOINT)
+	except Exception as exc:
+		frappe.log_error(
+			title="assistant: item savepoint rollback failed", message=f"{type(exc).__name__}: {exc}"[:300]
+		)
+
+
+def _confirm_approval(
+	draft: dict[str, Any], progress: list[dict[str, Any]] | None = None, checkpoint: Any = None
+) -> dict[str, Any]:
+	"""Approve / reject every ticked item, one by one, each checkpointed (``confirm_receipt`` commits).
+
+	An item an earlier attempt already decided is skipped, so a retry after a partial failure only does the rest.
+	Each item runs under its own savepoint: one that raises is rolled back alone and the others still go through;
+	the request then fails with every reason so it can be confirmed again for what is left.
+	"""
+	action, queue = draft.get("action"), draft.get("queue")
+	if action not in ("approve", "reject"):
+		_invalid(_("Choose approve or reject"))
+	if queue not in APPROVAL_QUEUES:
+		_invalid(_("Choose what to approve"))
+	reason = _text(draft.get("reason"))
+	if action == "reject" and not reason:
+		_invalid(_("A reason is required to reject"))
+	names: list[str] = []
+	for item in draft.get("items") or []:
+		name = _text(item.get("name")) if isinstance(item, dict) else None
+		if name and item.get("selected", True) and name not in names:
+			names.append(name)
+	if not names:
+		_invalid(_("Select at least one item"))
+	if len(names) > MAX_APPROVAL_ITEMS:
+		_invalid(_("At most {0} items at a time").format(MAX_APPROVAL_ITEMS))
+	labels = {
+		str(i.get("name")): i.get("label") for i in draft.get("items") or [] if isinstance(i, dict)
+	}
+	for name in names:
+		if not _exists(APPROVAL_DOCTYPES[queue], name):
+			_invalid(_("{0} was not found").format(name))
+	done = [dict(p) for p in (progress or []) if isinstance(p, dict) and p.get("name")]
+	decided = {p["name"] for p in done}
+	failures: list[str] = []
+	for name in names:
+		if name in decided:
+			continue
+		frappe.db.savepoint(ITEM_SAVEPOINT)
+		try:
+			_approval_call(queue, action, name, reason)
+		except Exception as exc:
+			_rollback_item()
+			failures.append(f"{name}: {str(exc)[:160] or type(exc).__name__}")
+			continue
+		done.append({"name": name, "queue": queue, "action": action, "ok": True})
+		if checkpoint:
+			checkpoint(done)
+	if failures:
+		kept = f" Already done: {', '.join(p['name'] for p in done)} (a retry skips them)." if done else ""
+		err = AssistantConfirmError(f"{len(failures)} failed: {'; '.join(failures)}.{kept}"[:900])
+		err.produced = done
+		raise err
+	return {
+		"doctype": None,
+		"name": None,
+		"result": {
+			"action": action,
+			"queue": queue,
+			"items": [
+				{"name": p["name"], "label": labels.get(p["name"]), "ok": True, "error": None} for p in done
+			],
+		},
+		"message": f"{len(done)} {'approved' if action == 'approve' else 'rejected'}",
+	}
+
+
+def _run_undo(plan: dict[str, Any], reason: str | None) -> Any:
+	"""Take one confirmed request back through the endpoint that owns it (its own gate runs)."""
+	key, name = plan["undo"], plan["name"]
+	if plan.get("already"):
+		return {"success": True, "already_done": True}
+	if key == "reject_expense":
+		res = _target("expenses", "reject_expense")(name=name, reason=reason)
+	elif key == "cancel_expense":
+		res = _target("expenses", "cancel_expense")(name=name, reason=reason)
+	elif key == "delete_journey_note":
+		res = _target("journey", "delete_journey_note")(name=name)
+	elif key == "archive_task":
+		res = _target("tasks", "archive_task")(name=name, archived=1)
+	elif key == "cancel_print_order":
+		res = _target("labels", "update_print_order")(print_order=name, status="Cancelled")
+	elif key == "clear_day_off":
+		res = _target("roster", "clear_day_off")(employee=plan["employee"], date=plan["date"])
+	elif key == "cancel_handover":
+		res = _target("stock_handover", "cancel")(name=name)
+	elif key == "stop_request":
+		res = _target("purchase_request", "stop_request")(name=name, reason=reason)
+	elif key == "return_purchase_invoice":
+		res = _target("purchase", "return_purchase_invoice")(purchase_invoice=name, reason=reason)
+	elif key == "cancel_payment":
+		res = _target("monthly_expenses", "cancel_expense_payment")(name=name, reason=reason)
+	elif key == "cancel_invoice":
+		res = _target("kanban", "cancel_invoice")(invoice_id=name, reason=reason)
+	else:
+		_invalid(_("This cannot be undone from the assistant"))
+	_check_refused(res)
+	return res
+
+
+class UndoChanged(DraftInvalid):
+	"""The target is no longer in the state the card described; ``refreshed`` is the card to show instead."""
+
+	def __init__(self, message: str, refreshed: dict[str, Any]):
+		super().__init__(message)
+		self.refreshed = refreshed
+
+
+def _confirm_undo(doc: Any, draft: dict[str, Any]) -> dict[str, Any]:
+	"""Take back the ORIGINAL request the draft names, by the plan the server derives from its live state.
+
+	The plan is recomputed and compared with the card's ``undo``: when the state moved on (a pending
+	expense was approved meanwhile) nothing runs and the request shows the refreshed card. The original is
+	locked and claimed (``undone_by``, committed) BEFORE the target runs, and released if the target fails.
+	"""
+	original = _text(draft.get("original"))
+	if not original or not frappe.db.exists(REQUEST, original):
+		_invalid(_("Choose what to undo"))
+	orig = frappe.get_doc(REQUEST, original, for_update=True)
+	if orig.user != doc.user:
+		_invalid(_("This request belongs to another user"))
+	if orig.status != "Confirmed":
+		_invalid(_("Only a confirmed request can be undone"))
+	claimed = getattr(orig, "undone_by", None)
+	if claimed and claimed != doc.name:
+		_invalid(_("This was already undone"))
+	final = _loads(getattr(orig, "final_json", None))
+	entry = {
+		"name": original,
+		"kind": orig.kind,
+		"result_doctype": orig.result_doctype,
+		"result_name": orig.result_name,
+		"label": request_label(orig.kind, final),
+		"repeat_weekly": bool(final.get("repeat_weekly")),
+	}
+	plan = undo_plan(entry)
+	if plan.get("error"):
+		_invalid(str(plan["error"]))
+	reason = _text(draft.get("reason"))
+	if draft.get("undo") and plan["undo"] != draft.get("undo"):
+		raise UndoChanged(
+			_("The state of this changed since you looked at it. Now: {0}. Review it and confirm again.").format(
+				plan["effect"]
+			),
+			undo_draft(entry, plan, reason),
+		)
+	if plan.get("needs_reason") and not reason:
+		_invalid(_("Write the reason"))
+	if not claimed:
+		frappe.db.set_value(REQUEST, original, "undone_by", doc.name)
+		frappe.db.commit()
+	try:
+		res = _run_undo(plan, reason or _("Undone from the assistant"))
+	except Exception:
+		try:
+			frappe.db.rollback()
+			frappe.db.set_value(REQUEST, original, "undone_by", None)
+			frappe.db.commit()
+		except Exception as exc:
+			frappe.log_error(
+				title="assistant: releasing the undo claim failed", message=f"{original} {type(exc).__name__}"[:300]
+			)
+		raise
+	return {
+		"doctype": orig.result_doctype,
+		"name": orig.result_name,
+		"result": res,
+		"message": f"Undone {original}",
+	}
+
+
+def _float_or_none(value: Any) -> float | None:
+	if value in (None, ""):
+		return None
+	try:
+		out = float(value)
+	except (TypeError, ValueError):
+		return None
+	return out if out == out and abs(out) != float("inf") else None
+
+
+def _delivery_service() -> Any:
+	from jarz_pos.services import courier_delivery
+
+	return courier_delivery
+
+
+def _confirm_delivery(doc: Any, draft: dict[str, Any], resuming: bool = False) -> dict[str, Any]:
+	"""The courier app's own path: the service ``mark_invoice_delivered`` with ``enforce_code=True``, so the
+	customer's delivery code is checked whenever the setting is on (never bypassed). ``request_id`` = the request name."""
+	invoice = _text(draft.get("invoice"))
+	if not _exists("Sales Invoice", invoice):
+		_invalid(_("Choose the order"))
+	collected = _float_or_none(draft.get("collected_amount"))
+	if collected is not None and collected < 0:
+		_invalid(_("The collected amount cannot be negative"))
+	service = _delivery_service()
+	code = re.sub(r"\D", "", to_western_digits(draft.get("delivery_code"))) or None
+	if service.delivery_code_required() and not code:
+		_invalid(_("Enter the delivery code"))
+	# The endpoint's own permission gate, then the service.
+	_target("courier_delivery", "_ensure_courier_delivery_permission")()
+	# A retry after a failure gets a fresh id: the replay cache would otherwise return the failed attempt's answer.
+	request_id = f"{doc.name}:{int(time.time())}" if resuming else doc.name
+	res = service.mark_invoice_delivered(
+		invoice,
+		latitude=_float_or_none(draft.get("latitude")),
+		longitude=_float_or_none(draft.get("longitude")),
+		accuracy_m=_float_or_none(draft.get("accuracy_m")),
+		collected_amount=collected,
+		recipient_name=_text(draft.get("recipient_name")),
+		request_id=request_id,
+		delivery_code=code,
+		enforce_code=True,
+	)
+	if not (res or {}).get("success"):
+		raise AssistantConfirmError(str((res or {}).get("error") or "The delivery was not recorded")[:900])
+	return {"doctype": "Sales Invoice", "name": invoice, "result": res, "message": f"Delivered {invoice}"}
+
+
+def _invoice_creator() -> Callable[..., Any]:
+	from jarz_pos.services.invoice_creation import create_pos_invoice
+
+	return create_pos_invoice
+
+
+def _check_territory(customer: str, profile: str, address: str | None) -> None:
+	"""The POS's own pre-check: the customer's territory must belong to the selling branch."""
+	from jarz_pos.utils.invoice_utils import assert_pos_profile_matches_territory, resolve_order_territory
+
+	assert_pos_profile_matches_territory(
+		customer,
+		profile,
+		override=False,
+		territory_name=resolve_order_territory(customer, shipping_address_name=address),
+	)
+
+
+def _find_prior_invoice(doc: Any, customer: str, cart: list[dict[str, Any]]) -> str | None:
+	"""A Sales Invoice for this customer (any creator: a System Manager may confirm another user's request) since the request began with exactly this
+	item set (``create_pos_invoice`` has no idempotency key and may have committed before a failure)."""
+	try:
+		filters: dict[str, Any] = {
+			"customer": customer,
+			"docstatus": ["<", 2],
+			"is_return": 0,
+		}
+		since = getattr(doc, "creation", None)
+		if since:
+			filters["creation"] = [">=", since]
+		wanted: dict[str, float] = {}
+		for line in cart:
+			wanted[line["item_code"]] = wanted.get(line["item_code"], 0.0) + float(line["qty"])
+		for name in frappe.get_all("Sales Invoice", filters=filters, pluck="name", order_by="creation desc", limit_page_length=10):
+			have: dict[str, float] = {}
+			for row in frappe.get_all("Sales Invoice Item", filters={"parent": name}, fields=["item_code", "qty"], limit_page_length=0):
+				have[row["item_code"]] = have.get(row["item_code"], 0.0) + float(row["qty"] or 0)
+			if have.keys() == wanted.keys() and all(abs(have[k] - wanted[k]) < 1e-6 for k in wanted):
+				return name
+	except Exception as exc:
+		_log_lookup("prior invoice", exc)
+	return None
+
+
+def _sales_done(name: str, res: Any = None, note_saved: bool | None = None) -> dict[str, Any]:
+	result = dict(res) if isinstance(res, dict) else {"success": True, "invoice_name": name}
+	if note_saved is not None:
+		result["note_saved"] = note_saved
+	return {"doctype": "Sales Invoice", "name": name, "result": result, "message": f"Sales Invoice {name}"}
+
+
+def _confirm_sales_order(
+	doc: Any,
+	draft: dict[str, Any],
+	progress: list[dict[str, Any]] | None = None,
+	checkpoint: Any = None,
+	resuming: bool = False,
+) -> dict[str, Any]:
+	"""Create the invoice through ``create_pos_invoice`` after the order guards; never twice.
+
+	The draft's customer / lines are re-validated and every rate is re-read from the branch's price list
+	(the card's rate is display only). Duplicate guard: the request is ``Posting`` (committed) before this
+	runs; the invoice name is checkpointed the moment it exists; and a retry first looks for an invoice this
+	user already made for this customer with exactly this item set since the request began.
+	"""
+	prior = next((p["invoice"] for p in progress or [] if isinstance(p, dict) and p.get("invoice")), None)
+	if prior:
+		return _sales_done(prior)
+	customer = _text(draft.get("customer"))
+	if not _exists("Customer", customer):
+		_invalid(_("Choose the customer"))
+	profile = _text(draft.get("pos_profile"))
+	if not _exists("POS Profile", profile):
+		_invalid(_("Choose the branch"))
+	lines = _need_lines(draft, "qty")
+	pickup = 1 if draft.get("pickup") in (1, True, "1", "true", "True") else 0
+	payment_type = draft.get("payment_type")
+	if payment_type not in ("cash", "online"):
+		_invalid(_("Choose cash or online"))
+	address = _text(draft.get("shipping_address"))
+	if address and not _exists("Address", address):
+		_invalid(_("Choose the shipping address"))
+	if not pickup and not address:
+		_invalid(_("This customer has no shipping address"))
+	slot = None
+	if draft.get("delivery_datetime"):
+		slot = _datetime(draft.get("delivery_datetime"))
+		if not slot:
+			_invalid(_("The delivery time is not valid"))
+	if not pickup and not slot:
+		_invalid(_("Choose the delivery date and time"))
+	rates = item_rates(profile, [ln["item_code"] for ln in lines], customer)
+	cart = []
+	for n, ln in enumerate(lines, 1):
+		qty = _num(ln.get("qty"))
+		if qty <= 0:
+			_invalid(_("Line {0}: enter the quantity").format(n))
+		rate = rates.get(ln["item_code"])
+		if rate is None:
+			_invalid(_("Line {0}: {1} has no price on this branch").format(n, ln["item_code"]))
+		cart.append({"item_code": ln["item_code"], "qty": qty, "rate": rate})
+	_target("invoices", "_guard_branch_sale")(profile, action_label="creating an order")
+	_check_territory(customer, profile, address)
+	if resuming:
+		found = _find_prior_invoice(doc, customer, cart)
+		if found:
+			if checkpoint:
+				checkpoint([{"invoice": found}])
+			return _sales_done(found)
+	res = _invoice_creator()(
+		cart_json=json.dumps(cart),
+		customer_name=customer,
+		pos_profile_name=profile,
+		required_delivery_datetime=slot,
+		shipping_address_name=address,
+		payment_type=payment_type,
+		pickup=bool(pickup),
+		channel="flutter",
+	)
+	_check_refused(res)
+	name = (res or {}).get("invoice_name")
+	if not name:
+		raise AssistantConfirmError("The order was not created")
+	if checkpoint:
+		# The invoice exists now: record it (committed) before anything else can fail.
+		checkpoint([{"invoice": name}])
+	note, note_saved = _text(draft.get("notes")), None
+	if note:
+		try:
+			note_saved = bool(((_target("kanban", "add_invoice_note")(invoice_id=name, note=note)) or {}).get("success"))
+		except Exception as exc:
+			note_saved = False
+			_log_lookup("order note", exc)
+	return _sales_done(name, res, note_saved)
+
+
+def _confirm_weekly(draft: dict[str, Any]) -> dict[str, Any]:
+	"""A roster change that repeats every week: ``apply_weekly_change(dry_run=0)`` (its own gates run)."""
+	res = _target("roster", "apply_weekly_change")(payload=json.dumps(weekly_payload(draft)), dry_run=0)
+	_check_refused(res)
+	count = int((res or {}).get("change_count") or 0)
+	return {
+		"doctype": None,
+		"name": None,
+		"result": res,
+		"message": f"Weekly change from {(res or {}).get('start') or draft.get('date')}: {count} day(s)",
+	}
 
 
 def learn_aliases(kind: str, draft: dict[str, Any]) -> None:
@@ -3412,10 +5163,10 @@ def _stored_result(doc: Any) -> dict[str, Any]:
 	}
 
 
-def _load_request(request: str, user: str) -> Any:
+def _load_request(request: str, user: str, lock: bool = True) -> Any:
 	if not request or not frappe.db.exists(REQUEST, request):
 		frappe.throw(_("Request not found"), frappe.DoesNotExistError)
-	doc = frappe.get_doc(REQUEST, request, for_update=True)
+	doc = frappe.get_doc(REQUEST, request, for_update=True) if lock else frappe.get_doc(REQUEST, request)
 	if doc.user != user and "System Manager" not in frappe.get_roles(user):
 		frappe.throw(_("This request belongs to another user"), frappe.PermissionError)
 	return doc
@@ -3453,16 +5204,17 @@ def _posting_is_live(doc: Any) -> bool:
 	return age < POSTING_STALE_SECONDS
 
 
-def _produced_before(doc: Any) -> list[dict[str, Any]]:
+def _produced_before(doc: Any, key: str = "_produced") -> list[dict[str, Any]]:
 	"""Lines earlier attempts of this production request already produced (the record is
 	kept on a Failed request and checkpointed on a Posting one)."""
-	if doc.status not in ("Failed", "Posting") or not getattr(doc, "final_json", None):
+	if not getattr(doc, "final_json", None):
 		return []
 	try:
 		prior = json.loads(doc.final_json) if isinstance(doc.final_json, str) else dict(doc.final_json)
 	except Exception:
 		return []
-	return [p for p in (prior.get("_produced") or []) if isinstance(p, dict) and p.get("item_code")]
+	need = "item_code" if key == "_produced" else None
+	return [p for p in (prior.get(key) or []) if isinstance(p, dict) and (not need or p.get(need))]
 
 
 def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
@@ -3477,6 +5229,7 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	data = _load_draft(draft)
 	# What was already produced is the server's record, never the client's.
 	data.pop("_produced", None)
+	data.pop("_done", None)
 
 	# A target that commits inside its own call (``COMMITTING_KINDS``: production per line,
 	# the order note after its insert) cannot be rolled back. Mark the request Posting
@@ -3485,14 +5238,18 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	prior_status = doc.status
 	progress: list[dict[str, Any]] = []
 	checkpoint = None
+	progress_key = PROGRESS_KEY.get(doc.kind, "_produced")
 	if doc.kind in COMMITTING_KINDS:
 		if _posting_is_live(doc):
 			frappe.throw(_("This request is being posted right now. Wait a minute, then refresh."))
-		progress = _produced_before(doc) if doc.kind == "production" else []
+		progress = _produced_before(doc, progress_key) if doc.kind in PROGRESS_KEY else []
+		if progress:
+			# Earlier attempts left a record: this is a resume whatever the status says.
+			prior_status = "Failed"
 
 		def checkpoint(done: list[dict[str, Any]]) -> None:
 			progress[:] = done
-			doc.final_json = json.dumps({**data, "_produced": done}, ensure_ascii=False)
+			doc.final_json = json.dumps({**data, progress_key: done}, ensure_ascii=False)
 			doc.save(ignore_permissions=True)
 			frappe.db.commit()
 
@@ -3530,6 +5287,16 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			done = _confirm_label(data)
 		elif doc.kind == "roster_change":
 			done = _confirm_roster(data)
+		elif doc.kind == "approval":
+			done = _confirm_approval(data, list(progress), checkpoint)
+		elif doc.kind == "undo":
+			done = _confirm_undo(doc, data)
+		elif doc.kind == "delivery":
+			done = _confirm_delivery(doc, data, prior_status in ("Failed", "Posting"))
+		elif doc.kind == "sales_order":
+			done = _confirm_sales_order(
+				doc, data, list(progress), checkpoint, prior_status in ("Failed", "Posting")
+			)
 		else:
 			done = _confirm_count(data)
 	except DraftInvalid as exc:
@@ -3539,8 +5306,10 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			# A stale Posting must not be restored as Posting (fresh modified = locked out for 10 minutes).
 			doc.status = "Failed" if prior_status == "Posting" else prior_status
 			doc.final_json = (
-				json.dumps({**data, "_produced": progress}, ensure_ascii=False) if progress else None
+				json.dumps({**data, progress_key: progress}, ensure_ascii=False) if progress else None
 			)
+			if getattr(exc, "refreshed", None):
+				doc.draft_json = json.dumps(exc.refreshed, ensure_ascii=False)
 			doc.save(ignore_permissions=True)
 			frappe.db.commit()
 		frappe.throw(str(exc))
@@ -3549,7 +5318,7 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 		message = str(exc)[:900] or type(exc).__name__
 		produced = getattr(exc, "produced", None) or progress
 		if produced:
-			data["_produced"] = produced
+			data[progress_key] = produced
 		doc.status = "Failed"
 		doc.error = message
 		doc.final_json = json.dumps(data, ensure_ascii=False)
