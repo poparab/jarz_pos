@@ -55,6 +55,8 @@ ACTION_KINDS = (
 	"undo",
 	"delivery",
 	"sales_order",
+	# Version 4
+	"cash_transfer",
 )
 #: ``ask`` is read-only Q&A answered by ``assistant_ask`` (tools, never writes).
 QUESTION_KINDS = ("stock_question", "business_question", "ask")
@@ -69,7 +71,8 @@ ANSWER_KINDS = (*QUESTION_KINDS, "unsupported")
 #: ``frappe.db.commit`` (2026-12-03) and does not.
 #: Version 3: ``approval`` (``confirm_receipt`` commits, and every item is checkpointed), ``undo``
 #: (``kanban.cancel_invoice`` commits) and ``sales_order`` (the invoice must never be created twice).
-COMMITTING_KINDS = frozenset({"production", "order_note", "approval", "undo", "sales_order"})
+#: Version 4: ``cash_transfer`` (``cash_transfer._post_transfer`` commits right after submitting the Journal Entry).
+COMMITTING_KINDS = frozenset({"production", "order_note", "approval", "undo", "sales_order", "cash_transfer"})
 MAX_ACTIONS = 5
 BUSINESS_TOPICS = ("sales", "cash", "supplier_owed")
 PRIORITIES = ("Normal", "High", "Urgent")
@@ -77,7 +80,7 @@ APPROVAL_QUEUES = ("expense", "receipt", "handover", "purchase_request")
 MAX_APPROVAL_ITEMS = 20
 MAX_RECENT = 15
 #: The progress record a COMMITTING kind keeps in ``final_json``: what earlier attempts already did.
-PROGRESS_KEY = {"production": "_produced", "approval": "_done", "sales_order": "_done"}
+PROGRESS_KEY = {"production": "_produced", "approval": "_done", "sales_order": "_done", "cash_transfer": "_done"}
 
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _MARKS = re.compile("[ً-ٰٟـ]")  # Arabic diacritics and tatweel
@@ -89,7 +92,7 @@ STAFF_INSTRUCTION = (
 	"we need to buy), payments to suppliers, sending stock to branches, a question about stock or sales, "
 	"rent or salary payments, visits to B2B customers, tasks, order notes, label orders, shift changes, "
 	"approving or rejecting requests, taking back something done, a courier's delivery, phone orders for "
-	"customers, or any question about recipes, quantities, prices or numbers. "
+	"customers, moving cash between accounts, or any question about recipes, quantities, prices or numbers. "
 	"Transcribe it verbatim. Write every number as Western digits (0-9), never Arabic-Indic. "
 	"Keep item and supplier names exactly as spoken. Output only the transcript, nothing else."
 )
@@ -174,6 +177,9 @@ _ITEM = _obj(
 				# Version 3
 				"ask_back": _STR,
 				"repeat_weekly": {"type": "boolean"},
+				# Version 4: the two spoken sides of a cash transfer
+				"from_text": _STR,
+				"to_text": _STR,
 			}
 		),
 		"lines": {
@@ -241,6 +247,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"remarks": h.get("remarks"),
 			"period_from": h.get("period_from"),
 			"period_to": h.get("period_to"),
+			"warehouse": h.get("warehouse"),
 		},
 		"production": lambda: {
 			"posting_datetime": h.get("datetime"),
@@ -263,6 +270,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 		"purchase_request": lambda: {
 			"schedule_date": h.get("date"),
 			"note": h.get("remarks"),
+			"warehouse": h.get("warehouse"),
 			"lines": pick("source_text", "item_code", "qty", "uom", "confidence"),
 		},
 		"supplier_payment": lambda: {
@@ -359,6 +367,15 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"notes": h.get("remarks"),
 			"lines": pick("source_text", "item_code", "qty", "confidence"),
 		},
+		"cash_transfer": lambda: {
+			"from_account": h.get("ref"),
+			"to_account": h.get("ref2"),
+			"from_text": h.get("from_text"),
+			"to_text": h.get("to_text"),
+			"amount": h.get("amount"),
+			"posting_date": h.get("date"),
+			"remarks": h.get("remarks"),
+		},
 		"business_question": lambda: {
 			"topic": h.get("target"),
 			"period_from": h.get("period_from"),
@@ -366,6 +383,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"warehouse": h.get("warehouse"),
 			"supplier": h.get("supplier"),
 			"supplier_text": h.get("supplier_text"),
+			"question": h.get("body"),
 		},
 	}
 	out: dict[str, Any] = {
@@ -408,12 +426,20 @@ month ("ادفع إيجار الدقي لشهر 12", "قبضنا بلال مرت
 - label_order: ordering printed label sheets for a B2B customer ("اطلب 3 شيت ليبل مانجو لارج لسيجما").
 - roster_change: a shift or day-off change for an employee ("بلال أجازة الجمعة ويغطيه كريم شيفت الصبح", "خلي منة \
 شيفت 2 بكرة").
-- business_question: a question about numbers: sales (`target` sales), the cash balance of the branches \
-(cash), or what we owe suppliers (supplier_owed).
+- business_question: ONLY these three quick lookups: (1) the sales of ONE explicit day (today, yesterday or \
+one named date: "مبيعات النهاردة", "بعنا كام امبارح", "مبيعات يوم 2 ديسمبر"), (2) the cash balance of the \
+branches RIGHT NOW ("الكاش دلوقتي كام"), (3) what we owe suppliers RIGHT NOW ("علينا كام للموردين"). \
+Everything else that asks about numbers is `ask`, never business_question: any range ("الأسبوع ده", "الشهر \
+اللي فات", "من 1 لـ 15"), any comparison ("قارن", "أحسن ولا"), average ("متوسط"), ranking ("أكتر صنف اتباع", \
+"أحسن فرع"), customers ("كام عميل جديد"), couriers ("مين أكتر مندوب"), cost or margin ("تكلفة التيراميسو", \
+"هامش الربح"), low stock ("إيه اللي قرب يخلص"), a shift ("وردية امبارح"), or anything with arithmetic.
 - ask: any other READ-ONLY question that needs looking things up or working something out: a recipe or the \
 ingredients for a quantity ("عايز اعمل 50 تيراميسو محتاج كام جبنة؟"), "هل المانجو يكفي لـ 30 جار؟", a price, how \
-much was produced, a comparison, anything with arithmetic. A plain stock count is stock_question and \
-sales / cash / supplier-owed figures are business_question; everything else that asks is `ask`.
+much was produced, a comparison, a ranking, an average, a range of days, customers, couriers, cost, margin, \
+low stock, a shift, anything with arithmetic. A plain stock count is stock_question; only the three lookups \
+above are business_question; everything else that asks is `ask`.
+- cash_transfer: moving money from one cash / bank / wallet / branch-drawer account to another ("حوّل 5000 من \
+درج مدينة نصر للبنك", "نقلت 3000 من كاش الدقي لخزنة المصنع"). Not an expense and not a supplier payment.
 - approval: approving or rejecting what waits for the user's decision: expenses, InstaPay receipts, stock \
 handovers to confirm, item / purchase requests ("وافق على مصروفات أحمد", "ارفض إيصال 16826", "أكد استلام تحويل الدقي").
 - undo: taking back something already confirmed through the assistant ("الغي آخر حاجة", "الغي فاتورة ميلكانا \
@@ -460,8 +486,12 @@ ref2 (the covering colleague's id), ref2_text, date, shift_type (for "shift": th
 SHIFT TYPES), off_type (for "day_off", copied from OFF TYPES), cover_shift_type (the shift the cover works), \
 body (notes), repeat_weekly (true when it repeats every week: "كل جمعة", "كل أسبوع", "every Friday"; then `date` \
 is the first such day); no lines.
-- business_question: target (sales, cash or supplier_owed), period_from and period_to (sales; both "" = today), \
-warehouse (a branch when one is named, copied from USER POS PROFILES), supplier, supplier_text; no lines.
+- business_question: target (sales, cash or supplier_owed), period_from and period_to (sales: the ONE day, both \
+the same date; both "" = today), warehouse (a branch when one is named, copied from USER POS PROFILES), \
+supplier, supplier_text, body (this question as the user said it, with its numbers); no lines.
+- cash_transfer: ref (the account to take money FROM, its id copied from CASH ACCOUNTS, "" if none fits), \
+from_text (the source as said), ref2 (the account it goes TO, id copied from CASH ACCOUNTS), to_text (the \
+destination as said), amount, date (when, "" = today), remarks (a note, "" if none); no lines.
 - ask: body (the whole question as the user said it, with every number); nothing else.
 - approval: target ("approve" or "reject"), ref (the queue: expense, receipt, handover or purchase_request), \
 item_codes (the ids copied from PENDING APPROVALS of that queue that the user means; [] = everything that \
@@ -513,9 +543,12 @@ from (for example "من العهدة" = the custody account); otherwise "".
 saying so. A reminder about a B2B lead or customer is a journey_note with next_action and next_action_date \
 when task is not allowed.
 16. Names in the lists and in the database are mostly written in Latin letters (employees, leads, customers, labels, suppliers): match an Arabic-spelled name to its list entry by sound (منة = Menna, سيجما = Sigma). For a `ref_text` that has no list to copy from (journey_note, order_note, new_lead), write the name as said and, when it sounds foreign, its likely Latin spelling after a slash: "سيجما / Sigma".
-17. Choosing between the question kinds: a stock count of items = stock_question; sales, branch cash or what \
-we owe suppliers = business_question; a recipe, an ingredient quantity, a price, production totals, "will it \
-be enough", a calculation, a comparison = ask. unsupported is only for a request to DO something we cannot.
+17. Choosing between the question kinds: a stock count of items = stock_question; ONLY the sales of one \
+explicit day, the cash balance right now, or what we owe suppliers right now = business_question; EVERYTHING \
+else that asks (a range of days, last week / month, a comparison, an average, a ranking, customers, couriers, \
+cost, margin, low stock, a shift, a recipe, an ingredient quantity, a price, production totals, "will it be \
+enough", a calculation) = ask. When unsure between the two, choose ask. unsupported is only for a request to \
+DO something we cannot.
 18. `ask_back` is "" almost always. Fill it with ONE short question in the user's own dialect ONLY when a \
 REQUIRED field of the action is truly missing or ambiguous and no list gives one clear answer: the branch of \
 a transfer ("أي فرع؟"), the quantity ("كام كيلو؟"), which employee, which order, the amount of a payment, \
@@ -529,7 +562,21 @@ ref_text "". A reject always needs a reason in `body`; when the user gave none, 
 21. sales_order: a bare hour for delivery ("5", "الساعة 5") is the afternoon unless he says morning (5 = 17:00); bundles, boxes and offers (بوكس، عرض، باكدج) are not supported: leave their `item_code` "". \
 The customer, the address and the prices are looked up by the server; do not invent them.
 22. undo: only things confirmed through the assistant (see RECENT CONFIRMED); "الغي" about anything else is \
-unsupported."""
+unsupported.
+23. Branch: the user does not pick a branch in the app; he says it. Put the branch he names in the header \
+field `warehouse` (copied from USER POS PROFILES, or SALES PROFILES for sales_order) for expense, \
+inventory_count, purchase_request and sales_order, and match Arabic names by sound (الدقي = Dokki, مدينة نصر = \
+Nasr City, اكتوبر = 6th of October). Leave `warehouse` "" when he names none: the server uses his only branch. \
+When a kind needs a branch (inventory_count, sales_order) and he has several and named none, leave `warehouse` \
+"" and set ask_back "أي فرع؟".
+24. cash_transfer: copy `ref` / `ref2` from CASH ACCOUNTS only when one row clearly fits ("درج X" or the branch \
+name = that branch's drawer row, "البنك" = the bank row, "خزنة المصنع" = the factory safe row); otherwise leave \
+them "" and write what was said in from_text / to_text. If a side or the amount is missing, set ask_back ("من \
+أي حساب؟" / "لأي حساب؟" / "كام المبلغ؟").
+25. Wording: whenever you write a sentence that says you cannot do something or do not know, write «مقدرش» / \
+«مش هقدر» / «معرفش», NEVER «مقدر» or «اعرف» alone (that means the opposite: "I can" / "I know"). Past tense is \
+«مقدرتش» / «معرفتش».
+"""
 
 DEFAULT_CAPABILITIES_AR = {
 	"purchase_invoice": "تسجيل فاتورة شراء من مورد",
@@ -553,6 +600,7 @@ DEFAULT_CAPABILITIES_AR = {
 	"undo": "التراجع عن آخر حاجة أكدتها",
 	"delivery": "تسجيل تسليم أوردر وتحصيل المبلغ",
 	"sales_order": "تسجيل أوردر تليفون لعميل",
+	"cash_transfer": "تحويل فلوس بين حسابات الكاش والبنك",
 }
 
 
@@ -774,6 +822,7 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 			]
 	lines += _release2_context(ctx)
 	lines += _v3_context(ctx)
+	lines += _v4_context(ctx)
 	if ctx["aliases"]:
 		lines.append("\nALIASES learned from past confirmations (wording -> item_code, kind, supplier):")
 		lines += [
@@ -881,6 +930,18 @@ def _v3_context(ctx: dict[str, Any]) -> list[str]:
 	return lines
 
 
+def _v4_context(ctx: dict[str, Any]) -> list[str]:
+	"""Context lines for the Version 4 kinds; each block only when the user may use that kind."""
+	lines: list[str] = []
+	if ctx["kinds"].get("cash_transfer") and ctx.get("cash_accounts"):
+		lines.append("\nCASH ACCOUNTS (account | label | category):")
+		lines += [
+			f"{o['account']} | {o.get('label') or ''} | {o.get('category') or ''}"
+			for o in ctx["cash_accounts"][:80]
+		]
+	return lines
+
+
 def _item_line(code: str, info: dict[str, Any], rate: bool = True) -> str:
 	others = ",".join(u for u in _item_uoms(info) if u != info.get("stock_uom"))
 	line = f"{code} | {info.get('item_name')} | {info.get('stock_uom')} | {others}"
@@ -963,6 +1024,11 @@ def _postprocess_one(
 	warnings: list[str] = []
 	gated = (*ACTION_KINDS, *QUESTION_KINDS)
 	kind = raw.get("kind") if raw.get("kind") in ALL_KINDS else "unsupported"
+	if kind == "business_question" and _needs_ask(raw.get("business_question"), ctx):
+		# The router put a range / comparison on the three quick lookups (Haiku does): the ask module answers it.
+		kind = "ask"
+		question = _text((raw.get("business_question") or {}).get("question")) or _text(ctx.get("input_text"))
+		raw = {**raw, "kind": "ask", "ask": {"question": question}}
 	if kind in gated and not ctx["kinds"].get(kind):
 		warnings.append(f"Kind {kind} is not allowed for this user")
 		kind = "unsupported"
@@ -1003,6 +1069,7 @@ def _postprocess_one(
 		"approval": _approval,
 		"delivery": _delivery,
 		"sales_order": _sales_order,
+		"cash_transfer": _cash_transfer,
 	}
 	if kind in drafts:
 		out["draft"] = drafts[kind](raw[kind], ctx, warnings)
@@ -1023,6 +1090,13 @@ def _postprocess_one(
 	if kind in ACTION_KINDS and out["draft"] is not None:
 		# One short question when the draft cannot do without a field: the model's, else the server's.
 		out["ask_back"] = ask_back or default_ask_back(kind, out["draft"])
+		if (
+			not out["ask_back"]
+			and kind in ("expense", "purchase_request")
+			and not out["draft"].get("pos_profile")
+			and "Pick the branch" in warnings
+		):
+			out["ask_back"] = "أي فرع؟"
 		if out["ask_back"]:
 			out["say"] = out["ask_back"]
 	return out
@@ -1118,11 +1192,11 @@ def _expense(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> d
 	if amount <= 0:
 		warnings.append("The amount is missing")
 	profiles = ctx["profiles"]
-	profile = ctx.get("request_profile")
-	if profile not in profiles:
-		profile = None
-	if not ctx.get("is_manager") and not profile and profiles:
+	profile = resolve_branch(sec.get("warehouse"), ctx, warnings, only=False)
+	if not ctx.get("is_manager") and not profile and profiles and not _text(sec.get("warehouse")):
 		profile = next(iter(profiles))
+	if not profile and _text(sec.get("warehouse")):
+		warnings.append("Pick the branch")
 	label = reasons.get(account) or {}
 	return {
 		"amount": amount or None,
@@ -1187,22 +1261,10 @@ def production_when(value: Any, today_: str) -> str | None:
 
 def _count(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
 	profiles = ctx["profiles"]
-	wanted = _text(sec.get("warehouse"))
-	profile = ctx.get("request_profile")
-	if profile not in profiles:
-		profile = None
-	if wanted:
-		for name, wh in profiles.items():
-			if wanted in (wh, name):
-				profile = name
-				break
-		else:
-			warnings.append(f"Warehouse '{wanted}' is not one of your warehouses")
-	if not profile and len(profiles) == 1:
-		profile = next(iter(profiles))
+	profile = resolve_branch(sec.get("warehouse"), ctx, warnings)
 	warehouse = profiles.get(profile) if profile else None
 	if not warehouse:
-		warnings.append("Pick the warehouse")
+		warnings.append("Pick the branch")
 	lines = []
 	for n, ln in enumerate(sec.get("lines") or [], 1):
 		code = _text(ln.get("item_code"))
@@ -1300,11 +1362,11 @@ def _request(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> d
 		warnings.append("The needed-by date is in the past; it was cleared")
 		needed_by = None
 	profiles = ctx["profiles"]
-	profile = ctx.get("request_profile")
-	if profile not in profiles:
-		profile = None
-	if not ctx.get("is_manager") and not profile and profiles:
+	profile = resolve_branch(sec.get("warehouse"), ctx, warnings, only=False)
+	if not ctx.get("is_manager") and not profile and profiles and not _text(sec.get("warehouse")):
 		profile = next(iter(profiles))
+	if not profile and _text(sec.get("warehouse")):
+		warnings.append("Pick the branch")
 	return {
 		"pos_profile": profile,
 		"schedule_date": needed_by,
@@ -1989,6 +2051,7 @@ UNDO_EXPLAIN = {
 	"new_lead": "العميل المحتمل اللي اتضاف مينفعش يتمسح من المساعد. من شاشة العملاء علّمه مش مناسب.",
 	"approval": "الموافقة أو الرفض مينفعش يتراجع عنه من المساعد.",
 	"delivery": "تسليم الأوردر مينفعش يتلغى من المساعد. كلم المدير.",
+	"cash_transfer": "تحويل الفلوس اللي اتسجل مينفعش يتلغى من المساعد. الغي قيد اليومية (Journal Entry) بتاعه من Desk.",
 }
 UNDO_FILLER = frozenset(
 	{"فاتوره", "فاتورة", "اوردر", "الاوردر", "اخر", "اخيره", "الاخيره", "اللي", "لسه", "عاملها", "عاملها", "invoice", "order"}
@@ -2130,14 +2193,7 @@ def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) 
 	said = _text(sec.get("ref_text"))
 	customer = _pick_customer(said, ctx, warnings)
 	profiles: list[str] = list(ctx.get("sell_profiles") or [])
-	wanted = _profile_filter(sec.get("pos_profile"), ctx.get("profiles") or {})
-	profile = wanted if wanted in profiles else None
-	if wanted and not profile:
-		warnings.append(f"You cannot sell on '{wanted}' right now (no open shift or not your branch)")
-	if not profile and ctx.get("request_profile") in profiles:
-		profile = ctx["request_profile"]
-	if not profile and profiles:
-		profile = profiles[0]
+	profile = resolve_branch(sec.get("pos_profile"), ctx, warnings, pool=profiles, sell=True)
 	if not profile:
 		warnings.append("Pick the branch")
 	catalog: dict[str, dict[str, Any]] = ctx.get("sales_items") or {}
@@ -2200,6 +2256,91 @@ def _sales_order(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) 
 	}
 
 
+def match_cash_account(said: Any, accounts: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
+	"""``(account, [])`` for the one account a spoken name means, else ``(None, labels of the candidates)``.
+
+	A branch name means that branch's drawer account; "البنك" / "bank", "خزنة", "انستاباي" ... are read as label
+	words. Several candidates are never guessed: the caller asks.
+	"""
+	text = _name_norm(said)
+	if not text or not accounts:
+		return None, []
+	for acc in accounts:
+		if text in (_name_norm(acc.get("label")), _name_norm(acc.get("account"))):
+			return acc, []
+	found = [
+		acc
+		for acc in accounts
+		if _name_matches(
+			said, _name_norm(f"{acc.get('label') or ''} {acc.get('account') or ''} {acc.get('category') or ''}")
+		)
+	]
+	if len(found) > 1:
+		if not any(v in _ACCOUNT_CONCEPTS for t in _name_tokens(said) for v in _spoken_variants(t)):
+			# a branch name (with or without "درج"): its drawer account
+			drawers = [a for a in found if a.get("category") == "pos_profile"]
+			if len(drawers) == 1:
+				found = drawers
+	if len(found) == 1:
+		return found[0], []
+	return None, [str(a.get("label") or a.get("account")) for a in found[:5]]
+
+
+def _cash_transfer(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+	"""Move money between two cash / bank accounts. The accounts and balances are the server's, never the model's."""
+	accounts: list[dict[str, Any]] = ctx.get("cash_accounts") or []
+	by_name = {a["account"]: a for a in accounts}
+
+	def side(ref: Any, said: Any, away: str) -> dict[str, Any] | None:
+		ref = _text(ref)
+		acc = by_name.get(ref) if ref else None
+		if ref and not acc:
+			warnings.append(f"Account '{ref}' is not in the account list")
+		if not acc and _text(said):
+			acc, many = match_cash_account(said, accounts)
+			if many:
+				warnings.append(f"Several accounts match '{_text(said)}': " + ", ".join(many) + " (pick one)")
+		if not acc:
+			warnings.append(f"Pick the account the money goes {away}")
+		return acc
+
+	src = side(sec.get("from_account"), sec.get("from_text"), "from")
+	dst = side(sec.get("to_account"), sec.get("to_text"), "to")
+	balance_of = ctx.get("balance_of")
+	if balance_of:
+		# only the two matched accounts are priced
+		src = {**src, "balance": balance_of(src["account"])} if src else None
+		dst = {**dst, "balance": balance_of(dst["account"])} if dst else None
+	amount = round(_num(sec.get("amount")), 2)
+	if amount <= 0:
+		warnings.append("The amount is missing")
+	if src and dst and src["account"] == dst["account"]:
+		warnings.append("From and To are the same account")
+	if src and amount > 0 and amount > float(src.get("balance") or 0) + 0.005:
+		warnings.append(
+			f"{amount:g} is more than the balance of {src.get('label')} ({float(src.get('balance') or 0):g})"
+		)
+	when = _date(sec.get("posting_date")) or ctx["today"]
+	if when > ctx["today"]:
+		warnings.append("The date is in the future; it was set to today")
+		when = ctx["today"]
+	elif when < ctx["today"]:
+		warnings.append(f"The transfer is dated {when}, not today")
+	return {
+		"from_account": src["account"] if src else None,
+		"from_label": src.get("label") if src else None,
+		"from_balance": round(float(src.get("balance") or 0), 2) if src else None,
+		"to_account": dst["account"] if dst else None,
+		"to_label": dst.get("label") if dst else None,
+		"to_balance": round(float(dst.get("balance") or 0), 2) if dst else None,
+		"amount": amount or None,
+		"posting_date": when,
+		"remark": _text(sec.get("remarks")),
+		"from_text": _text(sec.get("from_text")),
+		"to_text": _text(sec.get("to_text")),
+	}
+
+
 def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 	"""A question for the one thing a draft cannot do without, when the model did not ask (Egyptian Arabic)."""
 	if not draft:
@@ -2211,6 +2352,8 @@ def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 			return "أي فرع؟"
 		if kind == "stock_transfer" and not draft.get("from_warehouse"):
 			return "هتبعت من فين؟"
+		if kind == "inventory_count" and not draft.get("pos_profile"):
+			return "أي فرع؟"
 		if not any(ln.get("item_code") for ln in lines):
 			return "أي صنف بالظبط؟"
 		if any(ln.get("item_code") and _num(ln.get(qty_key)) <= 0 for ln in lines):
@@ -2239,9 +2382,20 @@ def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 			return "أنهي أوردر سلمته؟"
 		if draft.get("delivery_code_required") and not draft.get("delivery_code"):
 			return "الكود كام؟"
+	elif kind == "cash_transfer":
+		if not draft.get("from_account"):
+			return "من أي حساب؟"
+		if not draft.get("to_account"):
+			return "لأي حساب؟"
+		if draft.get("to_account") == draft.get("from_account"):
+			return "لأي حساب تاني؟"
+		if _num(draft.get("amount")) <= 0:
+			return "كام المبلغ؟"
 	elif kind == "sales_order":
 		if not draft.get("customer") and not draft.get("customer_text"):
 			return "الأوردر لمين؟"
+		if not draft.get("pos_profile"):
+			return "أي فرع؟"
 		if not any(ln.get("item_code") for ln in lines):
 			return "إيه الأصناف والكميات؟"
 	return None
@@ -2273,14 +2427,141 @@ def _business_question(
 		return [], "مقدرتش أجيب الرقم ده دلوقتي، جرب تاني بعد شوية."
 
 
+# ── spoken names: branches and cash accounts ────────────────────────────
+
+_AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي"})
+#: Words that say nothing about WHICH branch / account (drawer, cash, "from", "to", "city" ...).
+_NAME_STOP = frozenset(
+	"من الي الى ل لل في علي على عند حساب حسابات فرع فروع درج كاش نقدي فلوس مدينه بتاع بتاعه ده دي "
+	"the of to from account branch drawer cash city till".split()
+)
+#: Words that name a drawer / till: prefer a branch drawer account over a bank or safe.
+_DRAWER_WORDS = frozenset("درج كاش نقدي drawer cash till".split())
+#: Spoken (folded) word -> the Latin / Arabic words an account or branch name may carry for it.
+_SPOKEN = {
+	# generic accounts
+	"بنك": ("bank", "بنك"),
+	"انستاباي": ("instapay", "insta"),
+	"انستا": ("instapay", "insta"),
+	"كاشير": ("kashier",),
+	"فودافون": ("vodafone", "wallet", "فودافون"),
+	"محفظه": ("wallet", "mobile", "محفظه"),
+	"خزنه": ("safe", "vault", "خزن"),
+	# branches (Arabic speech -> the Latin names the POS profiles carry)
+	"مصنع": ("factory", "مصنع"),
+	"نصر": ("nasr", "نصر"),
+	"دقي": ("dokki", "doki", "دقي"),
+	"اكتوبر": ("october", "اكتوبر"),
+	"معادي": ("maadi", "معادي"),
+	"زمالك": ("zamalek", "زمالك"),
+	"تجمع": ("tagamoa", "tagamo", "new cairo", "تجمع"),
+	"هرم": ("haram", "giza", "هرم"),
+	"مهندسين": ("mohandes", "mohandeseen", "مهندسين"),
+}
+_ACCOUNT_CONCEPTS = frozenset({"بنك", "bank", "انستاباي", "انستا", "كاشير", "فودافون", "محفظه", "خزنه", "safe", "wallet"})
+
+
+def _name_norm(text: Any) -> str:
+	out = normalize_alias(text).translate(_AR_FOLD)
+	return _SPACES.sub(" ", re.sub(r"[^\w\s]", " ", out)).strip()
+
+
+def _spoken_variants(token: str) -> list[str]:
+	"""``للدقي`` -> ``للدقي``, ``الدقي``, ``دقي``: the word without its Arabic prefixes (3+ letters left)."""
+	out = [token]
+	for prefix in ("بال", "وال", "لل", "ال", "ل", "ب", "و"):
+		if token.startswith(prefix) and len(token) - len(prefix) >= 3:
+			out.append(token[len(prefix) :])
+	return out
+
+
+def _name_alts(token: str) -> tuple[str, ...]:
+	variants = _spoken_variants(token)
+	for v in variants:
+		if v in _SPOKEN:
+			return _SPOKEN[v]
+	return tuple(variants)
+
+
+def _name_tokens(said: Any) -> list[str]:
+	"""The informative words of a spoken name (stop words and bare drawer words dropped)."""
+	return [t for t in _name_norm(said).split() if t not in _NAME_STOP and not (t[:2] == "ال" and t[2:] in _NAME_STOP)]
+
+
+def _name_matches(said: Any, hay: str) -> bool:
+	"""Every informative word of ``said`` (or one of its Latin spellings) appears in ``hay``."""
+	tokens = _name_tokens(said)
+	return bool(tokens) and all(any(alt in hay for alt in _name_alts(t)) for t in tokens)
+
+
 def _profile_filter(wanted: Any, profiles: dict[str, str]) -> str | None:
+	"""A POS profile of the user from what was said: its name or warehouse, else Arabic / English branch words.
+
+	``None`` when nothing matches or when several do (a guess would post to the wrong branch).
+	"""
 	text = (_text(wanted) or "").casefold()
 	if not text:
 		return None
 	for name, wh in profiles.items():
 		if text in (str(name).casefold(), str(wh).casefold()):
 			return name
-	return None
+	found = [n for n, wh in profiles.items() if _name_matches(wanted, _name_norm(f"{n} {wh}"))]
+	return found[0] if len(found) == 1 else None
+
+
+def resolve_branch(
+	wanted: Any,
+	ctx: dict[str, Any],
+	warnings: list[str],
+	pool: list[str] | None = None,
+	only: bool = True,
+	sell: bool = False,
+) -> str | None:
+	"""The POS profile an action is for, taken from speech (Version 4: the app has no branch dropdown).
+
+	Order: the branch named in the note (matched against the user's profiles) -> the user's ONLY profile
+	(``only``) -> the ``pos_profile`` an old client still sends -> ``None``. ``pool`` limits the choice (the
+	branches the user may sell on, for a sales order). The caller adds "Pick the branch" / the question.
+	"""
+	profiles: dict[str, str] = ctx.get("profiles") or {}
+	pool = list(profiles) if pool is None else list(pool)
+	named = _text(wanted)
+	profile = None
+	if named:
+		found = _profile_filter(named, profiles)
+		if found and found in pool:
+			profile = found
+		elif found:
+			warnings.append(f"You have no open shift on '{found}', so you cannot sell there right now")
+		else:
+			warnings.append(f"Branch '{named}' is not one of your branches")
+		# A branch that was SPOKEN but is not usable is never replaced by a fallback: the user is asked.
+		return profile
+	if not profile and only and len(pool) == 1:
+		profile = pool[0]
+	if not profile and ctx.get("request_profile") in pool:
+		profile = ctx["request_profile"]
+	return profile
+
+
+def _needs_ask(sec: Any, ctx: dict[str, Any]) -> bool:
+	"""Whether a ``business_question`` is more than the three quick lookups, so ``ask`` must answer it.
+
+	Only when the ask module is wired and the note's text is known (otherwise the question could not be sent).
+	"""
+	if not isinstance(sec, dict) or not ctx.get("ask"):
+		return False
+	if not (_text(sec.get("question")) or _text(ctx.get("input_text"))):
+		return False
+	if not ctx["kinds"].get("ask"):
+		return False
+	topic = sec.get("topic")
+	if topic not in BUSINESS_TOPICS:
+		return True
+	if topic != "sales":
+		return False
+	start, end = _date(sec.get("period_from")), _date(sec.get("period_to"))
+	return bool(start and end and start != end)
 
 
 def _answer_sales(
@@ -2929,6 +3210,73 @@ def v3_kinds(
 	}
 
 
+def v4_kinds(roles: set[str] | frozenset[str]) -> dict[str, bool]:
+	"""The Version 4 kinds: ``cash_transfer`` mirrors ``cash_transfer._ensure_manager_access`` (``ROLES.MANAGER``)."""
+	from jarz_pos.constants import ROLES
+
+	return {"cash_transfer": bool(set(roles) & set(ROLES.MANAGER))}
+
+
+def _cash_company(expenses: Any) -> str | None:
+	"""The default company the expense module uses (``None`` lets ``list_accounts`` pick the user's default)."""
+	try:
+		return expenses._default_company()
+	except Exception:
+		return None
+
+
+def cash_accounts_for(company: str | None) -> list[dict[str, Any]] | None:
+	"""``cash_transfer.list_accounts`` (its own manager gate runs), or ``None`` when it refuses or fails."""
+	try:
+		rows = _target("cash_transfer", "list_accounts")(company)
+	except Exception as exc:
+		_log_lookup("cash accounts", exc)
+		return None
+	return [
+		{
+			"account": r["account"],
+			"label": r.get("label") or r["account"],
+			"category": r.get("category") or "other",
+			"balance": round(float(r.get("balance") or 0), 2),
+		}
+		for r in rows or []
+		if isinstance(r, dict) and r.get("account")
+	]
+
+
+def cash_accounts_light(company: str | None) -> list[dict[str, Any]] | None:
+	"""The accounts ``list_accounts`` offers, WITHOUT balances (``None`` when the manager gate refuses or it fails)."""
+	try:
+		_target("cash_transfer", "_ensure_manager_access")()
+		if not company:
+			company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value(
+				"Global Defaults", "default_company"
+			)
+		rows: list[dict[str, Any]] = []
+		for fn in ("_get_cashlike_accounts", "_get_pos_profile_accounts", "_get_sales_partner_accounts"):
+			rows.extend(_target("cash_transfer", fn)(company) or [])
+	except Exception as exc:
+		_log_lookup("cash accounts", exc)
+		return None
+	out: list[dict[str, Any]] = []
+	seen: set[str] = set()
+	for r in rows:
+		name = r.get("name") if isinstance(r, dict) else None
+		if not name or name in seen:
+			continue
+		seen.add(name)
+		out.append({"account": name, "label": r.get("account_name") or name, "category": r.get("category") or "other"})
+	return out
+
+
+def cash_balance(account: str) -> float:
+	"""The current balance of one account (``cash_transfer``'s own helper; 0 on any error)."""
+	try:
+		return float(_target("cash_transfer", "_get_balance_on")(account) or 0)
+	except Exception:
+		return 0.0
+
+
 def _gate(fn: Callable[[], Any]) -> bool:
 	try:
 		return bool(fn())
@@ -3118,6 +3466,9 @@ def request_label(kind: str, final: dict[str, Any]) -> str:
 		return " · ".join(x for x in (first("employee_name", "employee_text"), first("date")) if x)[:140]
 	if kind == "supplier_payment":
 		return " · ".join(x for x in (first("supplier_text", "supplier"), _fmt_money(f.get("amount"))) if x)[:140]
+	if kind == "cash_transfer":
+		route = " → ".join(x for x in (first("from_label", "from_account"), first("to_label", "to_account")) if x)
+		return " · ".join(x for x in (route, _fmt_money(f.get("amount"))) if x)[:140]
 	return first("note", "title", "invoice_label")[:140]
 
 
@@ -3416,6 +3767,12 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	queues = approval_queue_keys(bool(transfer["from"]))
 	sell_profiles = sellable_profiles(list(profiles))
 	kinds.update(v3_kinds(kinds, queues, can_deliver(), sell_profiles))
+	kinds.update(v4_kinds(roles))
+	cash_accounts: list[dict[str, Any]] = []
+	if kinds["cash_transfer"]:
+		# No balances here (one query per account on every note); the two matched accounts are priced in the draft.
+		cash_accounts = cash_accounts_light(_cash_company(expenses)) or []
+		kinds["cash_transfer"] = bool(cash_accounts)
 	is_manager = ROLES.JARZ_MANAGER in roles
 	ctx: dict[str, Any] = {
 		"kinds": kinds,
@@ -3470,6 +3827,9 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"item_rates": item_rates,
 		"find_customers": find_customers,
 		"customer_address": customer_address,
+		# Version 4
+		"cash_accounts": cash_accounts,
+		"balance_of": cash_balance,
 	}
 	if kinds["approval"]:
 		ctx["approval_items"] = approval_pending(queues)
@@ -3479,6 +3839,7 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		except Exception as exc:
 			_log_lookup("recent requests", exc)
 	if kinds["sales_order"]:
+		# the branch is spoken, so the catalog is the default branch's; every price is re-read for the chosen one
 		primary = pos_profile if pos_profile in sell_profiles else sell_profiles[0]
 		ctx["sales_items"] = sales_catalog(profile_price_list(primary))
 	if kinds["supplier_payment"]:
@@ -3562,6 +3923,11 @@ def bootstrap(user: str) -> dict[str, Any]:
 	queues = approval_queue_keys(bool(transfer["from"]))
 	sell_profiles = sellable_profiles(list(profiles))
 	kinds.update(v3_kinds(kinds, queues, can_deliver(), sell_profiles))
+	kinds.update(v4_kinds(roles))
+	cash_accounts: list[dict[str, Any]] = []
+	if kinds["cash_transfer"]:
+		cash_accounts = cash_accounts_for(_cash_company(expenses)) or []
+		kinds["cash_transfer"] = bool(cash_accounts)
 	return {
 		"kinds": kinds,
 		"pos_profiles": [{"name": n, "warehouse": w} for n, w in profiles.items()],
@@ -3580,6 +3946,10 @@ def bootstrap(user: str) -> dict[str, Any]:
 		# Version 3
 		"approval_queues": queues,
 		"sales_order_profiles": sell_profiles,
+		# Version 4
+		"cash_accounts": [
+			{"account": o["account"], "label": o["label"], "balance": o["balance"]} for o in cash_accounts
+		],
 	}
 
 
@@ -5094,6 +5464,73 @@ def _confirm_sales_order(
 	return _sales_done(name, res, note_saved)
 
 
+def _journal_is_submitted(name: Any) -> bool:
+	if not name:
+		return False
+	try:
+		return int(frappe.db.get_value("Journal Entry", name, "docstatus") or 0) == 1
+	except Exception:
+		return False
+
+
+def _confirm_cash_transfer(
+	draft: dict[str, Any],
+	progress: list[dict[str, Any]] | None = None,
+	checkpoint: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> dict[str, Any]:
+	for earlier in progress or []:
+		# An earlier attempt posted the entry (and the request failed afterwards): never post it twice.
+		if _journal_is_submitted(earlier.get("journal_entry")):
+			name = earlier["journal_entry"]
+			return {
+				"doctype": "Journal Entry",
+				"name": name,
+				"result": {"ok": True, "journal_entry": name, "already_recorded": True},
+				"message": f"Journal Entry {name}",
+			}
+	source, target = _text(draft.get("from_account")), _text(draft.get("to_account"))
+	if not source:
+		_invalid(_("Choose the account the money goes from"))
+	if not target:
+		_invalid(_("Choose the account the money goes to"))
+	if source == target:
+		_invalid(_("From and To must be different accounts"))
+	amount = round(_num(draft.get("amount")), 2)
+	if amount <= 0:
+		_invalid(_("Enter the amount"))
+	day = _clean_date(draft.get("posting_date"), _("Date"))
+	if day and day > today():
+		_invalid(_("The transfer date cannot be in the future"))
+	_target("cash_transfer", "_ensure_manager_access")()
+	company = frappe.db.get_value("Account", source, "company")
+	allowed = _target("cash_transfer", "_transferable_account_names")(company)
+	for acc in (source, target):
+		if acc not in allowed:
+			_invalid(_("{0} is not an account money can be moved between").format(acc))
+	post = _target("cash_transfer", "submit_transfer")
+	args = {
+		"from_account": source,
+		"to_account": target,
+		"amount": amount,
+		"posting_date": day,
+		"remark": _text(draft.get("remark")),
+	}
+	res = post(**args) or {}
+	if res.get("deduplicated") and not _journal_is_submitted(res.get("journal_entry")):
+		# The duplicate window remembered an earlier attempt whose entry is not there (it was rolled back or
+		# cancelled): the user's confirm is genuine, so record it for real.
+		res = post(**args, allow_duplicate=1) or {}
+	name = res.get("journal_entry")
+	if not name:
+		raise frappe.ValidationError(_("The transfer did not return a Journal Entry"))
+	if checkpoint:
+		checkpoint([{"journal_entry": name}])
+	message = f"Journal Entry {name}"
+	if res.get("deduplicated"):
+		message = f"التحويل ده اتسجل قبل كده ({name})، ومتسجلش تحويل جديد"
+	return {"doctype": "Journal Entry", "name": name, "result": res, "message": message}
+
+
 def _confirm_weekly(draft: dict[str, Any]) -> dict[str, Any]:
 	"""A roster change that repeats every week: ``apply_weekly_change(dry_run=0)`` (its own gates run)."""
 	res = _target("roster", "apply_weekly_change")(payload=json.dumps(weekly_payload(draft)), dry_run=0)
@@ -5293,6 +5730,8 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			done = _confirm_undo(doc, data)
 		elif doc.kind == "delivery":
 			done = _confirm_delivery(doc, data, prior_status in ("Failed", "Posting"))
+		elif doc.kind == "cash_transfer":
+			done = _confirm_cash_transfer(data, list(progress), checkpoint)
 		elif doc.kind == "sales_order":
 			done = _confirm_sales_order(
 				doc, data, list(progress), checkpoint, prior_status in ("Failed", "Posting")

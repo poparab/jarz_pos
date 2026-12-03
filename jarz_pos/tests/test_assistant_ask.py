@@ -202,7 +202,7 @@ class GateTests(unittest.TestCase):
 
 	def test_pos_user_role_reads_stock_but_not_recipes(self):
 		got = self.tools(access(POS_USER))
-		self.assertEqual(got, ["find_items", "get_stock", "get_item_price", "calculate"])
+		self.assertEqual(got, ["find_items", "get_stock", "get_item_price", "get_low_stock", "calculate"])
 		self.assertEqual(ask.run_tool(access(POS_USER), "get_recipe", {"item_code": "TIRA-M"}), {"error": "not allowed"})
 
 	def test_plain_user_only_calculates(self):
@@ -774,6 +774,9 @@ class BriefingTests(unittest.TestCase):
 		)
 		self.shortage.start()
 		self.addCleanup(self.shortage.stop)
+		self.low = mock.patch.object(ask, "tool_get_low_stock", return_value={"items": [], "flagged": 0})
+		self.low_mock = self.low.start()
+		self.addCleanup(self.low.stop)
 
 	def brief(self, roles, **kw):
 		a = access(roles, profiles={"Dokki": "D"})
@@ -854,3 +857,790 @@ class BriefingTests(unittest.TestCase):
 		self.sales.return_value = []
 		out = self.brief(MANAGER)
 		self.assertEqual(out["sections"][0]["rows"][0]["value"], "0 ج.م")
+
+	LOW_ITEMS = {
+		"items": [
+			{"item_name": "Cream Cheese", "item_code": "CHEESE", "qty": 6, "uom": "Kg", "cover_days": 3.0},
+			{"item_name": "Jar Label", "item_code": "LBL", "qty": 4, "uom": "Nos", "cover_days": None, "below_reorder_level": True},
+		],
+		"flagged": 2,
+	}
+
+	def test_low_stock_section_for_a_manager_asks_for_five_factory_rows(self):
+		self.low_mock.return_value = self.LOW_ITEMS
+		out = self.brief(MANAGER)
+		titles = self.titles(out)
+		self.assertIn("قرب يخلص", titles)
+		section = next(s for s in out["sections"] if s["title"] == "قرب يخلص")
+		self.assertEqual(section["rows"][0], {"label": "Cream Cheese", "value": "6 Kg — 3 يوم"})
+		self.assertIn("تحت حد الطلب", section["rows"][1]["value"])
+		args = self.low_mock.call_args[0][1]
+		self.assertEqual((args["limit"], args["factory_only"]), (5, True))
+		self.assertIn("قرب يخلص: 2 صنف", out["answer"])
+		# after the production shortages, before the cash
+		self.assertLess(titles.index("نواقص إنتاج"), titles.index("قرب يخلص"))
+		self.assertLess(titles.index("قرب يخلص"), titles.index("كاش الفروع"))
+
+	def test_low_stock_section_needs_stock_access(self):
+		self.low_mock.return_value = self.LOW_ITEMS
+		out = self.brief(NOBODY)
+		self.assertNotIn("قرب يخلص", self.titles(out))
+		self.low_mock.assert_not_called()
+
+	def test_nothing_low_means_no_section(self):
+		out = self.brief(MANAGER)
+		self.assertNotIn("قرب يخلص", self.titles(out))
+
+	def test_a_failing_low_stock_read_does_not_break_the_rest(self):
+		self.low_mock.side_effect = RuntimeError("slow query")
+		with mock.patch.object(ask, "_log"):
+			out = self.brief(MANAGER)
+		self.assertIn("كاش الفروع", self.titles(out))
+		self.assertTrue(any("low_stock: unavailable" in t["summary"] for t in out["tools"]))
+
+	def test_a_refusal_inside_the_low_stock_read_is_silent(self):
+		self.low_mock.return_value = {"error": "not allowed"}
+		out = self.brief(MANAGER)
+		self.assertNotIn("قرب يخلص", self.titles(out))
+
+	def test_low_stock_is_skipped_when_the_briefing_is_out_of_time(self):
+		self.low_mock.return_value = self.LOW_ITEMS
+		ticks = iter([0.0, 0.0, 0.0, 0.1] + [999.0] * 100)
+		with mock.patch.object(ask, "_now", side_effect=lambda: next(ticks)):
+			out = self.brief(MANAGER)
+		self.assertNotIn("قرب يخلص", self.titles(out))
+		self.low_mock.assert_not_called()
+
+
+# ── version 4 tools ─────────────────────────────────────────────────────────────────────────────
+
+NEW_TOOLS = ("get_top_items", "get_low_stock", "get_item_cost", "get_roster", "get_courier_stats", "get_customer_stats")
+
+
+class V4GateTests(unittest.TestCase):
+	def names(self, a):
+		return [n for n in ask.TOOL_NAMES if a.allows(n)]
+
+	def test_every_new_tool_is_wired(self):
+		for name in NEW_TOOLS:
+			self.assertIn(name, ask.TOOL_NAMES)
+			self.assertEqual(ask.TOOL_DEFS[name]["input_schema"]["type"], "object")
+		self.assertEqual(set(ask.TOOL_FUNCS), set(ask.TOOL_NAMES))
+		self.assertEqual(set(ask.TOOL_DEFS), set(ask.TOOL_NAMES))
+
+	def test_manager_gets_all_new_tools(self):
+		got = self.names(access(MANAGER))
+		for name in NEW_TOOLS:
+			self.assertIn(name, got)
+
+	def test_line_manager_tier(self):
+		got = self.names(access(LINE, profiles={"Dokki": "D"}))
+		for name in ("get_top_items", "get_customer_stats", "get_roster", "get_courier_stats"):
+			self.assertIn(name, got)
+		self.assertNotIn("get_item_cost", got)
+
+	def test_purchaser_and_floor_read_stock_not_sales_or_cost(self):
+		for roles in (PURCHASER, FLOOR):
+			got = self.names(access(roles))
+			self.assertIn("get_low_stock", got)
+			for name in ("get_top_items", "get_customer_stats", "get_item_cost", "get_roster", "get_courier_stats"):
+				self.assertNotIn(name, got)
+
+	def test_cost_is_admin_or_jarz_manager_only(self):
+		self.assertTrue(access({"JARZ Manager"}).allows("get_item_cost"))
+		self.assertTrue(access({"System Manager"}).allows("get_item_cost"))
+		self.assertFalse(access({"JARZ line manager", "Purchase Manager"}).allows("get_item_cost"))
+
+	def test_cost_also_needs_the_recipe_gate(self):
+		# POS Manager is an admin role but holds no production role: it must not read recipe lines through the cost tool.
+		pos_manager = access({"POS Manager"})
+		self.assertTrue(pos_manager.cost)
+		self.assertFalse(pos_manager.production)
+		self.assertFalse(pos_manager.allows("get_item_cost"))
+		self.assertEqual(ask.run_tool(pos_manager, "get_item_cost", {"item_code": "TIRA-M"}), {"error": "not allowed"})
+		self.assertNotIn("get_item_cost", self.names(pos_manager))
+		with mock.patch.object(ask, "_as_user", mock.MagicMock()), mock.patch.object(
+			ask.frappe, "get_roles", return_value=["POS Manager"]
+		), mock.patch.object(ask.Access, "side_warehouses", return_value=[]):
+			self.assertNotIn("get_item_cost", ask.available_tools("p@example.com"))
+
+	def test_refused_tools_never_run(self):
+		cases = {
+			"get_top_items": PURCHASER,
+			"get_customer_stats": FLOOR,
+			"get_item_cost": LINE,
+			"get_roster": PURCHASER,
+			"get_courier_stats": FLOOR,
+			"get_low_stock": NOBODY,
+		}
+		for name, roles in cases.items():
+			with mock.patch.object(ask, "_profile_names", return_value=[]), mock.patch.dict(
+				ask.TOOL_FUNCS, {name: mock.Mock(side_effect=AssertionError("ran"))}
+			):
+				res = ask.run_tool(access(roles, profiles={"Dokki": "D"}), name, {"date_from": "2026-12-01", "item_code": "X"})
+			self.assertEqual(res, {"error": "not allowed"}, name)
+
+	def test_system_prompt_lists_tools_and_the_cannot_rule(self):
+		text = ask._system_prompt(access(MANAGER), list(ask.TOOL_NAMES), "ar")
+		for name in NEW_TOOLS:
+			self.assertIn(name, text)
+		self.assertIn("«مقدرش»", text)
+		self.assertIn("NEVER write «مقدر» alone", text)
+		self.assertIn("`truncated: true`", text)
+
+
+def sql_capture(rows=None):
+	"""A stand-in for ``frappe.db`` whose ``sql`` records (query, params) and returns ``rows``."""
+	calls = []
+
+	def sql(query, params=None, **kwargs):
+		calls.append((query, params))
+		return list(rows or [])
+
+	db = SimpleNamespace(
+		sql=sql,
+		has_column=lambda *a: True,
+		get_single_value=lambda *a: None,
+		get_value=lambda *a, **k: None,
+	)
+	return calls, mock.patch.object(ask.frappe, "db", db, create=True)
+
+
+class TopItemsTests(unittest.TestCase):
+	def rows(self, n):
+		return [
+			{"item_code": f"I{i}", "item_name": f"Item {i}", "uom": "Nos", "total_qty": 100 - i, "total_amount": 1000 + i}
+			for i in range(n)
+		]
+
+	def run_tool(self, a, args, rows=None, bundles=True):
+		with mock.patch.object(ask, "_db_top_items", return_value=rows or []) as q, mock.patch.object(
+			ask, "_db_bundle_columns", return_value=bundles
+		), mock.patch.object(ask, "_db_bundles_sold", return_value=[]):
+			return ask.tool_get_top_items(a, args), q
+
+	def test_ranking_share_and_totals(self):
+		rows = [
+			{"item_code": "A", "item_name": "Tiramisu Medium", "uom": "Nos", "total_qty": 60, "total_amount": 3000},
+			{"item_code": "B", "item_name": "Hazelnut Medium", "uom": "Nos", "total_qty": 40, "total_amount": 6000},
+			{"item_code": "R", "item_name": "Refunded only", "uom": "Nos", "total_qty": -2, "total_amount": -90},
+		]
+		res, q = self.run_tool(access(MANAGER), {"date_from": "2026-12-01", "date_to": "2026-12-02"}, rows)
+		self.assertEqual([i["item_code"] for i in res["items"]], ["A", "B"])
+		self.assertEqual(res["items"][0]["share_pct"], 60.0)
+		self.assertEqual(res["ranked_by"], "qty")
+		self.assertEqual(q.call_args[0][3], "qty")
+		res, q = self.run_tool(access(MANAGER), {"date_from": "2026-12-01", "by": "amount"}, rows)
+		self.assertEqual([i["item_code"] for i in res["items"]], ["B", "A"])
+		self.assertAlmostEqual(res["items"][0]["share_pct"], 66.7)
+		self.assertEqual(res["total_net_amount"], 9000)
+		self.assertEqual(q.call_args[0][3], "amount")
+
+	def test_rows_are_capped(self):
+		res, _ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01", "limit": 500}, self.rows(40))
+		self.assertEqual(len(res["items"]), ask.MAX_ROWS)
+		self.assertEqual(res["distinct_items"], 40)
+		self.assertEqual((res["total"], res["truncated"]), (40, True))
+
+	def test_branch_scoping(self):
+		a = access(LINE, profiles={"Dokki": "D", "Nasr": "N"})
+		_, q = self.run_tool(a, {"date_from": "2026-12-01"})
+		self.assertEqual(sorted(q.call_args[0][2]), ["Dokki", "Nasr"])
+		_, q = self.run_tool(a, {"date_from": "2026-12-01", "branch": "nasr"})
+		self.assertEqual(q.call_args[0][2], ["Nasr"])
+		_, q = self.run_tool(access(MANAGER, profiles={"Dokki": "D"}), {"date_from": "2026-12-01"})
+		self.assertIsNone(q.call_args[0][2])
+		res, q = self.run_tool(a, {"date_from": "2026-12-01", "branch": "Mars"})
+		self.assertIn("unknown branch", res["error"])
+		q.assert_not_called()
+		res, q = self.run_tool(access(LINE, profiles={}), {"date_from": "2026-12-01"})
+		self.assertIn("no branch", res["error"])
+		q.assert_not_called()
+
+	def test_bad_dates(self):
+		res, q = self.run_tool(access(MANAGER), {"date_from": "soon"})
+		self.assertIn("error", res)
+		q.assert_not_called()
+
+	def test_sql_leaves_bundle_parents_out_and_is_parameterised(self):
+		calls, patch = sql_capture()
+		with patch:
+			ask._db_top_items("2026-12-01", "2026-12-02", ["Dokki"], "amount", True)
+			ask._db_top_items("2026-12-01", "2026-12-02", None, "qty", False)
+		query, params = calls[0]
+		self.assertIn("coalesce(sii.is_bundle_parent, 0) = 0", query)
+		self.assertIn("si.pos_profile in %(profiles)s", query)
+		self.assertIn("si.docstatus = 1", query)
+		self.assertNotIn("is_return", query)  # returns stay in, as negative lines: the totals are net
+		self.assertIn("order by total_amount desc", query)
+		self.assertEqual(params["profiles"], ("Dokki",))
+		self.assertNotIn("Dokki", query)
+		query, _ = calls[1]
+		self.assertNotIn("is_bundle_parent", query)
+		self.assertNotIn("pos_profile", query)
+		self.assertIn("order by total_qty desc", query)
+
+	def test_bundles_sold_listed_apart_not_ranked(self):
+		with mock.patch.object(ask, "_db_top_items", return_value=self.rows(2)), mock.patch.object(
+			ask, "_db_bundle_columns", return_value=True
+		), mock.patch.object(
+			ask, "_db_bundles_sold", return_value=[{"item_code": "BUN", "item_name": "Trio Box", "bundle_qty": 7}]
+		):
+			res = ask.tool_get_top_items(access(MANAGER), {"date_from": "2026-12-01"})
+		self.assertEqual(res["bundles_sold"], [{"bundle": "Trio Box", "qty": 7.0}])
+		self.assertNotIn("BUN", [i["item_code"] for i in res["items"]])
+
+	def test_bundle_children_count_once_and_parent_is_not_double_counted(self):
+		# What the SQL leaves after dropping the parent line: only the real items carry qty and money.
+		rows = [
+			{"item_code": "TIRA-M", "item_name": "Tiramisu Medium", "uom": "Nos", "total_qty": 5, "total_amount": 500},
+			{"item_code": "HAZ-M", "item_name": "Hazelnut Medium", "uom": "Nos", "total_qty": 5, "total_amount": 500},
+		]
+		res, _ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01"}, rows)
+		self.assertEqual(res["total_qty"], 10)
+		self.assertEqual(res["total_net_amount"], 1000)
+
+
+class LowStockTests(unittest.TestCase):
+	def setUp(self):
+		self.today = str(ask.frappe.utils.nowdate())
+		p = mock.patch.object(ask, "_db_excluded_warehouses", return_value={"Transit - J"})
+		p.start()
+		self.addCleanup(p.stop)
+		for name in ("_factory_warehouses", "_db_warehouses_like"):
+			q = mock.patch.object(ask, name, return_value=[])
+			q.start()
+			self.addCleanup(q.stop)
+
+	def run_tool(self, a, args, usage=(), bins=(), reorder=(), items=None):
+		codes = {u["item_code"] for u in usage} | {r["parent"] for r in reorder}
+		items = items or {c: {"name": c, "item_name": f"Name {c}", "stock_uom": "Kg"} for c in codes}
+		with mock.patch.object(ask, "_db_usage", return_value=list(usage)) as u, mock.patch.object(
+			ask, "_db_bins_of", return_value=list(bins)
+		), mock.patch.object(ask, "_db_reorder_levels", return_value=list(reorder)), mock.patch.object(
+			ask, "_db_items_by_codes", side_effect=lambda codes: {c: items[c] for c in codes if c in items}
+		):
+			return ask.tool_get_low_stock(a, args), u
+
+	def test_cover_maths_and_ordering(self):
+		usage = [
+			{"item_code": "CHEESE", "warehouse": "Raw - J", "used": 28},  # 2 a day
+			{"item_code": "CREAM", "warehouse": "Raw - J", "used": 14},  # 1 a day
+			{"item_code": "SUGAR", "warehouse": "Raw - J", "used": 14},  # plenty left
+		]
+		bins = [
+			{"item_code": "CHEESE", "warehouse": "Raw - J", "actual_qty": 6},  # 3 days
+			{"item_code": "CREAM", "warehouse": "Raw - J", "actual_qty": 2},  # 2 days
+			{"item_code": "SUGAR", "warehouse": "Raw - J", "actual_qty": 100},
+		]
+		res, _ = self.run_tool(access(MANAGER), {}, usage, bins)
+		self.assertEqual([i["item_code"] for i in res["items"]], ["CREAM", "CHEESE"])
+		cheese = res["items"][1]
+		self.assertEqual((cheese["avg_daily"], cheese["cover_days"], cheese["qty"], cheese["uom"]), (2.0, 3.0, 6.0, "Kg"))
+		self.assertEqual(res["flagged"], 2)
+
+	def test_cover_threshold_and_window_are_arguments(self):
+		usage = [{"item_code": "X", "warehouse": "Raw - J", "used": 70}]  # 5 a day over 14 days
+		bins = [{"item_code": "X", "warehouse": "Raw - J", "actual_qty": 20}]  # 4 days
+		res, _ = self.run_tool(access(MANAGER), {"cover_days": 3}, usage, bins)
+		self.assertEqual(res["items"], [])
+		res, u = self.run_tool(access(MANAGER), {"cover_days": 5, "days": 7}, usage, bins)
+		self.assertEqual(res["items"][0]["avg_daily"], 10.0)
+		self.assertEqual(u.call_args[0][0], str(ask.frappe.utils.add_days(self.today, -7)))
+
+	def test_reorder_level_flags_even_without_usage(self):
+		reorder = [{"parent": "LABEL", "warehouse": "Raw - J", "warehouse_reorder_level": 10}]
+		bins = [{"item_code": "LABEL", "warehouse": "Raw - J", "actual_qty": 4}]
+		res, _ = self.run_tool(access(MANAGER), {}, bins=bins, reorder=reorder)
+		self.assertEqual(len(res["items"]), 1)
+		row = res["items"][0]
+		self.assertTrue(row["below_reorder_level"])
+		self.assertIsNone(row["cover_days"])
+		self.assertEqual(row["reorder_level"], 10)
+		bins[0]["actual_qty"] = 11
+		res, _ = self.run_tool(access(MANAGER), {}, bins=bins, reorder=reorder)
+		self.assertEqual(res["items"], [])
+
+	def test_negative_stock_is_zero_cover_and_flagged(self):
+		usage = [{"item_code": "X", "warehouse": "Raw - J", "used": 14}]
+		bins = [{"item_code": "X", "warehouse": "Raw - J", "actual_qty": -3}]
+		res, _ = self.run_tool(access(MANAGER), {}, usage, bins)
+		self.assertEqual(res["items"][0]["cover_days"], 0.0)
+		self.assertTrue(res["items"][0]["negative_stock"])
+
+	def test_transit_and_disabled_items_are_left_out(self):
+		usage = [
+			{"item_code": "X", "warehouse": "Transit - J", "used": 14},
+			{"item_code": "GONE", "warehouse": "Raw - J", "used": 14},
+			{"item_code": "X", "warehouse": "Raw - J", "used": 14},
+		]
+		items = {"X": {"name": "X", "item_name": "X", "stock_uom": "Kg"}}
+		res, _ = self.run_tool(access(MANAGER), {}, usage, [], items=items)
+		self.assertEqual([(i["item_code"], i["warehouse"]) for i in res["items"]], [("X", "Raw - J")])
+
+	def test_usage_sql_counts_consumption_and_never_transfers(self):
+		calls, patch = sql_capture()
+		with patch:
+			ask._db_usage("2026-11-19", "2026-12-03", ["Raw - J"])
+		query, params = calls[0]
+		self.assertIn("sle.actual_qty < 0", query)
+		self.assertIn("coalesce(sle.is_cancelled, 0) = 0", query)
+		self.assertIn("sle.warehouse in %(warehouses)s", query)
+		self.assertIn("se.purpose in %(purposes)s", query)
+		self.assertEqual(params["warehouses"], ("Raw - J",))
+		purposes = set(params["purposes"])
+		for transfer in ("Material Transfer", "Send to Warehouse", "Receive at Warehouse", "Material Receipt"):
+			self.assertNotIn(transfer, purposes)
+		self.assertTrue({"Material Issue", "Manufacture"} <= purposes)
+		self.assertIn("Sales Invoice", params["vouchers"])
+		self.assertNotIn("Stock Entry", params["vouchers"])
+		calls.clear()
+		with patch:
+			self.assertEqual(ask._db_usage("2026-11-19", "2026-12-03", []), [])
+		self.assertEqual(calls, [])  # an empty scope never reaches the database
+
+	def test_scope_branch_user_manager_and_named_warehouse(self):
+		a = access(NOBODY, profiles={"Dokki": "Dokki - J"}, sides=["Factory - J"])
+		_, u = self.run_tool(a, {})
+		self.assertEqual(u.call_args[0][2], ["Dokki - J", "Factory - J"])
+		_, u = self.run_tool(access(MANAGER), {})
+		self.assertIsNone(u.call_args[0][2])
+		with mock.patch.object(ask, "_db_warehouses_like", return_value=["Dokki - J", "Dokki Store - J"]):
+			_, u = self.run_tool(a, {"warehouse": "dokki"})
+		self.assertEqual(u.call_args[0][2], ["Dokki - J"])  # never wider than the user's scope
+		with mock.patch.object(ask, "_db_warehouses_like", return_value=["Mars - J"]):
+			res, u = self.run_tool(a, {"warehouse": "mars"})
+		self.assertIn("error", res)
+		u.assert_not_called()
+
+	def test_factory_only_for_the_briefing(self):
+		with mock.patch.object(ask, "_factory_warehouses", return_value=["Raw Material - J", "Finished Goods - J"]):
+			_, u = self.run_tool(access(MANAGER), {"factory_only": True})
+			self.assertEqual(u.call_args[0][2], ["Raw Material - J", "Finished Goods - J"])
+			_, u = self.run_tool(access(NOBODY, profiles={}, sides=["Finished Goods - J"]), {"factory_only": True})
+			self.assertEqual(u.call_args[0][2], ["Finished Goods - J"])
+
+	def test_rows_are_capped(self):
+		usage = [{"item_code": f"I{i}", "warehouse": "Raw - J", "used": 14} for i in range(30)]
+		res, _ = self.run_tool(access(MANAGER), {"limit": 100}, usage, [])
+		self.assertEqual(len(res["items"]), ask.MAX_ROWS)
+		self.assertEqual(res["flagged"], 30)
+
+
+	def test_factory_words_resolve_to_the_raw_material_warehouse(self):
+		a = access(MANAGER)
+		for word in ("factory", "Factory", "المصنع", "مصنع", "raw", "خامات"):
+			with mock.patch.object(ask, "_db_warehouses_like", return_value=["Raw Material - J"]) as like, mock.patch.object(
+				ask, "_factory_warehouses", return_value=["Finished Goods - J"]
+			):
+				res, u = self.run_tool(a, {"warehouse": word})
+			self.assertNotIn("error", res, word)
+			self.assertEqual(u.call_args[0][2], ["Raw Material - J", "Finished Goods - J"], word)
+			like.assert_called_once_with("raw material")
+
+	def test_default_is_the_factory_not_the_branches(self):
+		with mock.patch.object(ask, "_db_warehouses_like", return_value=["Raw Material - J"]), mock.patch.object(
+			ask, "_factory_warehouses", return_value=["Finished Goods - J"]
+		):
+			_, u = self.run_tool(access(MANAGER, profiles={"Dokki": "Dokki - J"}), {})
+			self.assertEqual(u.call_args[0][2], ["Raw Material - J", "Finished Goods - J"])
+			# a branch user whose scope holds no factory warehouse keeps their own scope
+			_, u = self.run_tool(access(NOBODY, profiles={"Dokki": "Dokki - J"}), {})
+			self.assertEqual(u.call_args[0][2], ["Dokki - J"])
+			# naming a branch goes to that branch, not the factory
+			with mock.patch.object(ask, "_db_warehouses_like", return_value=["Dokki - J"]):
+				_, u = self.run_tool(access(MANAGER), {"warehouse": "dokki"})
+			self.assertEqual(u.call_args[0][2], ["Dokki - J"])
+
+	def test_factory_word_never_widens_a_branch_users_scope(self):
+		a = access(NOBODY, profiles={"Dokki": "Dokki - J"})
+		with mock.patch.object(ask, "_db_warehouses_like", return_value=["Raw Material - J"]), mock.patch.object(
+			ask, "_factory_warehouses", return_value=[]
+		):
+			res, u = self.run_tool(a, {"warehouse": "factory"})
+		self.assertIn("error", res)
+		u.assert_not_called()
+
+	def test_truncated_total(self):
+		usage = [{"item_code": f"I{i}", "warehouse": "Raw - J", "used": 14} for i in range(21)]
+		res, _ = self.run_tool(access(MANAGER), {"limit": 100}, usage, [])
+		self.assertEqual((len(res["items"]), res["total"], res["truncated"]), (ask.MAX_ROWS, 21, True))
+		res, _ = self.run_tool(access(MANAGER), {"limit": 100}, usage[:3], [])
+		self.assertEqual((res["total"], res["truncated"]), (3, False))
+
+
+class ItemCostTests(unittest.TestCase):
+	def setUp(self):
+		self.patches = patch_boms()
+		for p in self.patches:
+			p.start()
+		self.addCleanup(lambda: [p.stop() for p in self.patches])
+		self.bins = [
+			{"item_code": "CHEESE", "warehouse": "Raw - J", "actual_qty": 5, "valuation_rate": 100},
+			{"item_code": "CHEESE", "warehouse": "Dokki - J", "actual_qty": 5, "valuation_rate": 120},
+			{"item_code": "CHEESE", "warehouse": "Empty - J", "actual_qty": 0, "valuation_rate": 999},
+		]
+		self.rates = {
+			"CHEESE": {"name": "CHEESE", "valuation_rate": 1, "last_purchase_rate": 1},
+			"CREAM": {"name": "CREAM", "valuation_rate": 80, "last_purchase_rate": 70},
+			"BISC": {"name": "BISC", "valuation_rate": 0, "last_purchase_rate": 50},
+		}
+		self.price = {"rate": 20, "price_list": "Standard Selling"}
+
+	def cost(self, a=None, args=None):
+		args = args or {"item_code": "TIRA-M", "qty": 10}
+		with mock.patch.object(ask, "_db_cost_bins", side_effect=lambda codes, scope: list(self.bins)) as b, mock.patch.object(
+			ask, "_db_item_rates", side_effect=lambda codes: {c: self.rates[c] for c in codes if c in self.rates}
+		), mock.patch.object(ask, "tool_get_item_price", return_value=self.price):
+			self.last_bins = b
+			return ask.tool_get_item_cost(a or access(MANAGER), args)
+
+	def test_rate_chain_and_margin_maths(self):
+		res = self.cost()
+		by = {ln["item_code"]: ln for ln in res["lines"]}
+		self.assertEqual(by["CHEESE"]["rate_source"], "bin_valuation")
+		self.assertAlmostEqual(by["CHEESE"]["rate"], 110.0)  # weighted over the two warehouses with stock
+		self.assertEqual(by["CREAM"]["rate_source"], "item_valuation_rate")
+		self.assertEqual(by["BISC"]["rate_source"], "last_purchase_rate")
+		# 10 jars: 0.3876 kg cheese * 110 + 0.2584 kg cream * 80 + 0.05 kg biscuit * 50
+		self.assertAlmostEqual(res["total_cost"], 65.81, places=2)
+		self.assertAlmostEqual(res["unit_cost"], 6.58, places=2)
+		self.assertEqual(res["selling_price"], 20.0)
+		self.assertAlmostEqual(res["margin"], 13.42, places=2)
+		self.assertAlmostEqual(res["margin_pct"], 67.1, places=1)
+		self.assertTrue(res["complete"])
+		self.assertEqual(res["missing_rates"], [])
+
+	def test_missing_rate_is_flagged_not_hidden(self):
+		del self.rates["BISC"]
+		res = self.cost()
+		self.assertFalse(res["complete"])
+		self.assertEqual(res["missing_rates"], ["Biscuit"])
+		by = {ln["item_code"]: ln for ln in res["lines"]}
+		self.assertIsNone(by["BISC"]["rate"])
+		self.assertEqual(by["BISC"]["rate_source"], "missing")
+		self.assertAlmostEqual(res["total_cost"], 63.31, places=2)
+		self.assertIn("UNDER-stated", res["note"])
+
+	def test_item_with_no_bin_stock_falls_to_item_rate(self):
+		self.bins = []
+		res = self.cost()
+		by = {ln["item_code"]: ln for ln in res["lines"]}
+		self.assertEqual(by["CHEESE"]["rate_source"], "item_valuation_rate")
+		self.assertEqual(by["CHEESE"]["rate"], 1.0)
+
+	def test_no_price_means_no_margin(self):
+		self.price = {"error": "no price"}
+		res = self.cost()
+		self.assertIsNone(res["selling_price"])
+		self.assertIsNone(res["margin"])
+		self.assertIsNone(res["margin_pct"])
+
+	def test_errors(self):
+		self.assertIn("required", self.cost(args={"item_code": ""})["error"])
+		self.assertIn("qty", self.cost(args={"item_code": "TIRA-M", "qty": 0})["error"])
+		self.assertEqual(self.cost(args={"item_code": "CHEESE"})["error"], "no default active BOM for this item")
+
+	def test_truncated_recipe_makes_the_cost_incomplete(self):
+		real = ask.tool_get_recipe
+		with mock.patch.object(ask, "tool_get_recipe", side_effect=lambda a, args: {**real(a, args), "note": "recipe is deeper than 5 levels"}):
+			res = self.cost()
+		self.assertTrue(res["truncated"])
+		self.assertFalse(res["complete"])
+		self.assertEqual(res["missing_rates"], [])
+		self.assertIn("INCOMPLETE: recipe is deeper than 5 levels", res["note"])
+		self.assertFalse(self.cost()["truncated"])
+
+	def test_fifty_leaves_means_possibly_truncated(self):
+		leaves = [{"item_code": f"L{i}", "item_name": f"L{i}", "qty": 1, "uom": "Kg"} for i in range(50)]
+		with mock.patch.object(ask, "tool_get_recipe", return_value={"item_name": "Big", "bom": "B", "leaves": leaves}), mock.patch.object(
+			ask, "_db_cost_bins", return_value=[]
+		), mock.patch.object(ask, "_db_item_rates", return_value={f"L{i}": {"valuation_rate": 1} for i in range(50)}), mock.patch.object(
+			ask, "tool_get_item_price", return_value={"error": "x"}
+		):
+			res = ask.tool_get_item_cost(access(MANAGER), {"item_code": "BIG"})
+		self.assertTrue(res["truncated"])
+		self.assertFalse(res["complete"])
+
+	def test_gate_and_bin_scope(self):
+		self.assertEqual(ask.run_tool(access(LINE), "get_item_cost", {"item_code": "TIRA-M"}), {"error": "not allowed"})
+		self.assertEqual(ask.run_tool(access(PURCHASER), "get_item_cost", {"item_code": "TIRA-M"}), {"error": "not allowed"})
+		self.cost()
+		self.assertIsNone(self.last_bins.call_args[0][1])  # a manager's bins are not narrowed
+
+
+def roster_month(day="2026-12-03"):
+	def cell(shift, loc, off=None):
+		return {"date": day, "shift_type": shift, "shift_location": loc, "hours": 8.0, "day_off": off}
+
+	cover = {"off_type": "Weekly Off", "covered_by": "E1", "covered_by_name": "Belal", "cover_shift_type": "Morning"}
+	return {
+		"hrms_available": True,
+		"employees": [
+			{"employee": "E1", "employee_name": "Belal", "shift_locations": ["Dokki"], "is_courier": False, "days": {day: cell("Morning", "Dokki")}},
+			{"employee": "E2", "employee_name": "Omar", "shift_locations": ["Dokki"], "is_courier": True, "days": {day: cell("Evening", "Dokki")}},
+			{"employee": "E3", "employee_name": "Sara", "shift_locations": ["Dokki"], "is_courier": False, "days": {day: cell(None, None, cover)}},
+			{"employee": "E4", "employee_name": "Nour", "shift_locations": ["Nasr"], "is_courier": False, "days": {day: cell("Morning", "Nasr")}},
+			{"employee": "E5", "employee_name": "Free", "shift_locations": ["Nasr"], "is_courier": False, "days": {day: cell(None, None)}},
+		],
+	}
+
+
+class RosterTests(unittest.TestCase):
+	def run_tool(self, a, args, month=None, checkins=None, checkin_error=None):
+		fake = mock.Mock(return_value=month or roster_month())
+		with mock.patch.object(ask, "_db_roster_month", fake), mock.patch.object(
+			ask, "_db_checkins", side_effect=checkin_error, return_value=checkins if checkins is not None else {}
+		) as ci, mock.patch.object(ask, "_db_shift_location", return_value=("Dokki", True)) as loc, mock.patch.object(ask, "_log"):
+			return ask.tool_get_roster(a, args), fake, ci, loc
+
+	def test_groups_by_branch_with_off_cover_and_checkins(self):
+		checkins = {"E1": {"first_in": "2026-12-03 08:55:00", "last_out": None}}
+		res, fake, ci, _ = self.run_tool(access(LINE), {"date": "2026-12-03"}, checkins=checkins)
+		self.assertEqual(fake.call_args[0], ("2026-12", None))
+		self.assertEqual([b["branch"] for b in res["branches"]], ["Dokki", "Nasr"])
+		dokki = res["branches"][0]
+		self.assertEqual((dokki["working_count"], dokki["off_count"], dokki["checked_in_count"]), (2, 1, 1))
+		belal = next(w for w in dokki["working"] if w["name"] == "Belal")
+		self.assertTrue(belal["checked_in"])
+		self.assertEqual(belal["first_in"], "08:55")
+		omar = next(w for w in dokki["working"] if w["name"] == "Omar")
+		self.assertFalse(omar["checked_in"])
+		self.assertTrue(omar["courier"])
+		self.assertEqual(dokki["off"][0]["covered_by"], "Belal")
+		self.assertNotIn("_employee", json.dumps(res))
+		self.assertEqual(res["branches"][1]["working_count"], 1)  # "Free" has no shift and no day off: not listed
+		self.assertEqual(ci.call_args[0][1], "2026-12-03")
+
+	def test_branch_argument_goes_through_the_roster_screens_own_scope(self):
+		res, fake, _, loc = self.run_tool(access(LINE, profiles={"Dokki": "D"}), {"date": "2026-12-03", "branch": "Dokki"})
+		self.assertEqual(fake.call_args[0], ("2026-12", "Dokki"))
+		self.assertEqual(loc.call_args[0][0], "Dokki")
+
+	def test_unknown_branch(self):
+		fake = mock.Mock()
+		with mock.patch.object(ask, "_db_roster_month", fake), mock.patch.object(ask, "_db_shift_location", return_value=(None, False)):
+			res = ask.tool_get_roster(access(LINE), {"branch": "Mars"})
+		self.assertIn("unknown branch", res["error"])
+		fake.assert_not_called()
+
+	def test_checkins_are_optional(self):
+		res, *_ = self.run_tool(access(LINE), {"date": "2026-12-03"}, checkin_error=RuntimeError("no table"))
+		self.assertFalse(res["checkins_available"])
+		self.assertIsNone(res["branches"][0]["checked_in_count"])
+		self.assertNotIn("checked_in", res["branches"][0]["working"][0])
+
+	def test_no_hrms_and_bad_date(self):
+		res, *_ = self.run_tool(access(LINE), {}, month={"hrms_available": False, "notice": "HRMS is not installed"})
+		self.assertEqual(res["error"], "HRMS is not installed")
+		res, fake, *_ = self.run_tool(access(LINE), {"date": "tomorrow-ish"})
+		self.assertIn("error", res)
+		fake.assert_not_called()
+
+	def test_gate_refuses_before_any_read(self):
+		fake = mock.Mock()
+		with mock.patch.object(ask, "_db_roster_month", fake):
+			self.assertEqual(ask.run_tool(access(PURCHASER), "get_roster", {}), {"error": "not allowed"})
+			self.assertEqual(ask.run_tool(access(FLOOR), "get_roster", {}), {"error": "not allowed"})
+		fake.assert_not_called()
+
+	def test_a_permission_error_from_the_roster_gate_is_not_allowed(self):
+		with mock.patch.object(ask, "_db_roster_month", side_effect=frappe.PermissionError()):
+			self.assertEqual(ask.run_tool(access(LINE), "get_roster", {}), {"error": "not allowed"})
+
+	def test_rows_per_branch_are_capped(self):
+		day = "2026-12-03"
+		cell = {"shift_type": "Morning", "shift_location": "Dokki", "hours": 8, "day_off": None}
+		month = {
+			"hrms_available": True,
+			"employees": [
+				{"employee": f"E{i}", "employee_name": f"P{i}", "shift_locations": ["Dokki"], "days": {day: dict(cell)}}
+				for i in range(60)
+			],
+		}
+		res, *_ = self.run_tool(access(LINE), {"date": day}, month=month)
+		self.assertEqual(res["branches"][0]["working_count"], 60)
+		self.assertEqual(len(res["branches"][0]["working"]), 25)
+		self.assertTrue(res["branches"][0]["truncated"])
+		self.assertFalse(res["truncated"])
+
+	def test_branch_filter_drops_a_colleague_who_works_elsewhere_that_day(self):
+		# Belal is rostered at Dokki most days (so the screen's month filter keeps him) but covers Nasr City today.
+		month = roster_month()
+		month["employees"][0]["shift_locations"] = ["Dokki", "Nasr City"]
+		month["employees"][0]["days"]["2026-12-03"]["shift_location"] = "Nasr City"
+		with mock.patch.object(ask, "_db_shift_location", return_value=("dokki", True)):
+			fake = mock.Mock(return_value=month)
+			with mock.patch.object(ask, "_db_roster_month", fake), mock.patch.object(ask, "_db_checkins", return_value={}):
+				res = ask.tool_get_roster(access(LINE), {"date": "2026-12-03", "branch": "Dokki"})
+		self.assertEqual([b["branch"] for b in res["branches"]], ["Dokki"])
+		names = [w["name"] for w in res["branches"][0]["working"]]
+		self.assertNotIn("Belal", names)
+		self.assertIn("Omar", names)  # matched case-insensitively ("dokki" vs "Dokki")
+
+	def test_checkin_window_starts_at_four_in_the_morning(self):
+		calls, patch = sql_capture()
+		with patch:
+			ask._db_checkins(["E1"], "2026-12-03")
+		query, params = calls[0]
+		self.assertIn("time >= %(from_time)s and time < %(to_time)s", query)
+		self.assertEqual((params["from_time"], params["to_time"]), ("2026-12-03 04:00:00", "2026-12-04 04:00:00"))
+
+
+class CourierStatsTests(unittest.TestCase):
+	def run_tool(self, a, args, rows=None):
+		with mock.patch.object(ask, "_db_courier_rows", return_value=rows or []) as q, mock.patch.object(
+			ask, "_db_state_column", return_value="custom_sales_invoice_state"
+		):
+			return ask.tool_get_courier_stats(a, args), q
+
+	def test_totals_and_ordering(self):
+		rows = [
+			{"party_type": "Employee", "party": "E2", "courier": "Omar", "assigned": 12, "delivered": 10, "failed": 1, "collected": 2500, "unsettled": 500},
+			{"party_type": "Supplier", "party": "S1", "courier": "Fast Co", "assigned": 30, "delivered": 28, "failed": 2, "collected": 9000.5, "unsettled": 0},
+		]
+		res, q = self.run_tool(access(MANAGER), {"date_from": "2026-12-01", "date_to": "2026-12-03"}, rows)
+		self.assertEqual([c["courier"] for c in res["couriers"]], ["Fast Co", "Omar"])
+		self.assertEqual(res["total_delivered"], 38)
+		self.assertEqual(res["total_failed"], 3)
+		self.assertEqual(res["total_collected"], 11500.5)
+		self.assertEqual(res["couriers"][1]["unsettled_amount"], 500.0)
+		self.assertEqual(q.call_args[0][3], "custom_sales_invoice_state")
+
+	def test_branch_scoping(self):
+		a = access(LINE, profiles={"Dokki": "D", "Nasr": "N"})
+		_, q = self.run_tool(a, {"date_from": "2026-12-01"})
+		self.assertEqual(sorted(q.call_args[0][2]), ["Dokki", "Nasr"])
+		_, q = self.run_tool(a, {"date_from": "2026-12-01", "branch": "Dokki"})
+		self.assertEqual(q.call_args[0][2], ["Dokki"])
+		_, q = self.run_tool(access(MANAGER), {"date_from": "2026-12-01"})
+		self.assertIsNone(q.call_args[0][2])
+		res, q = self.run_tool(a, {"date_from": "2026-12-01", "branch": "Mars"})
+		self.assertIn("unknown branch", res["error"])
+		q.assert_not_called()
+
+	def test_gate(self):
+		with mock.patch.object(ask, "_db_courier_rows", side_effect=AssertionError("ran")):
+			for roles in (PURCHASER, FLOOR, NOBODY):
+				res = ask.run_tool(access(roles), "get_courier_stats", {"date_from": "2026-12-01"})
+				self.assertEqual(res, {"error": "not allowed"})
+
+	def test_rows_are_capped(self):
+		rows = [
+			{"party": f"E{i}", "courier": f"C{i}", "assigned": 1, "delivered": i, "failed": 0, "collected": 0, "unsettled": 0}
+			for i in range(40)
+		]
+		res, _ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01"}, rows)
+		self.assertEqual(len(res["couriers"]), ask.MAX_ROWS)
+		self.assertEqual(res["courier_count"], 40)
+		self.assertEqual((res["total"], res["truncated"]), (40, True))
+
+	def test_sql_is_parameterised_and_reads_the_courier_party_and_state(self):
+		calls, patch = sql_capture()
+		with patch:
+			ask._db_courier_rows("2026-12-01", "2026-12-03", ["Dokki"], "custom_sales_invoice_state")
+			ask._db_courier_rows("2026-12-01", "2026-12-03", None, None)
+		query, params = calls[0]
+		self.assertIn("si.custom_courier_party", query)
+		self.assertIn("`custom_sales_invoice_state`", query)
+		self.assertIn("`tabCourier Transaction`", query)
+		self.assertIn("si.is_return = 0", query)
+		self.assertIn("si.pos_profile in %(profiles)s", query)
+		self.assertEqual(params["profiles"], ("Dokki",))
+		self.assertNotIn("Dokki", query)
+		self.assertIn("si.custom_delivered_at is not null", calls[1][0])  # a site with no state column
+
+
+class CustomerStatsTests(unittest.TestCase):
+	def run_tool(self, a, args, period=None, first=None):
+		with mock.patch.object(ask, "_db_customers_in_period", return_value=period or []) as q, mock.patch.object(
+			ask, "_db_first_order_dates", return_value=first or {}
+		) as f:
+			return ask.tool_get_customer_stats(a, args), q, f
+
+	def period(self):
+		return [
+			{"customer": "C1", "customer_name": "Mona", "orders": 3, "amount": 900},
+			{"customer": "C2", "customer_name": "Hany", "orders": 1, "amount": 1500},
+			{"customer": "C3", "customer_name": "Dina", "orders": 2, "amount": 300},
+			{"customer": "C4", "customer_name": "Only refunded", "orders": 0, "amount": -50},
+		]
+
+	def test_new_vs_returning_and_top_spend(self):
+		first = {"C1": "2026-01-10", "C2": "2026-12-02", "C3": "2026-12-01"}
+		args = {"date_from": "2026-12-01", "date_to": "2026-12-03", "limit": 2}
+		res, q, f = self.run_tool(access(MANAGER), args, self.period(), first)
+		self.assertEqual((res["customers"], res["new_customers"], res["returning_customers"]), (3, 2, 1))
+		self.assertEqual([c["customer"] for c in res["top_customers"]], ["Hany", "Mona"])
+		self.assertTrue(res["top_customers"][0]["is_new"])
+		self.assertFalse(res["top_customers"][1]["is_new"])
+		self.assertEqual(res["orders"], 6)
+		self.assertEqual(res["net_amount"], 2700.0)
+		self.assertNotIn("C4", f.call_args[0][0])  # a customer with only returns is not a buyer
+
+	def test_a_first_order_outside_the_period_is_not_new(self):
+		res, *_ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01"}, self.period()[:1], {"C1": "2026-12-09"})
+		self.assertEqual(res["new_customers"], 0)
+
+	def test_branch_scoping_and_gate(self):
+		a = access(LINE, profiles={"Dokki": "D"})
+		_, q, _ = self.run_tool(a, {"date_from": "2026-12-01"})
+		self.assertEqual(q.call_args[0][2], ["Dokki"])
+		_, q, _ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01"})
+		self.assertIsNone(q.call_args[0][2])
+		res, q, _ = self.run_tool(a, {"date_from": "2026-12-01", "branch": "Mars"})
+		self.assertIn("unknown branch", res["error"])
+		q.assert_not_called()
+		res, q, _ = self.run_tool(access(LINE, profiles={}), {"date_from": "2026-12-01"})
+		self.assertIn("no branch", res["error"])
+		for roles in (PURCHASER, FLOOR):
+			res = ask.run_tool(access(roles), "get_customer_stats", {"date_from": "2026-12-01"})
+			self.assertEqual(res, {"error": "not allowed"})
+
+	def test_top_rows_are_capped(self):
+		period = [{"customer": f"C{i}", "customer_name": f"N{i}", "orders": 1, "amount": i} for i in range(50)]
+		res, *_ = self.run_tool(access(MANAGER), {"date_from": "2026-12-01", "limit": 99}, period)
+		self.assertEqual(len(res["top_customers"]), ask.MAX_ROWS)
+		self.assertEqual(res["customers"], 50)
+		self.assertEqual((res["total"], res["truncated"]), (50, True))
+
+	def test_sql_is_parameterised_and_first_order_is_global(self):
+		calls, patch = sql_capture([{"customer": "C1", "first_date": "2026-01-02"}])
+		with patch:
+			ask._db_customers_in_period("2026-12-01", "2026-12-03", ["Dokki"])
+			got = ask._db_first_order_dates(["C1"])
+		query, params = calls[0]
+		self.assertIn("pos_profile in %(profiles)s", query)
+		self.assertEqual(params["profiles"], ("Dokki",))
+		self.assertIn("docstatus = 1", query)
+		first_query, first_params = calls[1]
+		self.assertNotIn("pos_profile", first_query)
+		self.assertIn("is_return = 0", first_query)
+		self.assertEqual(first_params["customers"], ("C1",))
+		self.assertEqual(got, {"C1": "2026-01-02"})
+
+
+class V4SummaryTests(unittest.TestCase):
+	def test_summaries_are_one_line_each(self):
+		results = {
+			"get_top_items": {"items": [{"item_name": "Tiramisu Medium"}], "date_from": "a", "date_to": "b"},
+			"get_low_stock": {"flagged": 3},
+			"get_item_cost": {"item_name": "Tiramisu", "unit_cost": 6.58, "missing_rates": ["x"]},
+			"get_roster": {"date": "2026-12-03", "branches": [{"working_count": 4}]},
+			"get_courier_stats": {"date_from": "a", "date_to": "b", "total_delivered": 9},
+			"get_customer_stats": {"date_from": "a", "date_to": "b", "customers": 5, "new_customers": 2},
+		}
+		for name, res in results.items():
+			text = ask.summarize_call(name, {}, res)
+			self.assertTrue(text and text != name and "\n" not in text, name)
+		self.assertIn("ناقص أسعار", ask.summarize_call("get_item_cost", {}, results["get_item_cost"]))
+		self.assertEqual(ask.summarize_call("get_low_stock", {}, {"error": "not allowed"}), "get_low_stock: not allowed")
+
+	def test_new_tools_are_offered_to_the_model_with_tool_choice_auto(self):
+		client = FakeClient([response([text_block(FINAL)])])
+		with fake_anthropic(client):
+			ask._run_loop("k", "m", access(MANAGER), list(ask.TOOL_NAMES), "ايه اللي بيخلص", "ar", None)
+		tools_sent = [t["name"] for t in client.calls[0]["tools"]]
+		for name in NEW_TOOLS:
+			self.assertIn(name, tools_sent)
+		self.assertEqual(client.calls[0]["tool_choice"], {"type": "auto"})

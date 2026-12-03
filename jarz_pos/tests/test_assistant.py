@@ -11,6 +11,7 @@ installed.
 """
 
 import datetime
+import json
 import sys
 import types
 import unittest
@@ -383,9 +384,11 @@ class PostprocessTest(unittest.TestCase):
 		}
 		out = a.postprocess(raw, ctx())
 		d = out["draft"]
-		self.assertEqual(d["warehouse"], "Nasr City - J")
-		self.assertEqual(d["lines"][0]["current_qty"], 7.0)
+		# a branch that was SPOKEN but is not the user's never falls back to their only branch (v4)
+		self.assertIsNone(d["warehouse"])
+		self.assertIsNone(d["pos_profile"])
 		self.assertTrue(any("Elsewhere" in w for w in out["warnings"]))
+		self.assertEqual(out["ask_back"], "أي فرع؟")
 
 	def test_stock_question_rows_and_answer(self):
 		raw = {"kind": "stock_question", "stock_question": {"item_codes": ["MILK", "GHOST"], "warehouse": ""}}
@@ -2680,7 +2683,7 @@ class ReleaseTwoConfirmTest(unittest.TestCase):
 	def test_only_production_and_order_note_commit_inside_their_target(self):
 		# Version 3 adds approval (receipt confirm commits), undo (cancel_invoice commits), sales_order.
 		self.assertEqual(
-			a.COMMITTING_KINDS, frozenset({"production", "order_note", "approval", "undo", "sales_order"})
+			a.COMMITTING_KINDS, frozenset({"production", "order_note", "approval", "undo", "sales_order", "cash_transfer"})
 		)
 
 	def test_other_new_kinds_are_not_marked_posting(self):
@@ -4046,3 +4049,579 @@ class V3EndpointsTest(unittest.TestCase):
 			with mock.patch.object(a, "interpret", return_value={}) as i:
 				api.interpret(text="x", follow_up_of="AST-1")
 				self.assertEqual(i.call_args.kwargs["follow_up_of"], "AST-1")
+
+
+# ── Version 4 ───────────────────────────────────────────────────────────
+
+CASH_ACCOUNTS = [
+	{"account": "Cash in Hand - J", "label": "Cash in Hand", "category": "cash", "balance": 800.0},
+	{"account": "CIB Bank - J", "label": "CIB Bank", "category": "bank", "balance": 52000.0},
+	{"account": "Main Safe - J", "label": "Main Safe", "category": "cash", "balance": 9000.0},
+	{"account": "Factory Safe - J", "label": "Factory Safe", "category": "cash", "balance": 1500.0},
+	{"account": "InstaPay Wallet - J", "label": "InstaPay Wallet", "category": "mobile", "balance": 300.0},
+	{"account": "Nasr City - J", "label": "Nasr City", "category": "pos_profile", "balance": 6200.0},
+	{"account": "Dokki - J", "label": "Dokki", "category": "pos_profile", "balance": 450.0},
+	{"account": "6th of October - J", "label": "6th of October", "category": "pos_profile", "balance": 100.0},
+]
+MULTI_PROFILES = {"Nasr City": "Nasr City - J", "Dokki": "Dokki - J", "6th of October": "6th of October - J"}
+
+
+def v4ctx(**over):
+	base = v3ctx(profiles=dict(MULTI_PROFILES), sell_profiles=list(MULTI_PROFILES))
+	base["kinds"]["cash_transfer"] = True
+	base["cash_accounts"] = [dict(r) for r in CASH_ACCOUNTS]
+	base.update(over)
+	return base
+
+
+class CashTransferDraftTest(unittest.TestCase):
+	def run_one(self, act, **over):
+		return a.postprocess(model(act), v4ctx(**over))
+
+	def test_branch_drawer_to_bank_matches_by_spoken_names(self):
+		out = self.run_one(
+			action("cash_transfer", from_text="درج مدينة نصر", to_text="البنك", amount=5000, remarks="ايداع")
+		)
+		d = out["draft"]
+		self.assertEqual(out["kind"], "cash_transfer")
+		self.assertEqual((d["from_account"], d["from_label"], d["from_balance"]), ("Nasr City - J", "Nasr City", 6200.0))
+		self.assertEqual((d["to_account"], d["to_label"], d["to_balance"]), ("CIB Bank - J", "CIB Bank", 52000.0))
+		self.assertEqual((d["amount"], d["posting_date"], d["remark"]), (5000.0, TODAY, "ايداع"))
+		self.assertEqual(out["warnings"], [])
+		self.assertIsNone(out["ask_back"])
+
+	def test_drawer_to_factory_safe_and_branch_alone_means_its_drawer(self):
+		d = self.run_one(action("cash_transfer", from_text="كاش الدقي", to_text="خزنة المصنع", amount=300))["draft"]
+		self.assertEqual((d["from_account"], d["to_account"]), ("Dokki - J", "Factory Safe - J"))
+		d = self.run_one(action("cash_transfer", from_text="اكتوبر", to_text="للبنك", amount=50))["draft"]
+		self.assertEqual((d["from_account"], d["to_account"]), ("6th of October - J", "CIB Bank - J"))
+
+	def test_the_models_own_ids_are_used_only_when_they_are_in_the_list(self):
+		d = self.run_one(action("cash_transfer", ref="Main Safe - J", ref2="Bogus - J", to_text="بنك", amount=10))["draft"]
+		self.assertEqual((d["from_account"], d["to_account"]), ("Main Safe - J", "CIB Bank - J"))
+		out = self.run_one(action("cash_transfer", ref="Bogus - J", ref2="Main Safe - J", amount=10))
+		self.assertIsNone(out["draft"]["from_account"])
+		self.assertTrue(any("not in the account list" in w for w in out["warnings"]))
+
+	def test_an_unmatched_side_is_null_with_a_warning_and_a_question(self):
+		out = self.run_one(action("cash_transfer", from_text="درج مدينة نصر", to_text="حساب مجهول", amount=100))
+		d = out["draft"]
+		self.assertEqual(d["from_account"], "Nasr City - J")
+		self.assertIsNone(d["to_account"])
+		self.assertIn("Pick the account the money goes to", out["warnings"])
+		self.assertEqual((out["ask_back"], out["say"]), ("لأي حساب؟", "لأي حساب؟"))
+		out = self.run_one(action("cash_transfer", to_text="البنك", amount=100))
+		self.assertIn("Pick the account the money goes from", out["warnings"])
+		self.assertEqual(out["ask_back"], "من أي حساب؟")
+
+	def test_an_ambiguous_name_is_not_guessed(self):
+		out = self.run_one(action("cash_transfer", from_text="خزنة", to_text="البنك", amount=100))
+		self.assertIsNone(out["draft"]["from_account"])
+		self.assertTrue(any(w.startswith("Several accounts match") for w in out["warnings"]))
+		self.assertEqual(out["ask_back"], "من أي حساب؟")
+
+	def test_same_account_warns_and_asks_for_another(self):
+		out = self.run_one(action("cash_transfer", from_text="البنك", to_text="bank", amount=100))
+		self.assertIn("From and To are the same account", out["warnings"])
+		self.assertEqual(out["draft"]["from_account"], out["draft"]["to_account"])
+		self.assertEqual(out["ask_back"], "لأي حساب تاني؟")
+
+	def test_amount_above_the_balance_warns_but_keeps_the_draft(self):
+		out = self.run_one(action("cash_transfer", from_text="الدقي", to_text="البنك", amount=1000))
+		self.assertTrue(any("more than the balance of Dokki (450)" in w for w in out["warnings"]))
+		self.assertEqual(out["draft"]["amount"], 1000.0)
+		self.assertIsNone(out["ask_back"])
+
+	def test_missing_amount_asks(self):
+		out = self.run_one(action("cash_transfer", from_text="الدقي", to_text="البنك"))
+		self.assertIsNone(out["draft"]["amount"])
+		self.assertIn("The amount is missing", out["warnings"])
+		self.assertEqual(out["ask_back"], "كام المبلغ؟")
+
+	def test_unflatten_names(self):
+		sec = a.unflatten(
+			action("cash_transfer", ref="A", ref2="B", from_text="x", to_text="y", amount=5, date="2026-12-04", remarks="r")
+		)["cash_transfer"]
+		self.assertEqual(
+			sec,
+			{"from_account": "A", "to_account": "B", "from_text": "x", "to_text": "y", "amount": 5,
+			 "posting_date": "2026-12-04", "remarks": "r"},
+		)
+
+	def test_a_user_without_the_gate_gets_unsupported(self):
+		kinds = dict(v4ctx()["kinds"], cash_transfer=False)
+		out = self.run_one(action("cash_transfer", from_text="x", to_text="y", amount=1), kinds=kinds)
+		self.assertEqual(out["kind"], "unsupported")
+		self.assertTrue(any("not allowed" in w for w in out["warnings"]))
+		self.assertNotIn("CASH ACCOUNTS", a.build_context_text(v4ctx(kinds=kinds)))
+		self.assertIn("CASH ACCOUNTS", a.build_context_text(v4ctx()))
+
+	def test_cash_transfer_is_not_undoable_and_commits(self):
+		self.assertIn("cash_transfer", a.COMMITTING_KINDS)
+		self.assertFalse(a.undoable_entry({"kind": "cash_transfer"}))
+		self.assertIn("Journal Entry", a.UNDO_EXPLAIN["cash_transfer"])
+		label = a.request_label("cash_transfer", {"from_label": "Dokki", "to_label": "CIB Bank", "amount": 1000})
+		self.assertEqual(label, "Dokki → CIB Bank · 1,000")
+
+
+class CashTransferGateTest(unittest.TestCase):
+	def test_gate_is_the_managers_of_the_target(self):
+		self.assertTrue(a.v4_kinds({"JARZ Manager"})["cash_transfer"])
+		self.assertTrue(a.v4_kinds({"Accounts Manager"})["cash_transfer"])
+		self.assertFalse(a.v4_kinds({"Sales User"})["cash_transfer"])
+		self.assertFalse(a.v4_kinds(set())["cash_transfer"])
+
+	def bootstrap(self, roles, accounts):
+		fake = types.ModuleType("jarz_pos.api.expenses")
+		fake._current_user_pos_profile_names = lambda: ["Nasr City"]
+		fake._default_company = lambda: "Jarz"
+		with (
+			fake_module("jarz_pos.api.expenses", fake),
+			mock.patch.object(frappe, "get_roles", return_value=roles, create=True),
+			mock.patch.object(a, "user_profiles", return_value={"Nasr City": "Nasr City - J"}),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch.object(a, "transfer_sides", return_value={"from": [], "to": []}),
+			mock.patch.object(a, "can_create_task", return_value=False),
+			mock.patch.object(a, "approval_queue_keys", return_value=[]),
+			mock.patch.object(a, "can_deliver", return_value=False),
+			mock.patch.object(a, "sellable_profiles", return_value=[]),
+			mock.patch.object(a, "cash_accounts_for", return_value=accounts) as fetch,
+		):
+			out = a.bootstrap("u@x")
+		return out, fetch
+
+	def test_manager_gets_the_kind_and_the_accounts(self):
+		out, fetch = self.bootstrap(["JARZ Manager"], [dict(r) for r in CASH_ACCOUNTS])
+		fetch.assert_called_once_with("Jarz")
+		self.assertTrue(out["kinds"]["cash_transfer"])
+		self.assertEqual(out["cash_accounts"][1], {"account": "CIB Bank - J", "label": "CIB Bank", "balance": 52000.0})
+		self.assertEqual(len(out["cash_accounts"]), len(CASH_ACCOUNTS))
+
+	def test_non_manager_never_reaches_the_accounts(self):
+		out, fetch = self.bootstrap(["Sales User"], [dict(r) for r in CASH_ACCOUNTS])
+		fetch.assert_not_called()
+		self.assertFalse(out["kinds"]["cash_transfer"])
+		self.assertEqual(out["cash_accounts"], [])
+
+	def test_a_refusal_from_list_accounts_turns_the_kind_off(self):
+		out, _ = self.bootstrap(["JARZ Manager"], None)
+		self.assertFalse(out["kinds"]["cash_transfer"])
+		self.assertEqual(out["cash_accounts"], [])
+
+	def test_cash_accounts_for_returns_none_when_the_gate_refuses(self):
+		def refuse(company):
+			raise frappe.PermissionError("Managers only")
+
+		with mock.patch.object(a, "_target", return_value=refuse):
+			self.assertIsNone(a.cash_accounts_for("Jarz"))
+		rows = [{"account": "A", "label": "", "category": None, "balance": "3"}, {"nope": 1}]
+		with mock.patch.object(a, "_target", return_value=lambda company: rows):
+			self.assertEqual(
+				a.cash_accounts_for("Jarz"),
+				[{"account": "A", "label": "A", "category": "other", "balance": 3.0}],
+			)
+
+
+class CashTransferConfirmTest(unittest.TestCase):
+	DRAFT = {
+		"from_account": "Dokki - J", "from_label": "Dokki", "to_account": "CIB Bank - J", "to_label": "CIB Bank",
+		"amount": 400, "posting_date": "2026-12-03", "remark": "ايداع",
+	}
+
+	def run_confirm(self, doc, draft, fn, docstatus=1, allowed=None, progress=None):
+		if progress:
+			doc.final_json = json.dumps({"_done": progress})
+		db = SimpleNamespace(
+			exists=lambda *x, **k: True,
+			commit=mock.Mock(),
+			savepoint=mock.Mock(),
+			rollback=mock.Mock(),
+			get_value=mock.Mock(side_effect=lambda dt, name, field: "Jarz" if dt == "Account" else docstatus),
+		)
+		self.db = db
+		seen = []
+		real = fn
+		names = {"Dokki - J", "CIB Bank - J", "Main Safe - J"} if allowed is None else allowed
+		gate = mock.Mock()
+		self.gate = gate
+
+		def target(module, func):
+			if func == "_ensure_manager_access":
+				return gate
+			if func == "_transferable_account_names":
+				return lambda company: names
+			seen.append((module, func))
+			return real
+
+		with (
+			mock.patch.object(a, "_target", side_effect=target),
+			mock.patch.object(a, "learn_aliases"),
+			mock.patch.object(frappe, "db", db, create=True),
+			mock.patch.object(frappe, "get_doc", return_value=doc, create=True),
+			mock.patch.object(frappe, "get_roles", return_value=[], create=True),
+			mock.patch.object(frappe, "log_error", create=True),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch("frappe.utils.now_datetime", return_value=datetime.datetime(2026, 12, 3, 12, 0)),
+		):
+			out = a.confirm("u@x", doc.name, draft)
+		self.assertLessEqual(set(seen), {("cash_transfer", "submit_transfer")})
+		return out
+
+	def test_normal_confirm_calls_submit_transfer_and_is_posting_first(self):
+		doc = FakeDoc("cash_transfer")
+		seen = []
+		fn = mock.Mock(side_effect=lambda **kw: seen.append(doc.status) or {"ok": True, "journal_entry": "ACC-JV-2026-0001"})
+		out = self.run_confirm(doc, dict(self.DRAFT), fn)
+		self.assertEqual(
+			fn.call_args.kwargs,
+			{"from_account": "Dokki - J", "to_account": "CIB Bank - J", "amount": 400.0,
+			 "posting_date": "2026-12-03", "remark": "ايداع"},
+		)
+		self.assertEqual(seen, ["Posting"])
+		self.assertEqual((doc.status, out["result_doctype"], out["result_name"]), ("Confirmed", "Journal Entry", "ACC-JV-2026-0001"))
+		self.assertEqual(fn.call_count, 1)
+		self.gate.assert_called_once()
+
+	def test_deduplicated_with_a_real_submitted_entry_is_done_once(self):
+		doc = FakeDoc("cash_transfer")
+		fn = mock.Mock(return_value={"ok": True, "journal_entry": "ACC-JV-2026-0007", "deduplicated": True})
+		out = self.run_confirm(doc, dict(self.DRAFT), fn, docstatus=1)
+		self.assertEqual(fn.call_count, 1)
+		self.db.get_value.assert_any_call("Journal Entry", "ACC-JV-2026-0007", "docstatus")
+		self.assertEqual((doc.status, out["result_name"]), ("Confirmed", "ACC-JV-2026-0007"))
+		self.assertIn("اتسجل قبل كده", out["message"])
+		self.assertTrue(out["result"]["deduplicated"])
+
+	def test_deduplicated_with_a_missing_entry_is_retried_with_allow_duplicate(self):
+		for docstatus in (None, 2, 0):
+			doc = FakeDoc("cash_transfer")
+			fn = mock.Mock(
+				side_effect=[
+					{"ok": True, "journal_entry": "ACC-JV-GONE", "deduplicated": True},
+					{"ok": True, "journal_entry": "ACC-JV-2026-0009"},
+				]
+			)
+			out = self.run_confirm(doc, dict(self.DRAFT), fn, docstatus=docstatus)
+			self.assertEqual(fn.call_count, 2, docstatus)
+			self.assertNotIn("allow_duplicate", fn.call_args_list[0].kwargs)
+			self.assertEqual(fn.call_args_list[1].kwargs["allow_duplicate"], 1)
+			self.assertEqual(out["result_name"], "ACC-JV-2026-0009")
+			self.assertNotIn("اتسجل قبل كده", out["message"])
+
+	def test_non_manager_confirm_is_refused_by_the_targets_own_gate(self):
+		doc = FakeDoc("cash_transfer")
+		fn = mock.Mock(side_effect=frappe.PermissionError("Not permitted: Managers only"))
+		with self.assertRaises(Thrown):
+			self.run_confirm(doc, dict(self.DRAFT), fn)
+		self.assertEqual(doc.status, "Failed")
+		self.assertIn("Managers only", doc.error)
+		self.assertIsNone(doc.result_name)
+
+	def test_invalid_drafts_never_reach_the_target(self):
+		fn = mock.Mock()
+		for patch in (
+			{"from_account": None},
+			{"to_account": None},
+			{"to_account": "Dokki - J"},
+			{"amount": 0},
+			{"amount": None},
+			{"posting_date": "not a date"},
+		):
+			with self.assertRaises(Thrown):
+				self.run_confirm(FakeDoc("cash_transfer"), {**self.DRAFT, **patch}, fn)
+		fn.assert_not_called()
+
+	def test_a_journal_entry_that_never_came_back_fails_the_request(self):
+		doc = FakeDoc("cash_transfer")
+		with self.assertRaises(Thrown):
+			self.run_confirm(doc, dict(self.DRAFT), mock.Mock(return_value={"ok": True}))
+		self.assertEqual(doc.status, "Failed")
+
+
+class BranchFromSpeechTest(unittest.TestCase):
+	"""Version 4: the branch is spoken. Order: named -> the only profile -> old client's pos_profile -> none."""
+
+	def count(self, warehouse="", **over):
+		act = action("inventory_count", warehouse=warehouse)
+		act["lines"] = [{"source_text": "لبن", "item_code": "MILK", "qty": 3, "uom": "Litre", "rate": 0, "amount": 0, "confidence": "high"}]
+		return a.postprocess(model(act), ctx(**over))
+
+	def test_named_branch_wins_in_every_spelling(self):
+		profiles = dict(MULTI_PROFILES)
+		for said in ("Dokki", "Dokki - J", "dokki", "الدقي", "فرع الدقي", "للدقي"):
+			out = self.count(said, profiles=profiles)
+			self.assertEqual(out["draft"]["pos_profile"], "Dokki", said)
+			self.assertEqual(out["draft"]["warehouse"], "Dokki - J", said)
+		self.assertEqual(self.count("مدينة نصر", profiles=profiles)["draft"]["pos_profile"], "Nasr City")
+		self.assertEqual(self.count("6 اكتوبر", profiles=profiles)["draft"]["pos_profile"], "6th of October")
+
+	def test_named_branch_beats_the_old_clients_profile(self):
+		out = self.count("الدقي", profiles=dict(MULTI_PROFILES), request_profile="Nasr City")
+		self.assertEqual(out["draft"]["pos_profile"], "Dokki")
+
+	def test_only_profile_is_used_when_none_is_said(self):
+		out = self.count("", profiles={"Dokki": "Dokki - J"})
+		self.assertEqual(out["draft"]["pos_profile"], "Dokki")
+		self.assertIsNone(out["ask_back"])
+
+	def test_old_client_profile_is_used_when_several_and_none_said(self):
+		out = self.count("", profiles=dict(MULTI_PROFILES), request_profile="Dokki")
+		self.assertEqual(out["draft"]["pos_profile"], "Dokki")
+		self.assertIsNone(out["ask_back"])
+		stale = self.count("", profiles=dict(MULTI_PROFILES), request_profile="Gone")
+		self.assertIsNone(stale["draft"]["pos_profile"])
+
+	def test_several_profiles_and_none_said_asks_which_branch(self):
+		out = self.count("", profiles=dict(MULTI_PROFILES))
+		self.assertIsNone(out["draft"]["pos_profile"])
+		self.assertIn("Pick the branch", out["warnings"])
+		self.assertEqual((out["ask_back"], out["say"]), ("أي فرع؟", "أي فرع؟"))
+
+	def test_an_unknown_branch_is_a_warning_and_never_a_guess(self):
+		out = self.count("المعادي", profiles=dict(MULTI_PROFILES))
+		self.assertIsNone(out["draft"]["pos_profile"])
+		self.assertTrue(any("not one of your branches" in w for w in out["warnings"]))
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+
+	def test_sales_order_needs_a_spoken_branch_when_there_are_several(self):
+		def order(**header):
+			act = action("sales_order", ref_text="منى", **header)
+			act["lines"] = [{"source_text": "x", "item_code": "TIRA-M", "qty": 1, "uom": "", "rate": 0, "amount": 0, "confidence": "high"}]
+			return a.postprocess(model(act), v4ctx())
+
+		named = order(warehouse="الدقي")
+		self.assertEqual(named["draft"]["pos_profile"], "Dokki")
+		none = order()
+		self.assertIsNone(none["draft"]["pos_profile"])
+		self.assertIn("Pick the branch", none["warnings"])
+		self.assertEqual(none["ask_back"], "أي فرع؟")
+		only = a.postprocess(model(action("sales_order", ref_text="منى")), v3ctx())
+		self.assertEqual(only["draft"]["pos_profile"], "Nasr City")  # v3ctx sells on one branch only
+
+	def test_sales_order_cannot_use_a_branch_without_an_open_shift(self):
+		ctx_ = v4ctx(sell_profiles=["Nasr City"])
+		out = a.postprocess(model(action("sales_order", ref_text="منى", warehouse="الدقي")), ctx_)
+		self.assertTrue(any("no open shift on 'Dokki'" in w for w in out["warnings"]))
+		self.assertFalse(any("not your branch" in w for w in out["warnings"]))
+		self.assertIsNone(out["draft"]["pos_profile"])  # a spoken branch is never replaced by another
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+
+	def test_expense_and_request_keep_the_old_rules(self):
+		manager = dict(is_manager=True, profiles=dict(MULTI_PROFILES))
+		act = action("expense", reason_account="Rent - J", amount=100, warehouse="الدقي")
+		self.assertEqual(a.postprocess(model(act), ctx(**manager))["draft"]["pos_profile"], "Dokki")
+		act = action("expense", reason_account="Rent - J", amount=100)
+		self.assertIsNone(a.postprocess(model(act), ctx(**manager))["draft"]["pos_profile"])
+		staff = dict(is_manager=False, profiles=dict(MULTI_PROFILES))
+		self.assertEqual(a.postprocess(model(act), ctx(**staff))["draft"]["pos_profile"], "Nasr City")
+		req = action("purchase_request", warehouse="Dokki")
+		req["lines"] = [{"source_text": "لبن", "item_code": "MILK", "qty": 2, "uom": "Carton", "rate": 0, "amount": 0, "confidence": "high"}]
+		self.assertEqual(a.postprocess(model(req), ctx(**manager))["draft"]["pos_profile"], "Dokki")
+		self.assertIsNone(a.postprocess(model(req | {"header": {**req["header"], "warehouse": ""}}), ctx(**manager))["draft"]["pos_profile"])
+
+	def test_profile_filter_never_guesses_between_two(self):
+		profiles = {"Nasr City": "Nasr City - J", "Nasr City 2": "Nasr City 2 - J"}
+		self.assertEqual(a._profile_filter("Nasr City", profiles), "Nasr City")
+		self.assertIsNone(a._profile_filter("نصر", profiles))
+		self.assertIsNone(a._profile_filter("", profiles))
+
+	def test_interpret_still_accepts_pos_profile_from_old_clients(self):
+		import inspect
+
+		from jarz_pos.api import assistant as api
+
+		self.assertIn("pos_profile", inspect.signature(api.interpret).parameters)
+		self.assertIn("pos_profile", inspect.signature(a.interpret).parameters)
+
+
+class RoutingRulesTest(unittest.TestCase):
+	def test_prompt_limits_business_question_and_has_arabic_examples(self):
+		text = a.SYSTEM_PROMPT
+		self.assertIn("ONLY these three quick lookups", text)
+		for needle in ("مبيعات النهاردة", "الأسبوع ده", "الشهر اللي فات", "متوسط", "أكتر صنف اتباع", "كام عميل جديد",
+			"مين أكتر مندوب", "تكلفة التيراميسو", "هامش الربح", "إيه اللي قرب يخلص", "وردية امبارح", "When unsure between the two, choose ask"):
+			self.assertIn(needle, text)
+
+	def test_prompt_wording_rule_for_cannot_and_do_not_know(self):
+		self.assertIn("«مقدرش»", a.SYSTEM_PROMPT)
+		self.assertIn("«معرفش»", a.SYSTEM_PROMPT)
+		self.assertIn("NEVER «مقدر»", a.SYSTEM_PROMPT)
+
+	def test_cash_transfer_is_taught(self):
+		for needle in ("cash_transfer:", "CASH ACCOUNTS", "from_text", "to_text", "حوّل 5000"):
+			self.assertIn(needle, a.SYSTEM_PROMPT)
+		self.assertIn("أي فرع؟", a.SYSTEM_PROMPT)
+
+	def test_module_user_texts_never_say_bare_maqdar(self):
+		import re as _re
+
+		src = open(a.__file__, encoding="utf-8").read()
+		for m in _re.finditer(r"مقدر(?!ت|ش)", src):
+			ahead = src[m.start() : m.start() + 12]
+			self.assertTrue(ahead.startswith("مقدر»") or "مقدر»" in src[m.start() : m.start() + 8], ahead)
+
+	def run_one(self, act, **over):
+		base = v3ctx(**over)
+		return a.postprocess(model(act), base)
+
+	def test_a_range_sent_as_business_question_is_answered_by_ask(self):
+		seen = []
+
+		def ask(q):
+			seen.append(q)
+			return {"answer": "ده الرد", "say": "ده الرد", "rows": [], "tools": []}
+
+		for hdr in (
+			dict(target="sales", period_from="2026-11-26", period_to="2026-12-02"),
+			dict(target="weather"),
+			dict(target=""),
+		):
+			out = self.run_one(action("business_question", **hdr), ask=ask)
+			self.assertEqual((out["kind"], out["answer"]), ("ask", "ده الرد"), hdr)
+		self.assertEqual(seen, ["ايه الخامات لـ 50 تيراميسو"] * 3)  # no per-action question: the note text
+
+	def test_the_per_action_question_is_preferred_over_the_whole_note(self):
+		seen = []
+
+		def ask(q):
+			seen.append(q)
+			return {"answer": "x", "say": "x", "rows": [], "tools": []}
+
+		act = action("business_question", target="sales", period_from="2026-11-26", period_to="2026-12-02",
+			body="مبيعات الأسبوع اللي فات")
+		out = self.run_one(act, ask=ask)
+		self.assertEqual((out["kind"], seen), ("ask", ["مبيعات الأسبوع اللي فات"]))
+		# works even when only the per-action question is known
+		self.run_one(act, ask=ask, input_text=None)
+		self.assertEqual(seen[-1], "مبيعات الأسبوع اللي فات")
+
+	def test_the_three_quick_lookups_stay_business_questions(self):
+		ask = mock.Mock()
+		for hdr in (
+			dict(target="sales"),
+			dict(target="sales", period_from="2026-12-02", period_to="2026-12-02"),
+			dict(target="sales", period_from="2026-12-02"),
+			dict(target="cash"),
+			dict(target="supplier_owed"),
+		):
+			out = self.run_one(action("business_question", **hdr), ask=ask)
+			self.assertEqual(out["kind"], "business_question", hdr)
+		ask.assert_not_called()
+
+	def test_reroute_needs_the_ask_module_and_the_note_text(self):
+		hdr = dict(target="sales", period_from="2026-11-26", period_to="2026-12-02")
+		for over in ({"ask": None}, {"input_text": None}):
+			out = self.run_one(action("business_question", **hdr), **over)
+			self.assertEqual(out["kind"], "business_question", over)
+		kinds = dict(v3ctx()["kinds"], ask=False)
+		self.assertEqual(self.run_one(action("business_question", **hdr), kinds=kinds)["kind"], "business_question")
+
+
+class V4ReviewFixesTest(unittest.TestCase):
+	def test_spoken_branch_outside_the_users_profiles_never_falls_back(self):
+		single = {"Dokki": "Dokki - J"}
+		line = [{"source_text": "لبن", "item_code": "MILK", "qty": 2, "uom": "Carton", "rate": 0, "amount": 0, "confidence": "high"}]
+		cnt = action("inventory_count", warehouse="المعادي")
+		cnt["lines"] = line
+		out = a.postprocess(model(cnt), ctx(profiles=single, request_profile="Dokki"))
+		self.assertIsNone(out["draft"]["pos_profile"])
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+		exp = action("expense", reason_account="Rent - J", amount=5, warehouse="المعادي")
+		out = a.postprocess(model(exp), ctx(profiles=single, is_manager=False))
+		self.assertIsNone(out["draft"]["pos_profile"])
+		self.assertIn("Pick the branch", out["warnings"])
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+		req = action("purchase_request", warehouse="المعادي")
+		req["lines"] = line
+		out = a.postprocess(model(req), ctx(profiles=single, is_manager=False))
+		self.assertIsNone(out["draft"]["pos_profile"])
+		self.assertEqual(out["ask_back"], "أي فرع؟")
+		# nothing spoken: the only profile, as before
+		exp = action("expense", reason_account="Rent - J", amount=5)
+		self.assertEqual(a.postprocess(model(exp), ctx(profiles=single))["draft"]["pos_profile"], "Dokki")
+
+	def test_balances_are_looked_up_only_for_the_two_matched_accounts(self):
+		light = [{k: v for k, v in r.items() if k != "balance"} for r in CASH_ACCOUNTS]
+		balance_of = mock.Mock(side_effect=lambda acc: {"Dokki - J": 450.0, "CIB Bank - J": 52000.0}[acc])
+		act = action("cash_transfer", from_text="الدقي", to_text="البنك", amount=100)
+		d = a.postprocess(model(act), v4ctx(cash_accounts=light, balance_of=balance_of))["draft"]
+		self.assertEqual((d["from_balance"], d["to_balance"]), (450.0, 52000.0))
+		self.assertEqual([c.args[0] for c in balance_of.call_args_list], ["Dokki - J", "CIB Bank - J"])
+
+	def test_context_account_list_is_built_without_balances(self):
+		seen = []
+
+		def target(module, func):
+			seen.append(func)
+			return {
+				"_ensure_manager_access": lambda: None,
+				"_get_cashlike_accounts": lambda company: [
+					{"name": "CIB Bank - J", "account_name": "CIB Bank", "category": "bank"}],
+				"_get_pos_profile_accounts": lambda company: [
+					{"name": "Dokki - J", "account_name": "Dokki", "category": "pos_profile"},
+					{"name": "CIB Bank - J", "account_name": "CIB Bank", "category": "bank"}],
+				"_get_sales_partner_accounts": lambda company: [],
+			}[func]
+
+		with mock.patch.object(a, "_target", side_effect=target):
+			rows = a.cash_accounts_light("Jarz")
+		self.assertEqual(rows, [
+			{"account": "CIB Bank - J", "label": "CIB Bank", "category": "bank"},
+			{"account": "Dokki - J", "label": "Dokki", "category": "pos_profile"}])
+		self.assertNotIn("_get_balance_on", seen)
+
+		def refuse(module, func):
+			def boom(*x):
+				raise frappe.PermissionError("no")
+			return boom
+
+		with mock.patch.object(a, "_target", side_effect=refuse):
+			self.assertIsNone(a.cash_accounts_light("Jarz"))
+
+	def test_transfer_date_past_warns_future_is_cleared(self):
+		out = a.postprocess(model(action("cash_transfer", from_text="الدقي", to_text="البنك", amount=1, date="2026-12-01")), v4ctx())
+		self.assertEqual(out["draft"]["posting_date"], "2026-12-01")
+		self.assertTrue(any("not today" in w for w in out["warnings"]))
+		out = a.postprocess(model(action("cash_transfer", from_text="الدقي", to_text="البنك", amount=1, date="2026-12-09")), v4ctx())
+		self.assertEqual(out["draft"]["posting_date"], TODAY)
+		self.assertTrue(any("in the future" in w for w in out["warnings"]))
+
+
+class CashTransferConfirmReviewTest(unittest.TestCase):
+	run_confirm = CashTransferConfirmTest.run_confirm
+	DRAFT = CashTransferConfirmTest.DRAFT
+
+	def test_an_account_that_is_not_transferable_is_refused(self):
+		fn = mock.Mock()
+		for bad in ({"to_account": "Rent - J"}, {"from_account": "Salaries Expense - J"}):
+			with self.assertRaises(Thrown):
+				self.run_confirm(FakeDoc("cash_transfer"), {**self.DRAFT, **bad}, fn)
+		fn.assert_not_called()
+
+	def test_a_future_date_is_refused(self):
+		fn = mock.Mock()
+		with self.assertRaises(Thrown):
+			self.run_confirm(FakeDoc("cash_transfer"), {**self.DRAFT, "posting_date": "2026-12-09"}, fn)
+		fn.assert_not_called()
+
+	def test_the_entry_is_checkpointed_right_after_posting(self):
+		doc = FakeDoc("cash_transfer")
+		saved = []
+		doc.save = lambda **kw: saved.append((doc.status, doc.final_json))
+		fn = mock.Mock(return_value={"ok": True, "journal_entry": "ACC-JV-2026-0011"})
+		self.run_confirm(doc, dict(self.DRAFT), fn)
+		posting = [json.loads(fj)["_done"] for st, fj in saved if st == "Posting" and fj and "_done" in fj]
+		self.assertIn([{"journal_entry": "ACC-JV-2026-0011"}], posting)
+
+	def test_retry_after_a_checkpoint_posts_nothing(self):
+		doc = FakeDoc("cash_transfer", status="Failed")
+		fn = mock.Mock()
+		out = self.run_confirm(doc, dict(self.DRAFT), fn, progress=[{"journal_entry": "ACC-JV-2026-0011"}])
+		fn.assert_not_called()
+		self.assertEqual((doc.status, out["result_name"]), ("Confirmed", "ACC-JV-2026-0011"))
+
+	def test_a_checkpointed_entry_that_is_gone_is_posted_again(self):
+		doc = FakeDoc("cash_transfer", status="Failed")
+		fn = mock.Mock(return_value={"ok": True, "journal_entry": "ACC-JV-NEW"})
+		out = self.run_confirm(doc, dict(self.DRAFT), fn, docstatus=2, progress=[{"journal_entry": "ACC-JV-OLD"}])
+		self.assertEqual(out["result_name"], "ACC-JV-NEW")

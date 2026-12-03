@@ -55,6 +55,12 @@ TOOL_NAMES = (
 	"get_supplier_balance",
 	"get_production",
 	"get_item_price",
+	"get_top_items",
+	"get_low_stock",
+	"get_item_cost",
+	"get_roster",
+	"get_courier_stats",
+	"get_customer_stats",
 	"calculate",
 )
 
@@ -85,7 +91,11 @@ Rules:
 - Jar sizes: "صغير"=Small, "وسط"/"ميديم"=Medium, "كبير"/"لارج"=Large. If the user did not say the jar size, assume Medium, SAY that you assumed it, and give the other sizes in the rows when it is cheap.
 - A recipe quantity is per ONE finished unit in the item's stock unit; `get_recipe` scales it to the quantity you ask for and already converts units. When the user wants to swap one ingredient between two products, get both recipes, work out how much of that ingredient the target needs, and how many units of the other product that is (round UP to whole units, and mention the unit count just below that falls short).
 - "How many X can we make" = stock on hand of the limiting ingredient divided by the ingredient per unit (round DOWN); use get_stock and get_recipe.
-- Some tools may be missing for this user (for example recipes); then say you cannot look that up for them. Call tools in parallel when they are independent (at most 6 per round). Stop calling tools as soon as you can answer.
+- Best sellers / "what sells most" = `get_top_items` (a bundle is counted by the items inside it, never twice). "What is running out / what should we buy" = `get_low_stock` (cover = days of average usage left; transfers between warehouses are not usage). Cost, margin or profit of one item = `get_item_cost` (exploded recipe cost against the selling price). Who works / who is off / who checked in = `get_roster`. Couriers' deliveries and cash = `get_courier_stats`. New vs returning customers and top customers = `get_customer_stats`. Ranges, averages and comparisons always come from these tools, never from memory.
+- When a result has `truncated: true`, say how many were left out (`total` minus the rows shown), for example "showing 14 of 21"; do not apologise.
+- When a figure has a flag (for example `missing_rates`, `complete: false`, `truncated`), say so plainly instead of presenting the number as exact.
+- Some tools may be missing for this user (for example recipes); then say you cannot look that up for them.
+- When you cannot do something or do not know, write «مقدرش» / «مش هقدر» / «معرفش». NEVER write «مقدر» alone for a "cannot": in Egyptian Arabic it means "I can" and says the opposite (and never «اعرف» for "I don't know"). Call tools in parallel when they are independent (at most 6 per round). Stop calling tools as soon as you can answer.
 - Your FINAL message must be ONLY one JSON object, no markdown fences, with exactly these keys:
   {"answer": "<the answer, a few short lines, show the working briefly>", "say": "<one or two short spoken sentences>", "rows": [{"label": "<short>", "value": "<figure with unit>"}]}
   `rows` are the key figures only (at most 10). `say` has no lists and no symbols.
@@ -275,6 +285,20 @@ class Access:
 		)
 
 	@property
+	def team(self) -> bool:
+		"""``roster_service.has_roster_access`` and the courier board: admin or line-manager tier."""
+		from jarz_pos.constants import ROLES
+
+		return self._has(ROLES.ADMIN, ROLES.LINE_MANAGER_TIER)
+
+	@property
+	def cost(self) -> bool:
+		"""Item cost and margin are sensitive: JARZ Manager or the admin roles only."""
+		from jarz_pos.constants import ROLES
+
+		return self._has(ROLES.ADMIN, {ROLES.JARZ_MANAGER})
+
+	@property
 	def stock(self) -> bool:
 		"""``stock_question``: any of the seven original assistant kinds is allowed.
 
@@ -334,8 +358,15 @@ class Access:
 			return self.production
 		if tool == "get_item_price":
 			return self.stock or self.sales
-		if tool == "get_sales":
+		if tool in ("get_sales", "get_top_items", "get_customer_stats"):
 			return self.sales
+		if tool == "get_low_stock":
+			return self.stock
+		if tool == "get_item_cost":
+			# The tool returns the exploded recipe, so it also needs the recipe gate (a POS Manager has no production role).
+			return self.cost and self.production
+		if tool in ("get_roster", "get_courier_stats"):
+			return self.team
 		if tool == "get_branch_cash":
 			return self.cash
 		if tool == "get_supplier_balance":
@@ -1006,6 +1037,765 @@ def tool_get_item_price(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	}
 
 
+# ── v4 tools: best sellers, low stock, item cost, roster, couriers, customers ──────────────────
+
+
+def _branch_scope(access: Access, branch: Any) -> tuple[list[str] | None, dict[str, Any] | None]:
+	"""``(profiles, None)`` to filter invoices by (``None`` = every branch) or ``(None, error)``.
+
+	Same rule as ``get_sales``: a named branch must be one of the user's profiles; a user who may not see
+	every branch is limited to their own.
+	"""
+	profiles = access.profiles()
+	text = str(branch or "").strip()
+	only = _profile_filter(text, profiles)
+	if text and not only:
+		return None, {"error": f"unknown branch '{text}'", "branches": list(profiles)[:30]}
+	scope = [only] if only else (None if access.all_branches else list(profiles))
+	if scope is not None and not scope:
+		return None, {"error": "no branch is assigned to this account"}
+	return scope, None
+
+
+def _limit(value: Any, default: int) -> int:
+	return max(1, min(int(_num(value) or default), MAX_ROWS))
+
+
+def _chunks(values: list[str], size: int = 400) -> list[list[str]]:
+	return [values[i : i + size] for i in range(0, len(values), size)]
+
+
+def _db_bundle_columns() -> bool:
+	try:
+		return bool(frappe.db.has_column("Sales Invoice Item", "is_bundle_parent"))
+	except Exception:
+		return False
+
+
+def _db_top_items(
+	start: str, end: str, profiles: list[str] | None, by: str, bundles: bool
+) -> list[dict[str, Any]]:
+	"""Item totals of submitted Sales Invoices (returns are negative lines, so the totals are net).
+
+	A Jarz bundle is one parent line (``is_bundle_parent`` = 1, 100% discount, amount 0) plus child lines
+	holding the real items and the money: only the children are counted.
+	"""
+	cond = "and si.pos_profile in %(profiles)s" if profiles is not None else ""
+	parent = "and coalesce(sii.is_bundle_parent, 0) = 0" if bundles else ""
+	order = "total_amount" if by == "amount" else "total_qty"
+	# nosemgrep: frappe-sql-format-injection -- only code-built fragments are interpolated; values are bound
+	return frappe.db.sql(
+		f"""select sii.item_code, max(sii.item_name) as item_name, max(sii.stock_uom) as uom,
+		coalesce(sum(sii.stock_qty), 0) as total_qty, coalesce(sum(sii.base_net_amount), 0) as total_amount
+		from `tabSales Invoice Item` sii
+		join `tabSales Invoice` si on si.name = sii.parent
+		where si.docstatus = 1 and si.posting_date between %(start)s and %(end)s {cond} {parent}
+		group by sii.item_code order by {order} desc limit 1000""",
+		{"start": start, "end": end, "profiles": tuple(profiles or ())},
+		as_dict=True,
+	)
+
+
+def _db_bundles_sold(start: str, end: str, profiles: list[str] | None) -> list[dict[str, Any]]:
+	cond = "and si.pos_profile in %(profiles)s" if profiles is not None else ""
+	# nosemgrep: frappe-sql-format-injection -- only a code-built fragment is interpolated; values are bound
+	return frappe.db.sql(
+		f"""select sii.item_code, max(sii.item_name) as item_name, coalesce(sum(sii.qty), 0) as bundle_qty
+		from `tabSales Invoice Item` sii
+		join `tabSales Invoice` si on si.name = sii.parent
+		where si.docstatus = 1 and si.posting_date between %(start)s and %(end)s {cond}
+		and coalesce(sii.is_bundle_parent, 0) = 1
+		group by sii.item_code order by bundle_qty desc limit 10""",
+		{"start": start, "end": end, "profiles": tuple(profiles or ())},
+		as_dict=True,
+	)
+
+
+def tool_get_top_items(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	try:
+		start, end = _range(args)
+	except ValueError as exc:
+		return {"error": str(exc)}
+	scope, error = _branch_scope(access, args.get("branch"))
+	if error:
+		return error
+	by = "amount" if str(args.get("by") or "qty").strip().lower() in ("amount", "value", "sales") else "qty"
+	limit = _limit(args.get("limit"), 10)
+	bundles = _db_bundle_columns()
+	rows = [r for r in _db_top_items(start, end, scope, by, bundles) if _num(r.get("total_qty")) > 0 or _num(r.get("total_amount")) > 0]
+	total_qty = sum(max(_num(r.get("total_qty")), 0.0) for r in rows)
+	total_amount = sum(max(_num(r.get("total_amount")), 0.0) for r in rows)
+	denominator = total_amount if by == "amount" else total_qty
+	key = "total_amount" if by == "amount" else "total_qty"
+	rows.sort(key=lambda r: -_num(r.get(key)))
+	items = [
+		{
+			"item_code": r["item_code"],
+			"item_name": r.get("item_name"),
+			"qty": round(_num(r.get("total_qty")), 3),
+			"uom": r.get("uom"),
+			"net_amount": round(_num(r.get("total_amount")), 2),
+			"share_pct": round(_num(r.get(key)) / denominator * 100, 1) if denominator > 0 else None,
+		}
+		for r in rows[:limit]
+	]
+	result: dict[str, Any] = {
+		"date_from": start,
+		"date_to": end,
+		"ranked_by": by,
+		"items": items,
+		"distinct_items": len(rows),
+		"total": len(rows),
+		"truncated": len(rows) > limit,
+		"total_qty": round(total_qty, 3),
+		"total_net_amount": round(total_amount, 2),
+		"note": "net of returns; a bundle is counted by the items inside it (its parent line is left out); amounts in EGP",
+	}
+	if bundles:
+		try:
+			result["bundles_sold"] = [
+				{"bundle": r.get("item_name") or r["item_code"], "qty": round(_num(r.get("bundle_qty")), 3)}
+				for r in _db_bundles_sold(start, end, scope)[:5]
+			]
+		except Exception as exc:
+			_log("top items bundles", exc)
+	return result
+
+
+# -- low stock --
+
+#: Stock Entry purposes that USE stock up. Material Transfer / Send to Warehouse are deliberately absent:
+#: moving stock between warehouses is not consumption. ``Material Transfer for Manufacture`` is the draw
+#: on the store when a Work Order pulls its ingredients into WIP.
+CONSUMING_ENTRY_PURPOSES = (
+	"Material Issue",
+	"Manufacture",
+	"Repack",
+	"Material Consumption for Manufacture",
+	"Material Transfer for Manufacture",
+)
+CONSUMING_SALES_VOUCHERS = ("Sales Invoice", "POS Invoice", "Delivery Note")
+
+
+def _factory_warehouses() -> list[str]:
+	"""The factory raw-material store (Stock Settings default) and the finished-goods store."""
+	out: list[str] = []
+	try:
+		default = frappe.db.get_single_value("Stock Settings", "default_warehouse")
+		if default:
+			out.append(str(default))
+	except Exception:
+		pass
+	try:
+		from jarz_pos.api import transfer
+
+		fg = transfer._get_default_fg_warehouse()
+		if fg:
+			out.append(str(fg))
+	except Exception:
+		pass
+	return list(dict.fromkeys(out))
+
+
+_FACTORY_WORDS = ("factory", "raw", "المصنع", "مصنع", "خامات", "الخامات", "مواد خام")
+
+
+def _is_factory_word(text: str) -> bool:
+	needle = _digits(text).casefold()
+	return any(w in needle for w in _FACTORY_WORDS)
+
+
+def _factory_scope(scope: list[str] | None) -> list[str]:
+	"""Factory raw-material warehouse(s) (name holds "raw material") + the factory stores, within ``scope``."""
+	try:
+		raw = _db_warehouses_like("raw material")
+	except Exception:
+		raw = []
+	found = list(dict.fromkeys([*raw, *_factory_warehouses()]))
+	return [w for w in found if scope is None or w in scope]
+
+
+def _db_excluded_warehouses() -> set[str]:
+	"""Transit-type warehouses and the company WIP store: stock passing through, never "low"."""
+	out: set[str] = set()
+	try:
+		out.update(frappe.get_all("Warehouse", filters={"warehouse_type": "Transit"}, pluck="name", limit_page_length=0))
+		company = frappe.db.get_single_value("Global Defaults", "default_company")
+		wip = frappe.db.get_value("Company", company, "default_wip_warehouse") if company else None
+		if wip:
+			out.add(str(wip))
+	except Exception:
+		pass
+	return out
+
+
+def _db_warehouses_like(text: str) -> list[str]:
+	needle = text.casefold()
+	rows = frappe.get_all("Warehouse", filters={"disabled": 0, "is_group": 0}, pluck="name", limit_page_length=0)
+	return [w for w in rows if needle in str(w).casefold()]
+
+
+def _db_usage(start: str, end: str, warehouses: list[str] | None) -> list[dict[str, Any]]:
+	"""Quantity taken out of each (item, warehouse) by consumption only: sales, issues, manufacture."""
+	if warehouses is not None and not warehouses:
+		return []
+	cond = "and sle.warehouse in %(warehouses)s" if warehouses is not None else ""
+	# nosemgrep: frappe-sql-format-injection -- only a code-built fragment is interpolated; values are bound
+	return frappe.db.sql(
+		f"""select sle.item_code, sle.warehouse, sum(-sle.actual_qty) as used
+		from `tabStock Ledger Entry` sle
+		left join `tabStock Entry` se on sle.voucher_type = 'Stock Entry' and se.name = sle.voucher_no
+		where coalesce(sle.is_cancelled, 0) = 0 and sle.actual_qty < 0
+		and sle.posting_date between %(start)s and %(end)s {cond}
+		and (sle.voucher_type in %(vouchers)s
+			or (sle.voucher_type = 'Stock Entry' and se.purpose in %(purposes)s))
+		group by sle.item_code, sle.warehouse having used > 0""",
+		{
+			"start": start,
+			"end": end,
+			"warehouses": tuple(warehouses or ()),
+			"vouchers": CONSUMING_SALES_VOUCHERS,
+			"purposes": CONSUMING_ENTRY_PURPOSES,
+		},
+		as_dict=True,
+	)
+
+
+def _db_reorder_levels() -> list[dict[str, Any]]:
+	return frappe.get_all(
+		"Item Reorder",
+		filters={"parenttype": "Item", "warehouse_reorder_level": [">", 0]},
+		fields=["parent", "warehouse", "warehouse_reorder_level"],
+		limit_page_length=0,
+	)
+
+
+def _db_bins_of(codes: list[str]) -> list[dict[str, Any]]:
+	out: list[dict[str, Any]] = []
+	for chunk in _chunks(codes):
+		out.extend(
+			frappe.get_all(
+				"Bin",
+				filters={"item_code": ["in", chunk]},
+				fields=["item_code", "warehouse", "actual_qty", "valuation_rate"],
+				limit_page_length=0,
+			)
+		)
+	return out
+
+
+def _items_of(codes: list[str]) -> dict[str, dict[str, Any]]:
+	out: dict[str, dict[str, Any]] = {}
+	for chunk in _chunks(codes):
+		out.update(_db_items_by_codes(chunk))
+	return out
+
+
+def _low_stock_warehouses(access: Access, args: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any] | None]:
+	"""Warehouses to look at: the one asked for, else the factory stores + the user's branches.
+
+	``None`` = no filter (a manager with no hint reads every warehouse; only items that are USED or carry a
+	reorder level can show up, so unused stores do not flood the answer). Never wider than ``stock_scope``.
+	"""
+	scope = access.stock_scope()
+	like = str(args.get("warehouse") or "").strip()[:60]
+	if like:
+		found = _factory_scope(scope) if _is_factory_word(like) else _db_warehouses_like(like)
+		if scope is not None:
+			found = [w for w in found if w in scope]
+		if not found:
+			return None, {"error": f"no warehouse of yours matches '{like}'"}
+		return found, None
+	# No warehouse named: the factory (raw-material store + factory stores), not the branches' finished jars.
+	factory = _factory_scope(scope)
+	if factory:
+		return factory, None
+	if args.get("factory_only"):
+		return [], None
+	return scope, None
+
+
+def tool_get_low_stock(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	days = max(1, min(int(_num(args.get("days")) or 14), 90))
+	cover_limit = max(0.5, min(_num(args.get("cover_days")) or 7.0, 60.0))
+	limit = _limit(args.get("limit"), 10)
+	whs, error = _low_stock_warehouses(access, args)
+	if error:
+		return error
+	today = str(frappe.utils.nowdate())
+	start = str(frappe.utils.add_days(today, -days))
+	allowed = None if whs is None else set(whs)
+	excluded = _db_excluded_warehouses()
+
+	def ok(wh: Any) -> bool:
+		return bool(wh) and wh not in excluded and (allowed is None or wh in allowed)
+
+	usage = {(r["item_code"], r["warehouse"]): _num(r.get("used")) for r in _db_usage(start, today, whs) if ok(r.get("warehouse"))}
+	reorder: dict[tuple[str, str], float] = {}
+	try:
+		for r in _db_reorder_levels():
+			if ok(r.get("warehouse")):
+				key = (r["parent"], r["warehouse"])
+				reorder[key] = max(reorder.get(key, 0.0), _num(r.get("warehouse_reorder_level")))
+	except Exception as exc:
+		_log("low stock reorder levels", exc)
+	pairs = set(usage) | set(reorder)
+	codes = sorted({c for c, _w in pairs})
+	if not codes:
+		return {"items": [], "days": days, "cover_days": cover_limit, "flagged": 0, "note": "no usage or reorder level found"}
+	qty = {(b["item_code"], b["warehouse"]): _num(b.get("actual_qty")) for b in _db_bins_of(codes)}
+	names = _items_of(codes)
+	flagged: list[dict[str, Any]] = []
+	for code, wh in pairs:
+		item = names.get(code)
+		if not item:
+			continue
+		on_hand = qty.get((code, wh), 0.0)
+		avg_daily = usage.get((code, wh), 0.0) / days
+		cover = (max(on_hand, 0.0) / avg_daily) if avg_daily > 0 else None
+		level = reorder.get((code, wh))
+		below_cover = cover is not None and cover < cover_limit
+		below_reorder = bool(level) and on_hand <= level
+		if not (below_cover or below_reorder):
+			continue
+		flagged.append(
+			{
+				"item_code": code,
+				"item_name": item.get("item_name"),
+				"warehouse": wh,
+				"qty": round(on_hand, 3),
+				"uom": item.get("stock_uom"),
+				"avg_daily": round(avg_daily, 3),
+				"cover_days": round(cover, 1) if cover is not None else None,
+				"reorder_level": level,
+				"below_reorder_level": below_reorder,
+				"negative_stock": on_hand < 0,
+			}
+		)
+	flagged.sort(key=lambda r: (r["cover_days"] if r["cover_days"] is not None else 10**9, r["qty"]))
+	return {
+		"items": flagged[:limit],
+		"flagged": len(flagged),
+		"total": len(flagged),
+		"truncated": len(flagged) > limit,
+		"days": days,
+		"cover_days": cover_limit,
+		"note": (
+			f"cover_days = on hand / average daily usage over the last {days} days; usage = sales, issues and "
+			"manufacture only (transfers between warehouses are not usage)"
+		),
+	}
+
+
+# -- item cost --
+
+
+def _db_cost_bins(codes: list[str], scope: list[str] | None) -> list[dict[str, Any]]:
+	rows = _db_bins_of(codes)
+	if scope is not None:
+		rows = [r for r in rows if r["warehouse"] in scope]
+	return rows
+
+
+def _db_item_rates(codes: list[str]) -> dict[str, dict[str, Any]]:
+	out: dict[str, dict[str, Any]] = {}
+	for chunk in _chunks(codes):
+		for r in frappe.get_all(
+			"Item",
+			filters={"name": ["in", chunk]},
+			fields=["name", "valuation_rate", "last_purchase_rate"],
+			limit_page_length=0,
+		):
+			out[r["name"]] = r
+	return out
+
+
+def _cost_rates(codes: list[str], scope: list[str] | None) -> dict[str, tuple[float | None, str]]:
+	"""``{item: (rate, source)}``: Bin valuation weighted by qty over the warehouses holding stock, then
+	Item valuation rate, then last purchase rate; ``(None, "missing")`` when none is set."""
+	weighted: dict[str, list[float]] = {}
+	for b in _db_cost_bins(codes, scope):
+		q, rate = _num(b.get("actual_qty")), _num(b.get("valuation_rate"))
+		if q > 0 and rate > 0:
+			acc = weighted.setdefault(b["item_code"], [0.0, 0.0])
+			acc[0] += q * rate
+			acc[1] += q
+	fallback = _db_item_rates(codes)
+	out: dict[str, tuple[float | None, str]] = {}
+	for code in codes:
+		if code in weighted and weighted[code][1] > 0:
+			out[code] = (weighted[code][0] / weighted[code][1], "bin_valuation")
+			continue
+		row = fallback.get(code) or {}
+		if _num(row.get("valuation_rate")) > 0:
+			out[code] = (_num(row["valuation_rate"]), "item_valuation_rate")
+		elif _num(row.get("last_purchase_rate")) > 0:
+			out[code] = (_num(row["last_purchase_rate"]), "last_purchase_rate")
+		else:
+			out[code] = (None, "missing")
+	return out
+
+
+def tool_get_item_cost(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	code = str(args.get("item_code") or "").strip()
+	qty = _num(args.get("qty") if args.get("qty") is not None else 1)
+	if not code:
+		return {"error": "item_code is required"}
+	if not 0 < qty <= 100_000:
+		return {"error": "qty must be between 0 and 100,000"}
+	recipe = tool_get_recipe(access, {"item_code": code, "qty": qty, "explode": True})
+	if recipe.get("error"):
+		return recipe
+	leaves = recipe.get("leaves") or []
+	# get_recipe stops at MAX_RECIPE_DEPTH (says so in `note`) and lists at most 50 leaves.
+	truncated = bool(recipe.get("note")) or len(leaves) >= 50
+	rates = _cost_rates([lf["item_code"] for lf in leaves], access.stock_scope())
+	lines: list[dict[str, Any]] = []
+	total = 0.0
+	missing: list[str] = []
+	for lf in leaves:
+		rate, source = rates.get(lf["item_code"], (None, "missing"))
+		cost = _num(lf.get("qty")) * rate if rate is not None else None
+		if rate is None:
+			missing.append(lf.get("item_name") or lf["item_code"])
+		else:
+			total += cost or 0.0
+		lines.append(
+			{
+				"item_code": lf["item_code"],
+				"item_name": lf.get("item_name"),
+				"qty": lf.get("qty"),
+				"uom": lf.get("uom"),
+				"rate": round(rate, 4) if rate is not None else None,
+				"rate_source": source,
+				"cost": round(cost, 4) if cost is not None else None,
+			}
+		)
+	lines.sort(key=lambda r: -(r["cost"] or 0.0))
+	unit_cost = total / qty
+	price_res = tool_get_item_price(access, {"item_code": code})
+	price = price_res.get("rate") if not price_res.get("error") else None
+	price = _num(price) if price else None
+	margin = (price - unit_cost) if price else None
+	return {
+		"item_code": code,
+		"item_name": recipe.get("item_name"),
+		"for_qty": qty,
+		"bom": recipe.get("bom"),
+		"lines": lines[:50],
+		"total_cost": round(total, 2),
+		"unit_cost": round(unit_cost, 2),
+		"selling_price": round(price, 2) if price else None,
+		"price_list": price_res.get("price_list"),
+		"margin": round(margin, 2) if margin is not None else None,
+		"margin_pct": round(margin / price * 100, 1) if margin is not None and price else None,
+		"missing_rates": missing,
+		"complete": not missing and not truncated,
+		"truncated": truncated,
+		"note": (
+			"ingredient cost only (no labour, packaging not in the recipe, or overhead); rate = stock valuation, "
+			"else item valuation rate, else last purchase rate"
+			+ ("; cost is UNDER-stated because some ingredients have no rate" if missing else "")
+			+ (f"; INCOMPLETE: {recipe.get('note') or 'the recipe has 50+ ingredients and only the first 50 are priced'}" if truncated else "")
+		),
+	}
+
+
+# -- roster --
+
+
+def _db_roster_month(month: str, location: str | None) -> dict[str, Any]:
+	"""The roster screen's own month read (it applies the caller's branch scope itself)."""
+	from jarz_pos.services import roster as roster_service
+
+	roster_service.ensure_roster_access()
+	return roster_service.get_month(month=month, shift_location=location)
+
+
+def _db_shift_location(branch: str, profiles: dict[str, str]) -> tuple[str | None, bool]:
+	"""``(shift_location, found)`` for a branch given as a POS profile or a Shift Location name."""
+	only = _profile_filter(branch, profiles)
+	if only:
+		try:
+			loc = frappe.db.get_value("POS Profile", only, "custom_shift_location")
+		except Exception:
+			loc = None
+		if loc:
+			return str(loc), True
+	needle = branch.casefold()
+	for name in frappe.get_all("Shift Location", pluck="name", limit_page_length=0):
+		if needle in str(name).casefold():
+			return str(name), True
+	return None, False
+
+
+def _db_checkins(employees: list[str], day: str) -> dict[str, dict[str, Any]]:
+	"""Check-ins of the roster day = 04:00 that day to 04:00 the next (a 00:35 punch is the previous
+	night's shift, or this day's late shift going out; it never counts as this day's first IN)."""
+	out: dict[str, dict[str, Any]] = {}
+	for chunk in _chunks(employees):
+		rows = frappe.db.sql(
+			"""select employee, min(case when log_type = 'IN' then time end) as first_in,
+			max(case when log_type = 'OUT' then time end) as last_out
+			from `tabEmployee Checkin` where employee in %(employees)s
+			and time >= %(from_time)s and time < %(to_time)s
+			group by employee""",
+			{
+				"employees": tuple(chunk),
+				"from_time": f"{day} 04:00:00",
+				"to_time": f"{frappe.utils.add_days(day, 1)} 04:00:00",
+			},
+			as_dict=True,
+		)
+		out.update({r["employee"]: r for r in rows})
+	return out
+
+
+def _hhmm(value: Any) -> str | None:
+	text = str(value or "")
+	return text[11:16] if len(text) >= 16 else (text or None)
+
+
+def tool_get_roster(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	try:
+		day = _date_arg(args.get("date"), "date")
+	except ValueError as exc:
+		return {"error": str(exc)}
+	branch = str(args.get("branch") or "").strip()[:60]
+	location = None
+	if branch:
+		location, found = _db_shift_location(branch, access.profiles())
+		if not found:
+			return {"error": f"unknown branch '{branch}'"}
+	data = _db_roster_month(day[:7], location)
+	if not data.get("hrms_available", True):
+		return {"error": str(data.get("notice") or "no roster on this site")}
+	groups: dict[str, dict[str, Any]] = {}
+	employees = data.get("employees") or []
+	for emp in employees:
+		cell = (emp.get("days") or {}).get(day) or {}
+		off = cell.get("day_off")
+		if not off and not cell.get("shift_type"):
+			continue
+		place = cell.get("shift_location") or (emp.get("shift_locations") or ["-"])[0]
+		# The screen's location filter keeps anyone with ANY shift at that location in the month, so a
+		# colleague covering elsewhere today would otherwise show up under the other branch.
+		if location and str(place).casefold() != location.casefold():
+			continue
+		group = groups.setdefault(place, {"branch": place, "working": [], "off": []})
+		name = emp.get("employee_name") or emp.get("employee")
+		if off:
+			group["off"].append(
+				{
+					"name": name,
+					"off_type": off.get("off_type"),
+					"covered_by": off.get("covered_by_name") or off.get("covered_by"),
+					"cover_shift": off.get("cover_shift_type"),
+					"_employee": emp.get("employee"),
+				}
+			)
+		else:
+			group["working"].append(
+				{
+					"name": name,
+					"shift": cell.get("shift_type"),
+					"hours": cell.get("hours"),
+					"courier": bool(emp.get("is_courier")),
+					"_employee": emp.get("employee"),
+				}
+			)
+	checkins: dict[str, dict[str, Any]] | None
+	try:
+		working = [w["_employee"] for g in groups.values() for w in g["working"]]
+		checkins = _db_checkins(working, day) if working else {}
+	except Exception as exc:
+		_log("roster checkins", exc)
+		checkins = None
+	rows = []
+	for place in sorted(groups)[:12]:
+		group = groups[place]
+		for w in group["working"]:
+			emp = w.pop("_employee", None)
+			if checkins is not None:
+				got = checkins.get(emp)
+				w["checked_in"] = bool(got and got.get("first_in"))
+				if got and got.get("first_in"):
+					w["first_in"] = _hhmm(got["first_in"])
+		for o in group["off"]:
+			o.pop("_employee", None)
+		rows.append(
+			{
+				"branch": place,
+				"working_count": len(group["working"]),
+				"off_count": len(group["off"]),
+				"checked_in_count": sum(1 for w in group["working"] if w.get("checked_in")) if checkins is not None else None,
+				"working": group["working"][:25],
+				"off": group["off"][:15],
+				"truncated": len(group["working"]) > 25 or len(group["off"]) > 15,
+			}
+		)
+	return {
+		"date": day,
+		"branches": rows,
+		"total": len(groups),
+		"truncated": len(groups) > 12,
+		"checkins_available": checkins is not None,
+		"note": "from the shift roster; 'off' = day off recorded (with who covers), checked_in = an Employee Checkin exists that day",
+	}
+
+
+# -- couriers --
+
+
+def _db_state_column() -> str | None:
+	for field in ("custom_sales_invoice_state", "sales_invoice_state"):
+		try:
+			if frappe.db.has_column("Sales Invoice", field):
+				return field
+		except Exception:
+			continue
+	return None
+
+
+def _db_courier_rows(start: str, end: str, profiles: list[str] | None, state: str | None) -> list[dict[str, Any]]:
+	cond = "and si.pos_profile in %(profiles)s" if profiles is not None else ""
+	delivered = f"coalesce(si.`{state}`, '') = 'Delivered'" if state else "si.custom_delivered_at is not null"
+	failed = "and coalesce(si.custom_delivery_failure_reason, '') <> ''"
+	# nosemgrep: frappe-sql-format-injection -- the state column is one of two code-side names; values are bound
+	return frappe.db.sql(
+		f"""select si.custom_courier_party_type as party_type, si.custom_courier_party as party,
+		coalesce(max(e.employee_name), max(s.supplier_name), si.custom_courier_party) as courier,
+		count(*) as assigned,
+		coalesce(sum(case when {delivered} then 1 else 0 end), 0) as delivered,
+		coalesce(sum(case when not ({delivered}) {failed} then 1 else 0 end), 0) as failed,
+		coalesce(sum(case when {delivered} then coalesce(ct.amount, 0) else 0 end), 0) as collected,
+		coalesce(sum(case when {delivered} then coalesce(ct.unsettled, 0) else 0 end), 0) as unsettled
+		from `tabSales Invoice` si
+		left join `tabEmployee` e on si.custom_courier_party_type = 'Employee' and e.name = si.custom_courier_party
+		left join `tabSupplier` s on si.custom_courier_party_type = 'Supplier' and s.name = si.custom_courier_party
+		left join (
+			select reference_invoice, sum(amount) as amount,
+			sum(case when status = 'Unsettled' then amount else 0 end) as unsettled
+			from `tabCourier Transaction` group by reference_invoice
+		) ct on ct.reference_invoice = si.name
+		where si.docstatus = 1 and si.is_return = 0 and coalesce(si.custom_courier_party, '') <> ''
+		and si.posting_date between %(start)s and %(end)s {cond}
+		group by si.custom_courier_party_type, si.custom_courier_party
+		order by delivered desc limit 60""",
+		{"start": start, "end": end, "profiles": tuple(profiles or ())},
+		as_dict=True,
+	)
+
+
+def tool_get_courier_stats(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	try:
+		start, end = _range(args)
+	except ValueError as exc:
+		return {"error": str(exc)}
+	scope, error = _branch_scope(access, args.get("branch"))
+	if error:
+		return error
+	state = _db_state_column()
+	rows = _db_courier_rows(start, end, scope, state)
+	couriers = [
+		{
+			"courier": r.get("courier") or r.get("party"),
+			"type": r.get("party_type"),
+			"orders": int(_num(r.get("assigned"))),
+			"delivered": int(_num(r.get("delivered"))),
+			"failed": int(_num(r.get("failed"))),
+			"collected_amount": round(_num(r.get("collected")), 2),
+			"unsettled_amount": round(_num(r.get("unsettled")), 2),
+		}
+		for r in rows
+	]
+	couriers.sort(key=lambda r: -r["delivered"])
+	return {
+		"date_from": start,
+		"date_to": end,
+		"couriers": couriers[:MAX_ROWS],
+		"courier_count": len(couriers),
+		"total": len(couriers),
+		"truncated": len(couriers) > MAX_ROWS,
+		"total_delivered": sum(c["delivered"] for c in couriers),
+		"total_failed": sum(c["failed"] for c in couriers),
+		"total_collected": round(sum(c["collected_amount"] for c in couriers), 2),
+		"note": (
+			"orders are grouped by invoice date; collected_amount = the order cash the courier carries "
+			"(Courier Transaction) on delivered orders, prepaid orders carry 0; unsettled_amount = part of it "
+			"not yet handed in; failed = a delivery failure reason is recorded and it is not delivered"
+		),
+	}
+
+
+# -- customers --
+
+
+def _db_customers_in_period(start: str, end: str, profiles: list[str] | None) -> list[dict[str, Any]]:
+	cond = "and pos_profile in %(profiles)s" if profiles is not None else ""
+	# nosemgrep: frappe-sql-format-injection -- only a code-built fragment is interpolated; values are bound
+	return frappe.db.sql(
+		f"""select customer, max(customer_name) as customer_name,
+		coalesce(sum(case when is_return = 0 then 1 else 0 end), 0) as orders,
+		coalesce(sum(base_net_total), 0) as amount
+		from `tabSales Invoice`
+		where docstatus = 1 and posting_date between %(start)s and %(end)s {cond}
+		group by customer having orders > 0 limit 20000""",
+		{"start": start, "end": end, "profiles": tuple(profiles or ())},
+		as_dict=True,
+	)
+
+
+def _db_first_order_dates(customers: list[str]) -> dict[str, str]:
+	"""First submitted non-return invoice date ever, per customer (all branches)."""
+	out: dict[str, str] = {}
+	for chunk in _chunks(customers, 500):
+		rows = frappe.db.sql(
+			"""select customer, min(posting_date) as first_date from `tabSales Invoice`
+			where docstatus = 1 and is_return = 0 and customer in %(customers)s group by customer""",
+			{"customers": tuple(chunk)},
+			as_dict=True,
+		)
+		out.update({r["customer"]: str(r["first_date"])[:10] for r in rows})
+	return out
+
+
+def tool_get_customer_stats(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	try:
+		start, end = _range(args)
+	except ValueError as exc:
+		return {"error": str(exc)}
+	scope, error = _branch_scope(access, args.get("branch"))
+	if error:
+		return error
+	limit = _limit(args.get("limit"), 10)
+	rows = [r for r in _db_customers_in_period(start, end, scope) if int(_num(r.get("orders"))) > 0]
+	first = _db_first_order_dates([r["customer"] for r in rows]) if rows else {}
+	new = [r for r in rows if start <= first.get(r["customer"], "") <= end]
+	rows.sort(key=lambda r: -_num(r.get("amount")))
+	return {
+		"date_from": start,
+		"date_to": end,
+		"customers": len(rows),
+		"total": len(rows),
+		"truncated": len(rows) > limit,
+		"new_customers": len(new),
+		"returning_customers": len(rows) - len(new),
+		"orders": sum(int(_num(r.get("orders"))) for r in rows),
+		"net_amount": round(sum(_num(r.get("amount")) for r in rows), 2),
+		"top_customers": [
+			{
+				"customer": r.get("customer_name") or r["customer"],
+				"orders": int(_num(r.get("orders"))),
+				"net_amount": round(_num(r.get("amount")), 2),
+				"is_new": r in new,
+			}
+			for r in rows[:limit]
+		],
+		"note": "new = the customer's first ever order falls inside the period (any branch); amounts net of returns, EGP",
+	}
+
+
 def tool_calculate(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	return calculate(args.get("expression"))
 
@@ -1019,6 +1809,12 @@ TOOL_FUNCS = {
 	"get_supplier_balance": tool_get_supplier_balance,
 	"get_production": tool_get_production,
 	"get_item_price": tool_get_item_price,
+	"get_top_items": tool_get_top_items,
+	"get_low_stock": tool_get_low_stock,
+	"get_item_cost": tool_get_item_cost,
+	"get_roster": tool_get_roster,
+	"get_courier_stats": tool_get_courier_stats,
+	"get_customer_stats": tool_get_customer_stats,
 	"calculate": tool_calculate,
 }
 
@@ -1075,6 +1871,62 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
 		"description": "Selling price of an item from the standard selling price list (or a named one).",
 		"input_schema": _schema({"item_code": _STR, "price_list": _STR}, ["item_code"]),
 	},
+	"get_top_items": {
+		"description": (
+			"Best-selling items between two dates (YYYY-MM-DD, inclusive; 'today'/'yesterday' accepted), net of "
+			"returns, ranked by quantity (by='qty', default) or net sales amount (by='amount'), with each item's "
+			"share %. A bundle is counted by the items inside it, not twice. Optional branch (POS profile name)."
+		),
+		"input_schema": _schema(
+			{
+				"date_from": _STR,
+				"date_to": _STR,
+				"branch": _STR,
+				"by": {"type": "string", "enum": ["qty", "amount"]},
+				"limit": _NUM,
+			},
+			["date_from"],
+		),
+	},
+	"get_low_stock": {
+		"description": (
+			"Items whose stock covers fewer than `cover_days` (default 7) days of average daily usage over the "
+			"last `days` (default 14), plus items at or below their reorder level. Usage = sales, issues and "
+			"manufacture, NOT transfers between warehouses. Default warehouses: the factory stores and the user's "
+			"branches; `warehouse` narrows by name. Returns qty, uom, avg_daily, cover_days per item and warehouse."
+		),
+		"input_schema": _schema({"warehouse": _STR, "days": _NUM, "cover_days": _NUM, "limit": _NUM}),
+	},
+	"get_item_cost": {
+		"description": (
+			"Cost of making `qty` (default 1) of an item: its default recipe exploded to raw ingredients, each "
+			"priced at stock valuation (else item valuation rate, else last purchase rate). Returns the lines, "
+			"unit cost, selling price, margin and margin %, and `missing_rates` for ingredients without a rate "
+			"(then the cost is understated). Managers only."
+		),
+		"input_schema": _schema({"item_code": _STR, "qty": _NUM}, ["item_code"]),
+	},
+	"get_roster": {
+		"description": (
+			"Who is scheduled to work on a day (default today) per branch: shift, who is off and who covers, "
+			"and who has checked in. Optional branch (POS profile or shift location name)."
+		),
+		"input_schema": _schema({"date": _STR, "branch": _STR}),
+	},
+	"get_courier_stats": {
+		"description": (
+			"Deliveries per courier between two dates: orders, delivered, failed, and the order cash collected "
+			"(and still unsettled). Optional branch (POS profile name)."
+		),
+		"input_schema": _schema({"date_from": _STR, "date_to": _STR, "branch": _STR}, ["date_from"]),
+	},
+	"get_customer_stats": {
+		"description": (
+			"Customers who bought between two dates: how many, new (first ever order in the period) vs "
+			"returning, and the top customers by spend. Optional branch (POS profile name)."
+		),
+		"input_schema": _schema({"date_from": _STR, "date_to": _STR, "branch": _STR, "limit": _NUM}, ["date_from"]),
+	},
 	"calculate": {
 		"description": (
 			"Exact arithmetic. Use it for EVERY calculation. Supports + - * / // % ** ( ) and "
@@ -1124,6 +1976,20 @@ def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
 		return f"إنتاج {result.get('date_from')} → {result.get('date_to')}: {len(result.get('produced') or [])} صنف"
 	if name == "get_item_price":
 		return f"سعر {result.get('item_name') or args.get('item_code')}: {_fmt(result.get('rate'))}"
+	if name == "get_top_items":
+		top = (result.get("items") or [{}])[0]
+		return f"أكتر مبيعا {result.get('date_from')} → {result.get('date_to')}: {top.get('item_name') or '-'} ({len(result.get('items') or [])} صنف)"
+	if name == "get_low_stock":
+		return f"قرب يخلص: {int(_num(result.get('flagged')))} صنف"
+	if name == "get_item_cost":
+		tail = " (ناقص أسعار)" if result.get("missing_rates") else ""
+		return f"تكلفة {result.get('item_name') or args.get('item_code')}: {_fmt(result.get('unit_cost'))} ج.م{tail}"
+	if name == "get_roster":
+		return f"الجدول {result.get('date')}: {sum(int(_num(b.get('working_count'))) for b in result.get('branches') or [])} شغالين"
+	if name == "get_courier_stats":
+		return f"مناديب {result.get('date_from')} → {result.get('date_to')}: {int(_num(result.get('total_delivered')))} توصيلة"
+	if name == "get_customer_stats":
+		return f"عملاء {result.get('date_from')} → {result.get('date_to')}: {int(_num(result.get('customers')))} ({int(_num(result.get('new_customers')))} جدد)"
 	if name == "calculate":
 		return f"{result.get('expression')} = {result.get('result')}"
 	return name
@@ -1453,6 +2319,28 @@ def _shortage_section() -> dict[str, Any] | None:
 	return {"title": "نواقص إنتاج", "rows": rows, "total": len(critical), "count": len(critical)}
 
 
+def _low_stock_section(access: Access) -> dict[str, Any] | None:
+	"""Top 5 factory items about to run out (the same read ``get_low_stock`` answers with)."""
+	res = tool_get_low_stock(access, {"limit": 5, "factory_only": True})
+	if res.get("error"):
+		return None
+	items = res.get("items") or []
+	if not items:
+		return None
+	rows = [
+		{
+			"label": str(i.get("item_name") or i.get("item_code")),
+			"value": (
+				f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — {_fmt(i.get('cover_days'), 1)} يوم".strip()
+				if i.get("cover_days") is not None
+				else f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — تحت حد الطلب".strip()
+			),
+		}
+		for i in items
+	]
+	return {"title": "قرب يخلص", "rows": rows, "total": int(_num(res.get("flagged"))), "count": int(_num(res.get("flagged")))}
+
+
 def _cash_section() -> dict[str, Any] | None:
 	res = _assistant_fn("cash_summary")() or {}
 	branches = res.get("branches") or []
@@ -1511,9 +2399,16 @@ def briefing(user: str, *, date: str | None = None) -> dict[str, Any]:
 		approvals_s = guarded("approvals", True, _approvals_section)
 		due_s = guarded("monthly_due", access.monthly, lambda: _due_section(today))
 		short_s = guarded("production_shortages", access.production, _shortage_section)
+		low_s = guarded("low_stock", access.stock, lambda: _low_stock_section(access))
 		cash_s = guarded("branch_cash", access.cash, _cash_section)
 		facts.update(
-			sales_y=sales_y, sales_t=sales_t, approvals=approvals_s, due=due_s, short=short_s, cash=cash_s
+			sales_y=sales_y,
+			sales_t=sales_t,
+			approvals=approvals_s,
+			due=due_s,
+			short=short_s,
+			low=low_s,
+			cash=cash_s,
 		)
 		return _briefing_result(sections, tools, facts)
 
@@ -1549,6 +2444,11 @@ def _briefing_result(sections: list[dict[str, Any]], tools: list[dict[str, str]]
 		lines.append(f"نواقص إنتاج حرجة: {s['count']} صنف")
 		rows.append({"label": "نواقص إنتاج", "value": str(s["count"])})
 		say_parts.append(f"فيه {s['count']} صنف ناقص في الإنتاج")
+	low = facts.get("low")
+	if low and low.get("count"):
+		lines.append(f"قرب يخلص: {low['count']} صنف")
+		rows.append({"label": "قرب يخلص", "value": str(low["count"])})
+		say_parts.append(f"فيه {low['count']} صنف قرب يخلص")
 	c = facts.get("cash")
 	if c:
 		lines.append(f"كاش الفروع: {_fmt(c['total'])} ج.م")
