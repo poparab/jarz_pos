@@ -5,12 +5,16 @@ Two providers, picked by the ``transcription_provider`` setting:
 * **OpenAI** ``gpt-4o-transcribe`` (best on Egyptian Arabic; takes WhatsApp's
   ogg/opus and Instagram's m4a as they are; 25 MB per file) through a plain
   ``requests`` multipart POST, no SDK.
-* **Gemini** ``gemini-3.8-flash`` through ``generateContent`` with the audio
-  inline (base64 in a JSON body, ``requests``). The key goes in the
-  ``x-goog-api-key`` header, never in the URL.
+* **Gemini** ``gemini-3.5-transcribe`` (Google's dedicated speech model) through
+  ``generateContent`` with the audio inline (base64 in a JSON body, ``requests``).
+  The key goes in the ``x-goog-api-key`` header, never in the URL.
 
-One attempt, 60 s: a voice note that fails to transcribe is drafted blind, never
-retried.
+Gemini's general Flash models answer ``503 high demand`` for hours at a time
+(production, 28 Nov - 3 Dec 2026: 0 of 10 voice notes transcribed on
+``gemini-3.8-flash``). So a Gemini call walks a chain: the configured model, then
+:data:`GEMINI_FALLBACK_MODELS`, moving on after any failure of one model. A voice
+note that fails on every model is drafted blind, and
+:func:`retry_recent_failures` tries it again from the scheduler.
 
 Everything that can be decided without the network is a pure function
 (:func:`skip_reason`, :func:`audio_filename`, :func:`vocabulary_prompt`,
@@ -45,7 +49,14 @@ PROVIDER_OPENAI = "OpenAI"
 PROVIDER_GEMINI = "Gemini"
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+GEMINI_DEFAULT_MODEL = "gemini-3.5-transcribe"
+#: Tried in order after the configured model fails. Measured on production on
+#: 2026-12-03: these answered in 1-2 s while the 3.6-3.8 Flash models returned 503.
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-transcribe", "gemini-3.5-flash-lite", "gemini-flash-lite-latest")
+#: Per call. Lower than OpenAI's: with a chain, a hung model must not eat the minute.
+GEMINI_TIMEOUT_SECONDS = 30
+#: How far back the scheduler looks for voice notes that got no transcript.
+RETRY_WINDOW_HOURS = 24
 #: Inline audio rides in the JSON body, which Gemini caps at 20 MB; base64 adds a
 #: third, so 14 MiB of audio is about 18.7 MiB on the wire. Bigger files are skipped.
 GEMINI_MAX_AUDIO_BYTES = 14 * 1024 * 1024
@@ -149,6 +160,16 @@ def model_of(settings: dict[str, Any]) -> str:
 	if model:
 		return model
 	return GEMINI_DEFAULT_MODEL if provider_of(settings) == PROVIDER_GEMINI else DEFAULT_MODEL
+
+
+def gemini_model_chain(settings: dict[str, Any]) -> list[str]:
+	"""Gemini models to try, in order: the configured one, then the fallbacks, no repeats. Pure."""
+	chain: list[str] = []
+	for name in (str(settings.get("transcription_model") or "").strip(), *GEMINI_FALLBACK_MODELS):
+		name = name[len("models/") :] if name.startswith("models/") else name
+		if name and name not in chain:
+			chain.append(name)
+	return chain
 
 
 def skip_reason(settings: dict[str, Any], row: dict[str, Any], size: int | None = None) -> str | None:
@@ -321,7 +342,7 @@ def _post_gemini(api_key: str, model: str, mime: str, content: bytes, instructio
 		url,
 		headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
 		json=body,
-		timeout=TIMEOUT_SECONDS,
+		timeout=GEMINI_TIMEOUT_SECONDS,
 	)
 	if resp.status_code != 200:
 		detail = ""
@@ -335,6 +356,88 @@ def _post_gemini(api_key: str, model: str, mime: str, content: bytes, instructio
 	if problem:
 		cc.safe_log_error("chat: voice note transcription got no text", redact(f"Gemini {problem}", api_key))
 	return text
+
+
+def _post_gemini_chain(
+	api_key: str, models: Iterable[str], mime: str, content: bytes, instruction: str
+) -> tuple[str, str]:
+	"""Try each model in turn until one answers. Returns ``(text, model)``.
+
+	Any failure of one model (503 high demand, 429 quota, 404 retired, timeout)
+	moves on to the next. Raises the last model's error when all of them fail;
+	the message names every model tried, never the key.
+	"""
+	errors: list[str] = []
+	last: Exception | None = None
+	for model in models:
+		try:
+			return _post_gemini(api_key, model, mime, content, instruction), model
+		except Exception as exc:
+			last = exc
+			errors.append(f"{model}: {type(exc).__name__} {redact(str(exc), api_key)[:120]}")
+	if last is None:
+		raise RuntimeError("no Gemini model to try")
+	raise RuntimeError(" | ".join(errors)) from last
+
+
+def transcribe_bytes(
+	content: bytes, mime: Any, file_name: Any = None, instruction: str | None = None
+) -> tuple[str, str]:
+	"""Transcribe raw audio with the chat's Gemini settings. Returns ``(text, model)``; raises.
+
+	Used outside the inbox (the staff assistant), so it ignores the
+	``transcribe_voice_notes`` switch, which is about customer messages only.
+	"""
+	from jarz_pos.services.chat_settings import get_chat_settings
+
+	settings = get_chat_settings()
+	key = str(settings.get("gemini_api_key") or "").strip()
+	if not key:
+		raise RuntimeError("No Gemini API key in Jarz Chat Settings")
+	if not content:
+		raise RuntimeError("The recording is empty")
+	if len(content) > GEMINI_MAX_AUDIO_BYTES:
+		raise RuntimeError("The recording is longer than Gemini accepts (14 MB)")
+	clean_mime = gemini_mime(mime, file_name)
+	if not clean_mime:
+		raise RuntimeError(f"Unsupported audio type {redact(mime)[:60]!r}")
+	models = gemini_model_chain(settings) if provider_of(settings) == PROVIDER_GEMINI else list(
+		GEMINI_FALLBACK_MODELS
+	)
+	raw, model = _post_gemini_chain(key, models, clean_mime, bytes(content), instruction or _GEMINI_INSTRUCTION)
+	return clean_transcript(raw), model
+
+
+def retry_recent_failures(limit: int = 20) -> int:
+	"""Scheduler: transcribe inbound voice notes of the last day that still have no text.
+
+	Gemini outages last hours, so the one attempt at arrival is often not enough.
+	Returns how many were transcribed now. Never raises.
+	"""
+	try:
+		from jarz_pos.services.chat_settings import get_chat_settings
+
+		settings = get_chat_settings()
+		if not settings.get("transcribe_voice_notes"):
+			return 0
+		since = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-RETRY_WINDOW_HOURS)
+		names = frappe.get_all(
+			cc.MESSAGE,
+			filters={
+				"message_type": "audio",
+				"direction": "Inbound",
+				"timestamp": [">=", since],
+				"media_file": ["is", "set"],
+				"transcript": ["is", "not set"],
+			},
+			pluck="name",
+			order_by="timestamp desc",
+			limit=limit,
+		)
+		return sum(1 for name in names if transcribe(name))
+	except Exception as exc:
+		cc.safe_log_error("chat: voice note retry failed", f"{type(exc).__name__}: {str(exc)[:300]}")
+		return 0
 
 
 def _menu_names(settings: dict[str, Any]) -> list[str]:
@@ -405,9 +508,9 @@ def transcribe(message_name: str) -> str | None:
 					f"message={message_name} Gemini takes no audio of type {redact(row.media_mime)[:60]!r}",
 				)
 				return None
-			raw = _post_gemini(
+			raw, _model = _post_gemini_chain(
 				str(settings["gemini_api_key"]),
-				model_of(settings),
+				gemini_model_chain(settings),
 				mime,
 				bytes(content),
 				gemini_instruction(prompt),

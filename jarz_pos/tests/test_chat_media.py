@@ -470,7 +470,7 @@ class GeminiRequestTest(unittest.TestCase):
 		self.assertNotIn("?", url)
 		self.assertEqual(url.count("/models/"), 1)
 		url, _ = tr.build_gemini_request("", "audio/ogg", b"a", "x")
-		self.assertIn("gemini-3.8-flash", url)
+		self.assertIn("gemini-3.5-transcribe", url)
 
 	def test_body_shape(self):
 		_url, body = tr.build_gemini_request("m", "audio/ogg", b"\x00\\x01OggS", "instruction")
@@ -527,9 +527,9 @@ class GeminiRequestTest(unittest.TestCase):
 
 	def test_model_defaults_follow_the_provider(self):
 		self.assertEqual(tr.model_of({}), "gpt-4o-transcribe")
-		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-3.8-flash")
+		self.assertEqual(tr.model_of({"transcription_provider": "Gemini"}), "gemini-3.5-transcribe")
 		self.assertEqual(
-			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-3.8-flash"
+			tr.model_of({"transcription_provider": "Gemini", "transcription_model": " "}), "gemini-3.5-transcribe"
 		)
 		self.assertEqual(
 			tr.model_of({"transcription_provider": "Gemini", "transcription_model": "gemini-2.5-pro"}),
@@ -654,7 +654,7 @@ class GeminiPostTest(unittest.TestCase):
 		self.assertNotIn(self.KEY, url)
 		self.assertNotIn("key=", url)
 		self.assertEqual(kwargs["headers"]["x-goog-api-key"], self.KEY)
-		self.assertEqual(kwargs["timeout"], 60)
+		self.assertEqual(kwargs["timeout"], tr.GEMINI_TIMEOUT_SECONDS)
 		self.assertEqual(kwargs["json"]["contents"][0]["parts"][1]["inline_data"]["mime_type"], "audio/ogg")
 
 	def test_http_error_raises_without_the_key(self):
@@ -734,7 +734,7 @@ class GeminiFlowTest(unittest.TestCase):
 		publish.assert_called_once()
 		preview.assert_called_once()
 		key, model, mime, content, instruction = post.call_args.args
-		self.assertEqual((key, model, mime), (self.KEY, "gemini-3.8-flash", "audio/ogg"))
+		self.assertEqual((key, model, mime), (self.KEY, "gemini-3.5-transcribe", "audio/ogg"))
 		self.assertEqual(content, b"OggS" + b"\x00" * 10)
 		self.assertIn("verbatim", instruction)
 		self.assertIn("Lotus Jar", instruction)
@@ -1004,6 +1004,47 @@ class DownloadJobTest(unittest.TestCase):
 			ing._after_commit([action], set())
 		self.assertEqual(enqueue.call_count, 1)
 		self.assertEqual(enqueue.call_args.args[0], "jarz_pos.services.chat_drafts.generate_draft_job")
+
+
+class GeminiFallbackChainTest(unittest.TestCase):
+	"""The 503 'high demand' outage of Dec 2026: one failing model must not lose the note."""
+
+	KEY = "AIzaSyFAKEKEY1234567890abcdefghijklmno"
+
+	def test_chain_puts_the_configured_model_first_without_repeats(self):
+		self.assertEqual(
+			tr.gemini_model_chain({"transcription_model": "gemini-3.8-flash"}),
+			["gemini-3.8-flash", *tr.GEMINI_FALLBACK_MODELS],
+		)
+		self.assertEqual(tr.gemini_model_chain({}), list(tr.GEMINI_FALLBACK_MODELS))
+		self.assertEqual(
+			tr.gemini_model_chain({"transcription_model": "models/gemini-3.5-transcribe"}),
+			list(tr.GEMINI_FALLBACK_MODELS),
+		)
+
+	def test_a_503_moves_on_to_the_next_model(self):
+		calls = []
+
+		def post(key, model, mime, content, instruction):
+			calls.append(model)
+			if model == "gemini-3.8-flash":
+				raise RuntimeError("Gemini returned HTTP 503 UNAVAILABLE high demand")
+			return "تمام"
+
+		with mock.patch.object(tr, "_post_gemini", side_effect=post):
+			text, model = tr._post_gemini_chain(
+				self.KEY, ["gemini-3.8-flash", "gemini-3.5-transcribe"], "audio/ogg", b"x", "i"
+			)
+		self.assertEqual((text, model), ("تمام", "gemini-3.5-transcribe"))
+		self.assertEqual(calls, ["gemini-3.8-flash", "gemini-3.5-transcribe"])
+
+	def test_all_failing_raises_naming_every_model_and_no_key(self):
+		with mock.patch.object(tr, "_post_gemini", side_effect=RuntimeError(f"503 {self.KEY}")):
+			with self.assertRaises(RuntimeError) as ctx:
+				tr._post_gemini_chain(self.KEY, ["a", "b"], "audio/ogg", b"x", "i")
+		self.assertIn("a:", str(ctx.exception))
+		self.assertIn("b:", str(ctx.exception))
+		self.assertNotIn(self.KEY, str(ctx.exception))
 
 
 if __name__ == "__main__":

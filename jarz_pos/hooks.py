@@ -721,6 +721,10 @@ scheduler_events = {
 		# A cheap Redis read when nothing is pending; never raises.
 		"*/20 * * * *": [
 			"jarz_pos.services.chat_summary.poll_batch",
+			# Chat inbox: voice notes of the last day that Gemini failed on (503
+			# "high demand" outages last hours) get another try through the model
+			# chain. Capped at 20 a run; never raises. See chat_transcribe.
+			"jarz_pos.services.chat_transcribe.retry_recent_failures",
 		],
 		# Chat inbox: score yesterday's "Start order" proposals against the
 		# invoice that was actually billed (accuracy log). Never raises. See
