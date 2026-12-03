@@ -60,12 +60,16 @@ def declare(
 	pos_profile: str | None = None,
 	client_request_id: str | None = None,
 	act_as: str | None = None,
+	answers_send: str | None = None,
 ) -> dict[str, Any]:
 	"""Declare a movement.
 
 	``direction`` "in" = I received from ``counterpart_warehouse``; blank = an unsourced
-	receipt a manager matches on the transit board. "out" = I sent stock out, no
-	destination: it moves to the company's transit warehouse now (``transit_entry``).
+	receipt a manager matches on the transit board. "out" = I sent stock out: it moves to
+	the company's transit warehouse now (``transit_entry``); a non-blank
+	``counterpart_warehouse`` names the destination, which then confirms it with no manager.
+	``answers_send`` (receipt only): the named send this receipt answers; when its remaining
+	quantities match exactly the receipt posts at once (``auto_matched`` in the response).
 	``client_request_id`` makes a repeated call (a double tap) return the first row.
 	"""
 	return service.declare(
@@ -75,6 +79,7 @@ def declare(
 		lines,
 		pos_profile=pos_profile,
 		client_request_id=client_request_id,
+		answers_send=answers_send,
 		**_act(act_as),
 	)
 
@@ -119,6 +124,14 @@ def respond(
 def cancel(name: str, pos_profile: str | None = None, act_as: str | None = None) -> dict[str, Any]:
 	"""Withdraw your own declaration while it is pending and nobody has changed it."""
 	return service.cancel(name, pos_profile=pos_profile, **_act(act_as))
+
+
+@frappe.whitelist(methods=["POST"])
+def decline_named_send(
+	name: str, reason: str | None = None, pos_profile: str | None = None, act_as: str | None = None
+) -> dict[str, Any]:
+	"""The named destination says "not ours": the send stays in transit for the managers, unnamed."""
+	return service.decline_named_send(name, reason=reason, pos_profile=pos_profile, **_act(act_as))
 
 
 @frappe.whitelist(methods=["POST"])

@@ -296,7 +296,7 @@ class TestStockHandoverDeclare(unittest.TestCase):
 		self.balanced.assert_not_called()
 
 	def test_out_is_a_dispatch_with_no_destination(self):
-		result, captured, push = self._declare(_branch_actor(), "out")
+		result, captured, push = self._declare(_branch_actor(), "out", other=None)
 		self.assertEqual(captured["kind"], svc.DOC_KIND_DISPATCH)
 		self.assertEqual(captured["from_warehouse"], DOKKI)
 		self.assertIsNone(captured["to_warehouse"])
@@ -416,7 +416,7 @@ class TestStockHandoverDeclare(unittest.TestCase):
 		self.assertEqual(filters, {"client_request_id": "req-1", "declared_by": actor.user})
 
 	def test_client_request_id_reaches_the_insert(self):
-		_result, captured, _push = self._declare(_branch_actor(), "out", client_request_id="req-2")
+		_result, captured, _push = self._declare(_branch_actor(), "out", other=None, client_request_id="req-2")
 		self.assertEqual(captured["client_request_id"], "req-2")
 
 	def test_insert_sets_awaiting_to_the_other_side(self):

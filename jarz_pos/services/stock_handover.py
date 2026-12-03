@@ -143,7 +143,13 @@ EVENT_BATCH_CONFIRMED = "batch_confirmed"
 EVENT_BATCH_REMINDER = "batch_reminder"
 #: Something new to match on the transit board (a send, or a pool receipt). Managers.
 EVENT_TRANSIT = "transit_to_match"
-_BATCH_MANAGER_EVENTS = (EVENT_BALANCED, EVENT_BATCH_REMINDER, EVENT_TRANSIT)
+#: A send that names its destination: the destination branch confirms it (no manager).
+EVENT_NAMED_SEND = "named_send"
+#: The destination confirmed a named send; the sender is told.
+EVENT_NAMED_CONFIRMED = "named_send_confirmed"
+#: The named destination said "not ours"; the managers match it as an ordinary send.
+EVENT_NAMED_DECLINED = "named_send_declined"
+_BATCH_MANAGER_EVENTS = (EVENT_BALANCED, EVENT_BATCH_REMINDER, EVENT_TRANSIT, EVENT_NAMED_DECLINED)
 
 #: Quantities are whole units or fractions to this many decimals.
 QTY_DP = 3
@@ -176,6 +182,8 @@ ACTION_CHANGE = "change"
 ACTION_CONFIRM = "confirm"
 ACTION_REJECT = "reject"
 ACTION_CANCEL = "cancel"
+ACTION_CONFIRM_NAMED = "confirm_named"
+ACTION_DECLINE_NAMED = "decline_named"
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +262,14 @@ def _has_carton_plan_column() -> bool:
 	"""False between deploy and ``bench migrate`` (the column is not there yet)."""
 	try:
 		return bool(frappe.db.has_column(DOCTYPE, "carton_plan"))
+	except Exception:
+		return False
+
+
+def _has_intended_column() -> bool:
+	"""False between deploy and ``bench migrate`` (the ``intended_to_warehouse`` column is not there yet)."""
+	try:
+		return bool(frappe.db.has_column(DOCTYPE, "intended_to_warehouse"))
 	except Exception:
 		return False
 
@@ -1037,6 +1053,22 @@ def _can_respond(row: Any, actor: _Actor, group_source: str | None = None) -> bo
 	return not _acted_for_other_side(row, actor, awaiting)
 
 
+def _named_send_state(row: Any, items: Sequence[Any], actor: _Actor) -> tuple[bool, bool, bool]:
+	"""``(incoming, can_confirm, can_decline)`` of a named transit send for *actor*.
+
+	*incoming*: a pending transit send naming a destination *actor* acts for. Confirming
+	also needs nothing on it to have moved and *actor* never to have acted for its sending
+	side (one person, one side); declining needs only the second.
+	"""
+	intended = _g(row, "intended_to_warehouse") or None
+	if not intended or _g(row, "status") != STATUS_PENDING or not _is_transit_send(row):
+		return False, False, False
+	if not actor.can_act_for(intended):
+		return False, False, False
+	free = not _acted_for_other_side(row, actor, SIDE_TO)
+	return True, free and not _transit_moved(items), free
+
+
 def _serialize(
 	row: Any,
 	items: Sequence[Any],
@@ -1066,6 +1098,8 @@ def _serialize(
 		awaiting, awaiting_label = SIDE_MANAGER, MANAGER_LABEL
 	else:
 		awaiting_label = sides.label(_side_warehouse(row, awaiting))
+	intended_to = (_g(row, "intended_to_warehouse") or None) if dispatch else None
+	incoming, can_confirm_named, can_decline_named = _named_send_state(row, items, actor)
 	return {
 		"name": _g(row, "name"),
 		"status": _g(row, "status"),
@@ -1077,6 +1111,11 @@ def _serialize(
 		"transit_warehouse": _g(row, "transit_warehouse") or None,
 		"to_warehouse": to_wh,
 		"to_label": sides.label(to_wh) if to_wh else None,
+		"intended_to": intended_to,
+		"intended_to_label": sides.label(intended_to) if intended_to else None,
+		"incoming_named_send": incoming,
+		"can_confirm_named": can_confirm_named,
+		"can_decline_named": can_decline_named,
 		"awaiting_side": awaiting,
 		"awaiting_label": awaiting_label,
 		"declared_by_name": names.get(declared_by, declared_by) if declared_by else None,
@@ -1099,6 +1138,7 @@ def _serialize(
 				"stock_uom": _g(i, "stock_uom") or DEFAULT_UOM,
 				"qty": flt(_g(i, "qty")),
 				"declared_qty": flt(_g(i, "declared_qty")),
+				"remaining": _line_remaining(i),
 			}
 			for i in items or []
 		],
@@ -1246,7 +1286,17 @@ def _load_items(names: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
 	for item in frappe.get_all(
 		ITEM_DOCTYPE,
 		filters={"parent": ["in", wanted], "parenttype": DOCTYPE},
-		fields=["parent", "item_code", "item_name", "stock_uom", "qty", "declared_qty"],
+		fields=[
+			"parent",
+			"item_code",
+			"item_name",
+			"stock_uom",
+			"qty",
+			"declared_qty",
+			"matched_qty",
+			"written_off_qty",
+			"returned_qty",
+		],
 		order_by="parent asc, idx asc",
 		limit_page_length=0,
 	):
@@ -1460,6 +1510,7 @@ def _insert_handover(
 	transit_warehouse: str | None = None,
 	carton_plan: str | None = None,
 	as_test: bool = False,
+	intended_to: str | None = None,
 ) -> Any:
 	now = _now()
 	dispatch = kind == DOC_KIND_DISPATCH
@@ -1471,6 +1522,8 @@ def _insert_handover(
 		payload["transit_warehouse"] = transit_warehouse
 	if carton_plan and _has_carton_plan_column():
 		payload["carton_plan"] = carton_plan
+	if intended_to:
+		payload["intended_to_warehouse"] = intended_to
 	doc = frappe.get_doc(
 		{
 			**payload,
@@ -2149,6 +2202,7 @@ def declare(
 	pos_profile: str | None = None,
 	client_request_id: str | None = None,
 	act_as: str | None = None,
+	answers_send: str | None = None,
 ) -> dict[str, Any]:
 	"""Declare a movement.
 
@@ -2157,8 +2211,15 @@ def declare(
 	transit board when the counterpart has an open transit send. A blank
 	*counterpart_warehouse* = "I don't know who sent it" (an unsourced receipt,
 	always a pool receipt). "out" = I sent stock out: a Dispatch with no
-	destination (*counterpart_warehouse* is ignored) whose stock is moved sender ->
-	transit in this same request (``transit_entry``); a shortage records nothing.
+	destination whose stock is moved sender -> transit in this same request
+	(``transit_entry``); a shortage records nothing. A non-blank
+	*counterpart_warehouse* NAMES the destination (``intended_to_warehouse``, the
+	send keeps no To warehouse): that side confirms it without a manager.
+
+	A receipt (``direction="in"``) that answers a named send (*answers_send*, or the
+	sender's only open send naming this side) and matches its remaining quantities
+	exactly posts at once, no manager (``auto_matched`` in the response); anything
+	else is a pool receipt as before.
 
 	*client_request_id* makes a repeated declare (a double tap) return the row the
 	first one created.
@@ -2171,8 +2232,14 @@ def declare(
 		frappe.throw(_("direction must be 'in' (I received) or 'out' (I sent out)"))
 
 	counterpart = ""
+	intended_to = ""
 	if direction == "in" and (counterpart_warehouse or "").strip():
 		my_warehouse, counterpart = _validate_pair(actor, my_warehouse, counterpart_warehouse or "")
+	elif direction == "out" and (counterpart_warehouse or "").strip():
+		# A named send: the destination must be a real side other than the sender.
+		my_warehouse, intended_to = _validate_pair(actor, my_warehouse, counterpart_warehouse or "")
+		if not _has_intended_column():
+			frappe.throw(_("Naming the destination is not available yet. Send it without a destination for now."))
 	else:
 		my_warehouse = _validate_side(actor, my_warehouse)
 	unsourced = direction == "in" and not counterpart
@@ -2190,7 +2257,12 @@ def declare(
 			limit_page_length=1,
 		)
 		if existing:
-			return {"ok": True, "handover": _serialize_doc(frappe.get_doc(DOCTYPE, existing[0]), actor)}
+			again = frappe.get_doc(DOCTYPE, existing[0])
+			return {
+				"ok": True,
+				"handover": _serialize_doc(again, actor),
+				"auto_matched": _was_auto_matched(again),
+			}
 
 	merged = _normalize_lines(lines)
 	if unsourced:
@@ -2246,6 +2318,7 @@ def declare(
 			client_request_id=request_id,
 			transit_warehouse=transit,
 			as_test=actor.switched,
+			intended_to=intended_to or None,
 		)
 		# Sender -> transit, now. A failure throws and the whole request (the
 		# Dispatch insert included) is rolled back: nothing is recorded.
@@ -2253,8 +2326,17 @@ def declare(
 		doc.transit_warehouse = transit
 		_save(doc)
 
+	auto: dict[str, Any] | None = None
+	if direction == "in" and counterpart:
+		auto = _try_auto_match(doc, actor, answers_send)
 	dispatch_sources = _pending_dispatch_sources()
-	if direction == "out":
+	if auto and auto.get("matched"):
+		# Posted by the destination itself: tell the sender; no manager is involved.
+		_enqueue_push(doc.name, EVENT_NAMED_CONFIRMED, actor.user)
+	elif direction == "out":
+		if intended_to:
+			# The named destination confirms it; the managers still see it on the board.
+			_enqueue_push(doc.name, EVENT_NAMED_SEND, actor.user)
 		# Nobody answers a send one-to-one: the managers have something to match.
 		_notify_transit_managers(doc.name, actor.user)
 	elif unsourced or counterpart in _transit_sources():
@@ -2265,7 +2347,165 @@ def declare(
 		_maybe_push_balanced(counterpart, actor.user)
 	else:
 		_enqueue_push(doc.name, EVENT_DECLARED, actor.user)
-	return {"ok": True, "handover": _serialize_doc(doc, actor, dispatch_sources)}
+	response: dict[str, Any] = {
+		"ok": True,
+		"handover": _serialize_doc(doc, actor, dispatch_sources),
+		"auto_matched": bool(auto and auto.get("matched")),
+	}
+	if auto and auto.get("matched"):
+		response["stock_entry"] = auto.get("stock_entry")
+		response["send"] = auto.get("send")
+	elif auto and auto.get("reason"):
+		response["auto_match_reason"] = auto["reason"]
+	return response
+
+
+_NAMED_CONFIRM_MARK = "named send"
+
+
+def _was_auto_matched(doc: Any) -> bool:
+	"""True for a receipt the destination itself posted against a named send."""
+	return _g(doc, "status") == STATUS_CONFIRMED and _NAMED_CONFIRM_MARK in str(_g(doc, "match_note") or "")
+
+
+def _quantities(rows: Iterable[Any], qty_of: Any) -> dict[str, float]:
+	"""``{item_code: qty}`` of the lines above zero, repeats summed."""
+	out: dict[str, float] = {}
+	for row in rows or []:
+		qty = flt(qty_of(row))
+		if qty > _QTY_EPS:
+			code = _g(row, "item_code")
+			out[code] = round(out.get(code, 0.0) + qty, QTY_DP)
+	return out
+
+
+def _named_match_problem(send: Any, receipt: Any, actor: _Actor) -> str | None:
+	"""Why *receipt* may not confirm *send* without a manager, or ``None`` when it may."""
+	if _g(send, "status") != STATUS_PENDING or not _is_transit_send(send):
+		return "not_pending"
+	if (_g(send, "intended_to_warehouse") or None) != _g(receipt, "to_warehouse"):
+		return "not_named_to_you"
+	if _g(send, "from_warehouse") != _g(receipt, "from_warehouse"):
+		return "sender_mismatch"
+	if _transit_moved(list(_g(send, "items") or [])):
+		return "already_moved"
+	if _acted_for_other_side(send, actor, SIDE_TO):
+		return "same_person"
+	if _g(send, "transit_entry") not in _live_transit_entries([_g(send, "transit_entry")]):
+		return "transit_cancelled"
+	left = _quantities(_g(send, "items"), _line_remaining)
+	got = _quantities(_g(receipt, "items"), lambda r: _g(r, "qty"))
+	if set(left) != set(got) or any(abs(left[c] - got[c]) > _QTY_EPS for c in left):
+		return "quantity_mismatch"
+	return None
+
+
+def _try_auto_match(receipt: Any, actor: _Actor, answers_send: str | None) -> dict[str, Any]:
+	"""Post *receipt* against the named send it answers, with no manager, when it matches exactly.
+
+	``{"matched": True, "stock_entry", "send"}`` once posted, else ``{"matched": False,
+	"reason"}`` and the receipt stays a pool receipt for the managers (today's path). The
+	send is locked (sends before receipt, like ``approve_receipt``; the receipt row is new
+	in this request, so nobody else can hold it). A transfer that cannot post leaves the
+	receipt pending instead of failing the declaration.
+	"""
+	no: dict[str, Any] = {"matched": False}
+	if not _has_intended_column():
+		return no
+	wanted = str(answers_send or "").strip()
+	if not wanted:
+		# A plain "I received from X": match only X's single open send, and only when it names me.
+		rows = frappe.get_all(
+			DOCTYPE,
+			filters={
+				"status": STATUS_PENDING,
+				"kind": DOC_KIND_DISPATCH,
+				"transit_entry": ["is", "set"],
+				"from_warehouse": _g(receipt, "from_warehouse"),
+			},
+			fields=["name", "intended_to_warehouse"],
+			limit_page_length=0,
+		)
+		rows = list(rows or [])
+		if len(rows) != 1 or (_g(rows[0], "intended_to_warehouse") or None) != _g(receipt, "to_warehouse"):
+			return no
+		wanted = str(_g(rows[0], "name") or "")
+	try:
+		send = _lock(wanted)
+	except frappe.DoesNotExistError:
+		return {**no, "reason": "not_found"} if answers_send else no
+	problem = _named_match_problem(send, receipt, actor)
+	if problem:
+		return {**no, "reason": problem} if answers_send else no
+
+	sides = actor.sides
+	names_by_code = {row.item_code: (row.item_name or row.item_code) for row in receipt.items}
+	final = _quantities(receipt.items, lambda r: _g(r, "qty"))
+	allocs = [
+		{
+			"item_code": code,
+			"dispatch": send.name,
+			"source_warehouse": send.from_warehouse,
+			"qty": qty,
+			"was_recommended": 0,
+			"confidence": "",
+		}
+		for code, qty in final.items()
+	]
+	use = {(send.name, code): qty for code, qty in final.items()}
+	try:
+		stock_entry = _post_match_transfer(receipt, [send], allocs, final, names_by_code, sides)
+	except Exception:
+		# Nothing posted (the savepoint was rolled back): the receipt stays for the managers.
+		try:
+			frappe.local.message_log = []
+		except Exception:
+			pass
+		return {**no, "reason": "transfer_not_posted"}
+	_append_actor_log(send, actor, SIDE_TO, ACTION_CONFIRM_NAMED)
+	_append_actor_log(receipt, actor, SIDE_TO, ACTION_CONFIRM_NAMED)
+	closed = _record_receipt_match(
+		receipt,
+		[send],
+		allocs,
+		final,
+		use,
+		stock_entry,
+		actor.user,
+		sides,
+		names_by_code,
+		by_destination=True,
+	)
+	if closed:
+		_after_dispatch_closed(send.from_warehouse, actor.user)
+	return {"matched": True, "stock_entry": stock_entry, "send": send.name}
+
+
+def decline_named_send(
+	name: str, reason: str | None = None, pos_profile: str | None = None, act_as: str | None = None
+) -> dict[str, Any]:
+	"""The named destination says "not ours": clear the destination, nothing posts.
+
+	The send stays in transit as an ordinary unnamed send the managers match. Only a
+	user acting for the named side may decline, and not after acting for the sending side.
+	"""
+	actor = _build_actor(pos_profile, act_as)
+	sides = actor.sides
+	doc = _lock(name)
+	intended = _g(doc, "intended_to_warehouse") or None
+	if doc.status != STATUS_PENDING or not _is_transit_send(doc) or not intended:
+		frappe.throw(_("{0} is not waiting on a named destination.").format(doc.name))
+	if not actor.can_act_for(intended):
+		_refuse_side(actor, intended, _("decline a send named to it"))
+	_refuse_other_side(doc, actor, SIDE_TO, _("decline"))
+	text = str(reason or "").strip()[:500]
+	note = f"Not ours: {sides.label(intended)} declined as the destination"
+	doc.match_note = (note + (f". {text}" if text else ""))[:2000]
+	doc.intended_to_warehouse = None
+	_append_actor_log(doc, actor, SIDE_TO, ACTION_DECLINE_NAMED)
+	_save(doc)
+	_enqueue_push(doc.name, EVENT_NAMED_DECLINED, actor.user)
+	return {"ok": True, "handover": _serialize_doc(doc, actor)}
 
 
 def _notify_transit_managers(handover_name: str, actor_user: str | None) -> bool:
@@ -2316,6 +2556,8 @@ def _list_fields() -> list[str]:
 		fields.append("carton_plan")
 	if _has_actor_log_column():
 		fields.append("actor_log")
+	if _has_intended_column():
+		fields.append("intended_to_warehouse")
 	return fields
 
 
@@ -2355,6 +2597,9 @@ def list_handovers(
 			[DOCTYPE, "from_warehouse", "in", wanted],
 			[DOCTYPE, "to_warehouse", "in", wanted],
 		]
+		if _has_intended_column():
+			# A send that names one of my sides is mine to confirm.
+			or_filters.append([DOCTYPE, "intended_to_warehouse", "in", wanted])
 
 	pending = frappe.get_all(
 		DOCTYPE,
@@ -2419,7 +2664,11 @@ def list_handovers(
 		"transit_to_match": 0,
 	}
 	for row in pending:
-		if _group_source(row, dispatch_sources) or (_is_receipt(row) and not row.get("from_warehouse")):
+		named_in = _named_send_state(row, items_by_parent.get(row.get("name"), []), actor)
+		if named_in[1] and (scope is None or row.get("intended_to_warehouse") in scope):
+			# A send naming my side: I confirm it (or say it is not ours), no manager.
+			bucket = "waiting_for_me"
+		elif _group_source(row, dispatch_sources) or (_is_receipt(row) and not row.get("from_warehouse")):
 			# Answered by a manager's match (batch or transit board), never one-to-one.
 			bucket = "waiting_for_them"
 		else:
@@ -3408,10 +3657,13 @@ def _load_transit_pool() -> tuple[list[Any], list[Any]]:
 	app) is left out: nothing of it is in transit. Its sender still counts as a
 	transit source for receipt membership, the same as :func:`_transit_sources`.
 	"""
+	send_fields = list(_TRANSIT_SEND_FIELDS)
+	if _has_intended_column():
+		send_fields.append("intended_to_warehouse")
 	sends = frappe.get_all(
 		DOCTYPE,
 		filters={"status": STATUS_PENDING, "kind": DOC_KIND_DISPATCH, "transit_entry": ["is", "set"]},
-		fields=_TRANSIT_SEND_FIELDS,
+		fields=send_fields,
 		order_by="declared_at asc, name asc",
 		limit_page_length=_PENDING_SCAN_LIMIT,
 	)
@@ -3563,11 +3815,14 @@ def get_transit_board(pos_profile: str | None = None, act_as: str | None = None)
 		overdue = age_hours > TRANSIT_OVERDUE_HOURS
 		overdue_count += 1 if overdue else 0
 		source = _g(send, "from_warehouse")
+		intended = _g(send, "intended_to_warehouse") or None
 		sends_out.append(
 			{
 				"name": name,
 				"source_warehouse": source,
 				"source_label": sides.label(source),
+				"intended_to": intended,
+				"intended_to_label": sides.label(intended) if intended else None,
 				"declared_by": declared_by,
 				"declared_by_name": users.get(declared_by, declared_by) if declared_by else None,
 				"declared_at": _iso(declared_at),
@@ -3757,6 +4012,132 @@ def _close_sends(sends: Iterable[Any], user: str, now: Any) -> list[str]:
 	return closed
 
 
+def _post_match_transfer(
+	doc: Any,
+	sends: Sequence[Any],
+	allocs: Sequence[dict[str, Any]],
+	final: dict[str, float],
+	names_by_code: dict[str, str],
+	sides: _Sides,
+) -> str:
+	"""ONE Material Transfer into *doc*'s warehouse for *allocs* (transit -> receiver, or direct)."""
+	target = doc.to_warehouse
+	by_name = {s.name: s for s in sends}
+	by_source: dict[str, dict[str, float]] = {}
+	for alloc in allocs:
+		s_wh = _send_transit_warehouse(by_name[alloc["dispatch"]]) if alloc["dispatch"] else alloc["source_warehouse"]
+		per = by_source.setdefault(s_wh, {})
+		per[alloc["item_code"]] = round(per.get(alloc["item_code"], 0.0) + alloc["qty"], QTY_DP)
+	meta = _item_meta(final)
+	shortage_docs = [
+		{
+			"from_warehouse": s_wh,
+			"items": [
+				{"item_code": c, "item_name": names_by_code.get(c, c), "qty": q} for c, q in per.items()
+			],
+		}
+		for s_wh, per in by_source.items()
+	]
+	remarks = _("Transit receipt {0}: {1}").format(
+		doc.name, ", ".join(sorted({a["dispatch"] for a in allocs if a["dispatch"]})) or _("direct")
+	)
+	return _post_or_explain(
+		lambda: _post_transfer_rows(by_source, target, meta, remarks), shortage_docs, sides, doc.name
+	)
+
+
+def _record_receipt_match(
+	doc: Any,
+	sends: Sequence[Any],
+	allocs: Sequence[dict[str, Any]],
+	final: dict[str, float],
+	use: dict[tuple[str, str], float],
+	stock_entry: str,
+	user: str,
+	sides: _Sides,
+	names_by_code: dict[str, str],
+	note: str | None = None,
+	by_destination: bool = False,
+) -> list[str]:
+	"""Close the receipt, bump and close the sends, write the match records. Returns the closed sends.
+
+	Shared by a manager's approval and a destination confirming a named send
+	(*by_destination*: no manager review, so no correction / override text).
+	"""
+	target = doc.to_warehouse
+	by_name = {s.name: s for s in sends}
+	now = _now()
+	changed = False
+	for row in doc.items:
+		qty = final.get(row.item_code, 0.0)
+		if abs(flt(row.qty) - qty) > _QTY_EPS:
+			changed = True
+		row.qty = qty
+		row.matched_qty = qty
+	parts = []
+	for alloc in allocs:
+		origin = alloc["dispatch"] or _("direct")
+		parts.append(
+			f"{sides.label(alloc['source_warehouse'])} {_fmt_qty(alloc['qty'])} "
+			f"{names_by_code.get(alloc['item_code'], alloc['item_code'])} ({origin})"
+		)
+	note_text = _TRANSIT_NOTE_PREFIX + "; ".join(parts)
+	if by_destination:
+		note_text += ". Confirmed by {0} itself for its {1}, no manager".format(
+			sides.label(target), _NAMED_CONFIRM_MARK
+		)
+	if changed:
+		doc.was_changed = 1
+		note_text += ". Received corrected by the manager"
+	named = doc.from_warehouse
+	used = list(dict.fromkeys(a["source_warehouse"] for a in allocs if a["source_warehouse"]))
+	if named and any(s != named for s in used):
+		# The receiver named a sender; the manager took (some of) it from elsewhere.
+		note_text += ". Sender overridden by {0}: receipt named {1}, used {2}".format(
+			user, sides.label(named), ", ".join(sides.label(s) for s in used)
+		)
+	extra = str(note or "").strip()
+	if extra:
+		note_text += f". Note: {extra}"
+	doc.status = STATUS_CONFIRMED
+	doc.confirmed_by = user
+	doc.confirmed_at = now
+	doc.stock_entry = stock_entry
+	doc.match_note = note_text[:2000]
+	_save(doc)
+
+	for (name, code), qty in use.items():
+		for row in by_name[name].items:
+			if row.item_code == code:
+				row.matched_qty = round(flt(_g(row, "matched_qty")) + qty, QTY_DP)
+				break
+	ordered = [by_name[n] for n in sorted(by_name)]
+	closed = _close_sends(ordered, user, now)
+	for send in ordered:
+		_save(send)
+
+	for alloc in allocs:
+		record = frappe.get_doc(
+			{
+				"doctype": TRANSIT_MATCH_DOCTYPE,
+				"receipt": doc.name,
+				"dispatch": alloc["dispatch"],
+				"item_code": alloc["item_code"],
+				"qty": alloc["qty"],
+				"source_warehouse": alloc["source_warehouse"],
+				"target_warehouse": target,
+				"stock_entry": stock_entry,
+				"approved_by": user,
+				"approved_at": now,
+				"was_recommended": alloc["was_recommended"],
+				"confidence": alloc["confidence"],
+			}
+		)
+		record.flags.from_handover_service = True
+		record.insert(ignore_permissions=True)
+	return closed
+
+
 def approve_receipt(
 	receipt: str,
 	allocations: Any,
@@ -3902,94 +4283,21 @@ def approve_receipt(
 				)
 			)
 
-	# 5. ONE Material Transfer into the receiver.
-	by_source: dict[str, dict[str, float]] = {}
-	for alloc in allocs:
-		s_wh = _send_transit_warehouse(sends[alloc["dispatch"]]) if alloc["dispatch"] else alloc["source_warehouse"]
-		per = by_source.setdefault(s_wh, {})
-		per[alloc["item_code"]] = round(per.get(alloc["item_code"], 0.0) + alloc["qty"], QTY_DP)
-	meta = _item_meta(final)
-	shortage_docs = [
-		{
-			"from_warehouse": s_wh,
-			"items": [
-				{"item_code": c, "item_name": names_by_code.get(c, c), "qty": q} for c, q in per.items()
-			],
-		}
-		for s_wh, per in by_source.items()
-	]
-	remarks = _("Transit receipt {0}: {1}").format(
-		doc.name, ", ".join(sorted({a["dispatch"] for a in allocs if a["dispatch"]})) or _("direct")
+	# 5. ONE Material Transfer into the receiver, then close the receipt and bump the sends.
+	sends_list = [sends[n] for n in sorted(sends)]
+	stock_entry = _post_match_transfer(doc, sends_list, allocs, final, names_by_code, sides)
+	closed = _record_receipt_match(
+		doc,
+		sends_list,
+		allocs,
+		final,
+		use,
+		stock_entry,
+		actor.user,
+		sides,
+		names_by_code,
+		note=note,
 	)
-	stock_entry = _post_or_explain(
-		lambda: _post_transfer_rows(by_source, target, meta, remarks), shortage_docs, sides, doc.name
-	)
-
-	# 6. Close the receipt, bump the sends, write the trail.
-	now = _now()
-	changed = False
-	for row in doc.items:
-		qty = final.get(row.item_code, 0.0)
-		if abs(flt(row.qty) - qty) > _QTY_EPS:
-			changed = True
-		row.qty = qty
-		row.matched_qty = qty
-	parts = []
-	for alloc in allocs:
-		origin = alloc["dispatch"] or _("direct")
-		parts.append(
-			f"{sides.label(alloc['source_warehouse'])} {_fmt_qty(alloc['qty'])} "
-			f"{names_by_code.get(alloc['item_code'], alloc['item_code'])} ({origin})"
-		)
-	note_text = _TRANSIT_NOTE_PREFIX + "; ".join(parts)
-	if changed:
-		doc.was_changed = 1
-		note_text += ". Received corrected by the manager"
-	named = doc.from_warehouse
-	used = list(dict.fromkeys(a["source_warehouse"] for a in allocs if a["source_warehouse"]))
-	if named and any(s != named for s in used):
-		# The receiver named a sender; the manager took (some of) it from elsewhere.
-		note_text += ". Sender overridden by {0}: receipt named {1}, used {2}".format(
-			actor.user, sides.label(named), ", ".join(sides.label(s) for s in used)
-		)
-	extra = str(note or "").strip()
-	if extra:
-		note_text += f". Note: {extra}"
-	doc.status = STATUS_CONFIRMED
-	doc.confirmed_by = actor.user
-	doc.confirmed_at = now
-	doc.stock_entry = stock_entry
-	doc.match_note = note_text[:2000]
-	_save(doc)
-
-	for (name, code), qty in use.items():
-		for row in sends[name].items:
-			if row.item_code == code:
-				row.matched_qty = round(flt(_g(row, "matched_qty")) + qty, QTY_DP)
-				break
-	closed = _close_sends([sends[n] for n in sorted(sends)], actor.user, now)
-	for name in sorted(sends):
-		_save(sends[name])
-
-	for alloc in allocs:
-		record = frappe.get_doc(
-			{
-				"doctype": TRANSIT_MATCH_DOCTYPE,
-				"receipt": doc.name,
-				"dispatch": alloc["dispatch"],
-				"item_code": alloc["item_code"],
-				"qty": alloc["qty"],
-				"source_warehouse": alloc["source_warehouse"],
-				"target_warehouse": target,
-				"stock_entry": stock_entry,
-				"approved_by": actor.user,
-				"approved_at": now,
-				"was_recommended": alloc["was_recommended"],
-				"confidence": alloc["confidence"],
-			}
-		)
-		record.flags.from_handover_service = True
-		record.insert(ignore_permissions=True)
 
 	_enqueue_push(doc.name, EVENT_CONFIRMED, actor.user)
 	for source in dict.fromkeys(sends[n].from_warehouse for n in closed):
@@ -4268,7 +4576,18 @@ def _push_text(
 	route_en = from_label if dispatch else f"{from_label} → {to_label}"
 	title = "تسليم مخزون · Stock handover"
 
-	if event == EVENT_TRANSIT:
+	if event == EVENT_NAMED_SEND:
+		dest_label = sides.label(_g(doc, "intended_to_warehouse"))
+		ar = f"{from_label} بعت {n} برطمان لـ {dest_label} — أكّد الاستلام"
+		en = f"{from_label} sent {n} jars to {dest_label} — confirm you received them"
+	elif event == EVENT_NAMED_CONFIRMED:
+		ar = f"{to_label} أكّد استلام {n} برطمان منك ({from_label})"
+		en = f"{to_label} confirmed receiving your {n} jars ({from_label})"
+	elif event == EVENT_NAMED_DECLINED:
+		who = actor_name or "A branch"
+		ar = f"{who} قال إن شحنة {from_label} ({n} برطمان) مش ليهم — طابقها"
+		en = f"{who} says {from_label}'s {n} jars are not theirs — match them"
+	elif event == EVENT_TRANSIT:
 		if dispatch:
 			ar = f"{from_label} بعت {n} برطمان (في الطريق) — طابقها"
 			en = f"{from_label} sent out {n} jars (in transit) — match it"
@@ -4339,6 +4658,10 @@ def _notify_side(doc: Any, event: str) -> str | None:
 def _recipients_for(handover: Any, event: str, sides: _Sides) -> list[str]:
 	if event in _BATCH_MANAGER_EVENTS:
 		return _manager_recipients()
+	if event == EVENT_NAMED_SEND:
+		return _side_recipients(_g(handover, "intended_to_warehouse"), sides)
+	if event == EVENT_NAMED_CONFIRMED:
+		return _side_recipients(_g(handover, "from_warehouse"), sides)
 	if event == EVENT_BATCH_CONFIRMED:
 		declarer = _g(handover, "declared_by")
 		return [declarer] if declarer else []

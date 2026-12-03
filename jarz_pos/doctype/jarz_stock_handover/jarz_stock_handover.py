@@ -41,6 +41,8 @@ class JarzStockHandover(Document):
 			if not self.from_warehouse:
 				frappe.throw(_("A sent-out declaration (Dispatch) needs a From warehouse."))
 			self._guard_transit_counters()
+			if self.get("intended_to_warehouse") and self.intended_to_warehouse == self.from_warehouse:
+				frappe.throw(_("A send cannot name its own sender as the destination."))
 		if self.from_warehouse and self.from_warehouse == self.to_warehouse:
 			frappe.throw(_("From and To warehouses must be different."))
 		if not self.items:

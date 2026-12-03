@@ -38,6 +38,7 @@
   "client_request_id",
   "transit_warehouse",
   "transit_entry",
+  "intended_to_warehouse",
   "actor_log"
  ],
  "fields": [
@@ -288,6 +289,15 @@
    "search_index": 1
   },
   {
+   "description": "Set when the sender named the branch (or factory) the stock is going to. That side can confirm it without a manager. The send itself still has no To warehouse.",
+   "fieldname": "intended_to_warehouse",
+   "fieldtype": "Link",
+   "label": "Intended Destination",
+   "options": "Warehouse",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
    "description": "Who acted for which side (JSON list of user, side, action, at, as_test). One person may act for only one side of a handover.",
    "fieldname": "actor_log",
    "fieldtype": "Long Text",
@@ -298,7 +308,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-02 12:00:00.000000",
+ "modified": "2026-12-03 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Stock Handover",

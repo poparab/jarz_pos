@@ -885,6 +885,10 @@ jobs:
             # Entry (or stays Pending naming the shortage), reject/cancel
             # rules, shift-bound branch sides, branch transfers go pending.
             test_api_stock_handover
+            # Named transit send (feature named-transit-send, 2026-12-03): a send may
+            # name its destination; the destination confirms an exact receipt with no
+            # manager, a mismatch stays a pool receipt, "not ours" clears the name.
+            test_named_transit_send
             # Branch Weekly Count: the sheet lists every stock item in the
             # branch, a submit must count all of them, the counter never sees
             # system qty, a line manager posts at once while staff wait for
