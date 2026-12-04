@@ -29,6 +29,8 @@ from typing import Any
 
 import frappe
 
+from jarz_pos.services import assistant_lang as lang_mod
+
 MAX_ROUNDS = 8
 CALL_TIMEOUT_SECONDS = 45.0
 MAX_CALLS_PER_ROUND = 6
@@ -69,6 +71,20 @@ TOOL_NAMES = (
 )
 
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+pick = lang_mod.pick
+
+QUEUE_LABELS_EN = {
+	"expenses": "Expenses",
+	"employee_advances": "Employee advances",
+	"item_requests": "Item requests",
+	"payment_receipts": "InstaPay receipts",
+	"custom_shipping": "Custom shipping",
+	"tasks_assigned": "Tasks for you",
+	"tasks_review": "Tasks to review",
+	"credit_collections": "Credit collections",
+	"branch_counts": "Branch counts",
+}
 
 QUEUE_LABELS_AR = {
 	"expenses": "مصروفات",
@@ -2359,9 +2375,67 @@ def run_tool(access: Access, name: str, args: Any) -> dict[str, Any]:
 		return {"error": f"{name} failed: {type(exc).__name__}"}
 
 
+def _summarize_call_en(name: str, args: dict[str, Any], result: dict[str, Any]) -> str:
+	item = result.get("item_name") or args.get("item_code")
+	span = f"{result.get('date_from')} → {result.get('date_to')}"
+	if name == "find_items":
+		return f"Looked up “{args.get('query')}”: {len(result.get('items') or [])} results"
+	if name == "get_recipe":
+		return (
+			f"Recipe {item} × {_fmt(result.get('for_qty'), 4)} ({_fmt(result.get('batches'), 3)} batches): "
+			f"{len(result.get('lines') or [])} ingredients"
+		)
+	if name == "get_stock":
+		return f"Stock of {item}: {_fmt(result.get('total'), 3)} {result.get('uom') or ''}".strip()
+	if name == "get_sales":
+		return f"Sales {span}: {_fmt(result.get('total_net_sales'))} EGP"
+	if name == "get_branch_cash":
+		return f"Branch cash: {_fmt(result.get('total'))} EGP"
+	if name == "get_supplier_balance":
+		return f"Owed to {result.get('supplier') or 'suppliers'}: {_fmt(result.get('owed', result.get('total_owed')))} EGP"
+	if name == "get_production":
+		return f"Production {span}: {len(result.get('produced') or [])} items"
+	if name == "get_item_price":
+		return f"Price of {item}: {_fmt(result.get('rate'))}"
+	if name == "get_top_items":
+		top = (result.get("items") or [{}])[0]
+		return f"Best sellers {span}: {top.get('item_name') or '-'} ({len(result.get('items') or [])} items)"
+	if name == "get_low_stock":
+		return f"Running out: {int(_num(result.get('flagged')))} items"
+	if name == "get_item_cost":
+		tail = " (rates missing)" if result.get("missing_rates") else ""
+		return f"Cost of {item}: {_fmt(result.get('unit_cost'))} EGP{tail}"
+	if name == "get_roster":
+		working = sum(int(_num(b.get("working_count"))) for b in result.get("branches") or [])
+		return f"Roster {result.get('date')}: {working} working"
+	if name == "get_courier_stats":
+		return f"Couriers {span}: {int(_num(result.get('total_delivered')))} deliveries"
+	if name == "get_customer_stats":
+		return (
+			f"Customers {span}: {int(_num(result.get('customers')))} "
+			f"({int(_num(result.get('new_customers')))} new)"
+		)
+	if name == "get_where_used":
+		return f"Used in {item}: {int(_num(result.get('total')))} products"
+	if name == "convert_units":
+		return (
+			f"Convert {_fmt(result.get('qty'), 4)} {result.get('from_uom') or ''} → "
+			f"{_fmt(result.get('result'), 4)} {result.get('to_uom') or ''}"
+		).strip()
+	if name == "get_tasks":
+		return f"Tasks: {int(_num(result.get('total')))} ({int(_num(result.get('overdue')))} overdue)"
+	if name == "get_task_detail":
+		return f"Task {result.get('title') or args.get('name')}: {result.get('status') or '-'}"
+	if name == "calculate":
+		return f"{result.get('expression')} = {result.get('result')}"
+	return name
+
+
 def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
-	"""One short Arabic line describing a tool call, for the 'how I worked it out' list."""
+	"""One short line describing a tool call (Arabic, or English in an English reply), for the 'how I worked it out' list."""
 	args = args if isinstance(args, dict) else {}
+	if lang_mod.is_en() and not result.get("error"):
+		return _summarize_call_en(name, args, result)
 	if result.get("error"):
 		return f"{name}: {result['error']}"
 	if name == "find_items":
@@ -2492,9 +2566,15 @@ def answer(
 	history: str | None = None,
 ) -> dict[str, Any]:
 	"""Read-only Q&A with tools; never writes. See the module docstring for the return keys."""
+	lang = lang_mod.normalize(lang) or lang_mod.resolve(question, None, user)
 	question = _digits(question).strip()[:MAX_QUESTION_CHARS]
+	with lang_mod.use(lang):
+		return _answer(user, question, lang, context_note, history)
+
+
+def _answer(user: str, question: str, lang: str, context_note: str | None, history: str | None) -> dict[str, Any]:
 	if not question:
-		return _empty("اكتب سؤالك.")
+		return _empty(pick("اكتب سؤالك.", "Type your question."))
 	with _as_user(user):
 		access = Access(user)
 		names = [n for n in TOOL_NAMES if access.allows(n)]
@@ -2507,15 +2587,15 @@ def answer(
 		key = settings.get("anthropic_api_key")
 		model = settings.get("draft_model") or DEFAULT_MODEL
 		if not key:
-			return _empty("خدمة الأسئلة مش متفعلة دلوقتي.", model)
+			return _empty(pick("خدمة الأسئلة مش متفعلة دلوقتي.", "The question service is not enabled right now."), model)
 		return _run_loop(key, model, access, names, question, lang, context_note, history)
 
 
 def _system_prompt(access: Access, names: list[str], lang: str) -> str:
 	today = str(frappe.utils.nowdate())
 	text = SYSTEM_PROMPT + f"\nToday is {today}. Tools you may use: {', '.join(names)}.\n"
-	if str(lang).lower().startswith("en"):
-		text += "Answer in English.\n"
+	if lang_mod.normalize(lang) == "en":
+		text += lang_mod.ASK_EN + "\n"
 	return text
 
 
@@ -2634,7 +2714,10 @@ def _finish(final_text: str, used: list[dict[str, str]], tokens: dict[str, int],
 	else:
 		answer_text, say, rows = _digits(final_text).strip(), "", []
 	if not answer_text:
-		answer_text = "مقدرتش أوصل لإجابة من البيانات المتاحة، جرب تسأل بشكل تاني."
+		answer_text = pick(
+			"مقدرتش أوصل لإجابة من البيانات المتاحة، جرب تسأل بشكل تاني.",
+			"I could not reach an answer from the available data, try asking it another way.",
+		)
 	return {
 		"answer": answer_text,
 		"say": say or _first_sentence(answer_text),
@@ -2656,15 +2739,23 @@ def _sales_section(access: Access, day: str, title: str) -> dict[str, Any] | Non
 		return None
 	data = _assistant_fn("sales_report")(day, day, scope)
 	rows = [
-		{"label": str(r.get("pos_profile") or "-"), "value": f"{_fmt(r.get('net'))} ج.م ({int(_num(r.get('orders')))} أوردر)"}
+		{"label": str(r.get("pos_profile") or "-"), "value": pick(
+			f"{_fmt(r.get('net'))} ج.م ({int(_num(r.get('orders')))} أوردر)",
+			f"{_fmt(r.get('net'))} EGP ({int(_num(r.get('orders')))} orders)",
+		)}
 		for r in sorted(data, key=lambda r: -_num(r.get("net")))
 	]
 	total = round(sum(_num(r.get("net")) for r in data), 2)
 	orders = sum(int(_num(r.get("orders"))) for r in data)
 	if not rows:
-		rows = [{"label": "مفيش مبيعات", "value": "0 ج.م"}]
+		rows = [{"label": pick("مفيش مبيعات", "No sales"), "value": pick("0 ج.م", "0 EGP")}]
 	if len(rows) > 1:
-		rows.append({"label": "الإجمالي", "value": f"{_fmt(total)} ج.م ({orders} أوردر)"})
+		rows.append(
+			{
+				"label": pick("الإجمالي", "Total"),
+				"value": pick(f"{_fmt(total)} ج.م ({orders} أوردر)", f"{_fmt(total)} EGP ({orders} orders)"),
+			}
+		)
 	return {"title": title, "rows": rows, "total": total, "orders": orders}
 
 
@@ -2675,14 +2766,21 @@ def _approvals_section() -> dict[str, Any] | None:
 	if not res.get("eligible"):
 		return None
 	rows = [
-		{"label": QUEUE_LABELS_AR.get(q["key"], q["key"]), "value": str(int(_num(q.get("count"))))}
+		{
+			"label": (QUEUE_LABELS_EN if lang_mod.is_en() else QUEUE_LABELS_AR).get(q["key"], q["key"]),
+			"value": str(int(_num(q.get("count")))),
+		}
 		for q in res.get("queues") or []
 		if int(_num(q.get("count"))) > 0
 	]
 	total = int(_num(res.get("total")))
 	if not rows:
-		return {"title": "موافقات مستنياك", "rows": [{"label": "مفيش حاجة مستنية", "value": "0"}], "total": 0}
-	return {"title": "موافقات مستنياك", "rows": rows, "total": total}
+		return {
+			"title": pick("موافقات مستنياك", "Approvals waiting for you"),
+			"rows": [{"label": pick("مفيش حاجة مستنية", "Nothing waiting"), "value": "0"}],
+			"total": 0,
+		}
+	return {"title": pick("موافقات مستنياك", "Approvals waiting for you"), "rows": rows, "total": total}
 
 
 def _due_months(today: str) -> list[str]:
@@ -2712,14 +2810,14 @@ def _due_section(today: str) -> dict[str, Any] | None:
 				(_num(r.get("remaining")), str(r.get("expense_name") or r.get("expense_account_label") or r.get("name") or "-") + tag)
 			)
 		for r in (board.get("payroll") or {}).get("rows") or []:
-			items.append((_num(r.get("remaining")), f"مرتب {r.get('employee_name') or r.get('employee') or ''}".strip() + tag))
+			items.append((_num(r.get("remaining")), f"{pick('مرتب', 'Salary')} {r.get('employee_name') or r.get('employee') or ''}".strip() + tag))
 	items = [i for i in items if i[0] > 0.5]
 	items.sort(key=lambda i: -i[0])
-	rows = [{"label": name, "value": f"{_fmt(amount)} ج.م"} for amount, name in items[:5]]
+	rows = [{"label": name, "value": f"{_fmt(amount)} {pick('ج.م', 'EGP')}"} for amount, name in items[:5]]
 	if not rows:
-		return {"title": "لسه مستحق الشهر ده", "rows": [], "total": 0, "count": 0}
+		return {"title": pick("لسه مستحق الشهر ده", "Still due this month"), "rows": [], "total": 0, "count": 0}
 	return {
-		"title": "لسه مستحق الشهر ده",
+		"title": pick("لسه مستحق الشهر ده", "Still due this month"),
 		"rows": rows,
 		"total": round(sum(a for a, _ in items), 2),
 		"count": len(items),
@@ -2748,11 +2846,16 @@ def _shortage_section() -> dict[str, Any] | None:
 	rows = [
 		{
 			"label": str(i.get("item_name") or i.get("item_code")),
-			"value": f"{_fmt(i.get('on_hand'), 1)} {i.get('stock_uom') or ''} — {_fmt(i.get('days_of_cover'), 1)} يوم".strip(),
+			"value": f"{_fmt(i.get('on_hand'), 1)} {i.get('stock_uom') or ''} — {_fmt(i.get('days_of_cover'), 1)} {pick('يوم', 'days')}".strip(),
 		}
 		for i in critical[:5]
 	]
-	return {"title": "نواقص إنتاج", "rows": rows, "total": len(critical), "count": len(critical)}
+	return {
+		"title": pick("نواقص إنتاج", "Production shortages"),
+		"rows": rows,
+		"total": len(critical),
+		"count": len(critical),
+	}
 
 
 def _low_stock_section(access: Access) -> dict[str, Any] | None:
@@ -2767,14 +2870,19 @@ def _low_stock_section(access: Access) -> dict[str, Any] | None:
 		{
 			"label": str(i.get("item_name") or i.get("item_code")),
 			"value": (
-				f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — {_fmt(i.get('cover_days'), 1)} يوم".strip()
+				f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — {_fmt(i.get('cover_days'), 1)} {pick('يوم', 'days')}".strip()
 				if i.get("cover_days") is not None
-				else f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — تحت حد الطلب".strip()
+				else f"{_fmt(i.get('qty'), 2)} {i.get('uom') or ''} — {pick('تحت حد الطلب', 'below the reorder level')}".strip()
 			),
 		}
 		for i in items
 	]
-	return {"title": "قرب يخلص", "rows": rows, "total": int(_num(res.get("flagged"))), "count": int(_num(res.get("flagged")))}
+	return {
+		"title": pick("قرب يخلص", "Running out"),
+		"rows": rows,
+		"total": int(_num(res.get("flagged"))),
+		"count": int(_num(res.get("flagged"))),
+	}
 
 
 def _cash_section() -> dict[str, Any] | None:
@@ -2783,16 +2891,27 @@ def _cash_section() -> dict[str, Any] | None:
 	if not branches:
 		return None
 	rows = [
-		{"label": str(b.get("title") or b.get("name")), "value": f"{_fmt(b.get('balance'))} ج.م"} for b in branches
+		{"label": str(b.get("title") or b.get("name")), "value": f"{_fmt(b.get('balance'))} {pick('ج.م', 'EGP')}"}
+		for b in branches
 	]
 	total = round(sum(_num(b.get("balance")) for b in branches), 2)
 	if len(rows) > 1:
-		rows.append({"label": "الإجمالي", "value": f"{_fmt(total)} ج.م"})
-	return {"title": "كاش الفروع", "rows": rows, "total": total}
+		rows.append({"label": pick("الإجمالي", "Total"), "value": f"{_fmt(total)} {pick('ج.م', 'EGP')}"})
+	return {"title": pick("كاش الفروع", "Branch cash"), "rows": rows, "total": total}
 
 
-def briefing(user: str, *, date: str | None = None) -> dict[str, Any]:
-	"""Deterministic morning briefing: no model, each section only when the user may see it."""
+def briefing(user: str, *, date: str | None = None, lang: str | None = None) -> dict[str, Any]:
+	"""Deterministic morning briefing: no model, each section only when the user may see it.
+
+	``lang`` (``en`` / ``ar``; none = the user's profile language, else Arabic) is the language of every title,
+	row and the spoken line; the result carries it.
+	"""
+	language = lang_mod.resolve(None, lang, user)
+	with lang_mod.use(language):
+		return {**_briefing(user, date), "lang": language}
+
+
+def _briefing(user: str, date: str | None) -> dict[str, Any]:
 	started = _now()
 	with _as_user(user):
 		access = Access(user)
@@ -2830,8 +2949,16 @@ def briefing(user: str, *, date: str | None = None) -> dict[str, Any]:
 				tools.append({"name": name, "summary": f"{section['title']}: {len(section['rows'])}"})
 			return section
 
-		sales_y = guarded("sales_yesterday", access.sales, lambda: _sales_section(access, yesterday, "مبيعات امبارح"))
-		sales_t = guarded("sales_today", access.sales, lambda: _sales_section(access, today, "مبيعات النهاردة لحد دلوقتي"))
+		sales_y = guarded(
+			"sales_yesterday",
+			access.sales,
+			lambda: _sales_section(access, yesterday, pick("مبيعات امبارح", "Yesterday's sales")),
+		)
+		sales_t = guarded(
+			"sales_today",
+			access.sales,
+			lambda: _sales_section(access, today, pick("مبيعات النهاردة لحد دلوقتي", "Today's sales so far")),
+		)
 		approvals_s = guarded("approvals", True, _approvals_section)
 		due_s = guarded("monthly_due", access.monthly, lambda: _due_section(today))
 		short_s = guarded("production_shortages", access.production, _shortage_section)
@@ -2850,49 +2977,83 @@ def briefing(user: str, *, date: str | None = None) -> dict[str, Any]:
 
 
 def _briefing_result(sections: list[dict[str, Any]], tools: list[dict[str, str]], facts: dict[str, Any]) -> dict[str, Any]:
+	en = lang_mod.is_en()
+	egp = "EGP" if en else "ج.م"
 	lines: list[str] = []
 	rows: list[dict[str, str]] = []
 	say_parts: list[str] = []
 	y = facts.get("sales_y")
 	if y:
-		lines.append(f"مبيعات امبارح: {_fmt(y['total'])} ج.م ({y['orders']} أوردر)")
-		rows.append({"label": "مبيعات امبارح", "value": f"{_fmt(y['total'])} ج.م"})
-		say_parts.append(f"مبيعات امبارح كانت {_fmt(y['total'])} جنيه في {y['orders']} أوردر")
+		lines.append(
+			pick(
+				f"مبيعات امبارح: {_fmt(y['total'])} ج.م ({y['orders']} أوردر)",
+				f"Yesterday's sales: {_fmt(y['total'])} EGP ({y['orders']} orders)",
+			)
+		)
+		rows.append({"label": pick("مبيعات امبارح", "Yesterday's sales"), "value": f"{_fmt(y['total'])} {egp}"})
+		say_parts.append(
+			pick(
+				f"مبيعات امبارح كانت {_fmt(y['total'])} جنيه في {y['orders']} أوردر",
+				f"yesterday's sales were {_fmt(y['total'])} pounds in {y['orders']} orders",
+			)
+		)
 	t = facts.get("sales_t")
 	if t and (t["total"] or t["orders"]):
-		lines.append(f"النهاردة لحد دلوقتي: {_fmt(t['total'])} ج.م ({t['orders']} أوردر)")
-		rows.append({"label": "مبيعات النهاردة", "value": f"{_fmt(t['total'])} ج.م"})
+		lines.append(
+			pick(
+				f"النهاردة لحد دلوقتي: {_fmt(t['total'])} ج.م ({t['orders']} أوردر)",
+				f"Today so far: {_fmt(t['total'])} EGP ({t['orders']} orders)",
+			)
+		)
+		rows.append({"label": pick("مبيعات النهاردة", "Today's sales"), "value": f"{_fmt(t['total'])} {egp}"})
 	a = facts.get("approvals")
 	if a:
 		if a["total"]:
-			lines.append(f"موافقات مستنياك: {a['total']}")
-			say_parts.append(f"عندك {a['total']} موافقة مستنياك")
+			lines.append(pick(f"موافقات مستنياك: {a['total']}", f"Approvals waiting for you: {a['total']}"))
+			say_parts.append(
+				pick(f"عندك {a['total']} موافقة مستنياك", f"you have {a['total']} approvals waiting")
+			)
 		else:
-			lines.append("مفيش موافقات مستنياك")
-		rows.append({"label": "موافقات مستنية", "value": str(a["total"])})
+			lines.append(pick("مفيش موافقات مستنياك", "No approvals waiting for you"))
+		rows.append({"label": pick("موافقات مستنية", "Approvals waiting"), "value": str(a["total"])})
 	d = facts.get("due")
 	if d and d.get("count"):
-		lines.append(f"لسه مستحق الشهر ده: {_fmt(d['total'])} ج.م ({d['count']} بند)")
-		rows.append({"label": "مستحق الشهر", "value": f"{_fmt(d['total'])} ج.م"})
-		say_parts.append(f"لسه مستحق الشهر ده {_fmt(d['total'])} جنيه")
+		lines.append(
+			pick(
+				f"لسه مستحق الشهر ده: {_fmt(d['total'])} ج.م ({d['count']} بند)",
+				f"Still due this month: {_fmt(d['total'])} EGP ({d['count']} items)",
+			)
+		)
+		rows.append({"label": pick("مستحق الشهر", "Due this month"), "value": f"{_fmt(d['total'])} {egp}"})
+		say_parts.append(
+			pick(
+				f"لسه مستحق الشهر ده {_fmt(d['total'])} جنيه",
+				f"{_fmt(d['total'])} pounds are still due this month",
+			)
+		)
 	s = facts.get("short")
 	if s and s.get("count"):
-		lines.append(f"نواقص إنتاج حرجة: {s['count']} صنف")
-		rows.append({"label": "نواقص إنتاج", "value": str(s["count"])})
-		say_parts.append(f"فيه {s['count']} صنف ناقص في الإنتاج")
+		lines.append(pick(f"نواقص إنتاج حرجة: {s['count']} صنف", f"Critical production shortages: {s['count']} items"))
+		rows.append({"label": pick("نواقص إنتاج", "Production shortages"), "value": str(s["count"])})
+		say_parts.append(
+			pick(f"فيه {s['count']} صنف ناقص في الإنتاج", f"{s['count']} items are short for production")
+		)
 	low = facts.get("low")
 	if low and low.get("count"):
-		lines.append(f"قرب يخلص: {low['count']} صنف")
-		rows.append({"label": "قرب يخلص", "value": str(low["count"])})
-		say_parts.append(f"فيه {low['count']} صنف قرب يخلص")
+		lines.append(pick(f"قرب يخلص: {low['count']} صنف", f"Running out: {low['count']} items"))
+		rows.append({"label": pick("قرب يخلص", "Running out"), "value": str(low["count"])})
+		say_parts.append(pick(f"فيه {low['count']} صنف قرب يخلص", f"{low['count']} items are running out"))
 	c = facts.get("cash")
 	if c:
-		lines.append(f"كاش الفروع: {_fmt(c['total'])} ج.م")
-		rows.append({"label": "كاش الفروع", "value": f"{_fmt(c['total'])} ج.م"})
+		lines.append(pick(f"كاش الفروع: {_fmt(c['total'])} ج.م", f"Branch cash: {_fmt(c['total'])} EGP"))
+		rows.append({"label": pick("كاش الفروع", "Branch cash"), "value": f"{_fmt(c['total'])} {egp}"})
 	if not sections:
-		text = "مفيش ملخص متاح لحسابك النهاردة."
+		text = pick("مفيش ملخص متاح لحسابك النهاردة.", "There is no summary available for your account today.")
 		return {**_empty(text), "tools": tools, "sections": []}
-	say = ("صباح الخير. " + "، ".join(say_parts[:4]) + ".") if say_parts else "صباح الخير. مفيش حاجة مستعجلة النهاردة."
+	if en:
+		say = ("Good morning. " + _en_join(say_parts[:4]) + ".") if say_parts else "Good morning. Nothing urgent today."
+	else:
+		say = ("صباح الخير. " + "، ".join(say_parts[:4]) + ".") if say_parts else "صباح الخير. مفيش حاجة مستعجلة النهاردة."
 	return {
 		"answer": "\n".join(lines),
 		"say": say,
@@ -2903,3 +3064,9 @@ def _briefing_result(sections: list[dict[str, Any]], tools: list[dict[str, str]]
 		"model": "",
 		"sections": sections,
 	}
+
+
+def _en_join(parts: list[str]) -> str:
+	"""``a, b and c`` with the first letter of the sentence upper-cased."""
+	text = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1] if parts else ""
+	return text[:1].upper() + text[1:]

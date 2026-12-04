@@ -19,6 +19,8 @@ from typing import Any
 import frappe
 from frappe import _
 
+from jarz_pos.services import assistant_lang as lang_mod
+
 STATUSES = ("To Do", "In Progress", "In Review", "Done")
 PRIORITIES = ("Normal", "High", "Urgent")
 MAX_OPEN_TASKS = 40
@@ -367,9 +369,9 @@ def current_status(name: str, fallback: Any) -> Any:
 
 def default_ask_back(draft: dict[str, Any]) -> str | None:
 	if not (draft.get("task") or {}).get("name"):
-		return "أنهي تاسك؟"
+		return lang_mod.pick("أنهي تاسك؟", "Which task?")
 	if (draft.get("ops") or {}).get("reason_needed"):
-		return "إيه السبب؟"
+		return lang_mod.pick("إيه السبب؟", "What is the reason?")
 	return None
 
 

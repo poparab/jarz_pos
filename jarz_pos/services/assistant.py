@@ -24,10 +24,12 @@ from typing import Any
 import frappe
 from frappe import _
 
+from jarz_pos.services import assistant_lang as lang_mod
 from jarz_pos.services import assistant_shortage as shortage
 from jarz_pos.services import assistant_tasks as tasks_mod
 from jarz_pos.services import assistant_units as units
 
+pick = lang_mod.pick
 REQUEST ="Jarz Assistant Request"
 ALIAS = "Jarz Assistant Alias"
 
@@ -95,8 +97,10 @@ _MARKS = re.compile("[ً-ٰٟـ]")  # Arabic diacritics and tatweel
 _SPACES = re.compile(r"\s+")
 
 STAFF_INSTRUCTION = (
-	"This is a short voice note from a staff member of an Egyptian dessert company, in Egyptian Arabic, "
-	"about purchases from suppliers, expenses, production batches, stock counts, purchase requests (things "
+	"This is a short voice note from a staff member of an Egyptian dessert company. The speaker may use "
+	"Egyptian Arabic, English, or a mix of both in one sentence. Write exactly what was said, each word in the "
+	"script it was said in (Arabic words in Arabic script, English words in Latin letters); never translate. "
+	"It is about purchases from suppliers, expenses, production batches, stock counts, purchase requests (things "
 	"we need to buy), payments to suppliers, sending stock to branches, a question about stock or sales, "
 	"rent or salary payments, visits to B2B customers, tasks, order notes, label orders, shift changes, "
 	"approving or rejecting requests, taking back something done, a courier's delivery, phone orders for "
@@ -431,7 +435,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 
 SYSTEM_PROMPT = """\
 You are the Jarz Staff Assistant. Jarz is an Egyptian dessert maker (dessert jars, cakes, tiramisu) with \
-branches, a factory and suppliers. Staff talk to you in Egyptian Arabic (a voice note transcript or typed \
+branches, a factory and suppliers. Staff talk to you in Egyptian Arabic or English (a voice note transcript or typed \
 text) or send a photo of an Egyptian supplier invoice (often handwritten, Arabic-Indic numerals ٠-٩, prices \
 in EGP). You turn the input into drafts that the user reviews and confirms. You never post anything.
 
@@ -633,6 +637,11 @@ one; when it has none write the word as said in `uom`.
 ناقصة حطيها", "ظبط الناقص", "كملها", "add what's missing") or when the user answers yes to «أظبط الناقص؟»; \
 otherwise false. The server finds what is short and fixes it; never list the missing items yourself.
 31. Follow-ups: "تابع مع X على Y يوم الأحد" / "follow up with X on Y on Sunday" where Y is a task in OPEN TASKS = ONE task_update (body = «متابعة: ...», date = that day). When Y is not in OPEN TASKS it is a NEW `task` for X with that due date. "فكرني أتابع مع X" / "remind me to follow up with X" is a task for the speaker (ref ""). Never invent a task name: copy `ref` from OPEN TASKS or leave it "" and put the words in ref_text.
+32. Language: the person may write or speak English or Egyptian Arabic. Item names in the catalog are mostly \
+English: match an English phrase ("40 medium mango", "2 batches of sponge", "half a batch", "a dozen") to the \
+catalog exactly as an Arabic one. English amounts: half 0.5, a quarter 0.25, one and a half 1.5, a dozen is a \
+UNIT (qty 1, uom dozen).
+33. One task for a person: when the note lists several things and says they are ONE task for someone ("اعمل دول تاسك واحدة لكريم" / "make this one task for Kareem"), return ONE `task` action: `ref` / `ref_text` = THAT person (never the speaker), one subtask line per listed thing, and a `title` that SUMMARISES the list ("تجهيزات تصوير ريلز المانجو" / "Mango reel shoot prep"), never a copy of the first item. The subtasks belong to the same person.
 """
 
 DEFAULT_CAPABILITIES_AR = {
@@ -659,6 +668,32 @@ DEFAULT_CAPABILITIES_AR = {
 	"delivery": "تسجيل تسليم أوردر وتحصيل المبلغ",
 	"sales_order": "تسجيل أوردر تليفون لعميل",
 	"cash_transfer": "تحويل فلوس بين حسابات الكاش والبنك",
+}
+
+DEFAULT_CAPABILITIES_EN = {
+	"purchase_invoice": "recording a supplier purchase invoice",
+	"expense": "recording an expense",
+	"production": "recording production by kilo or by batch",
+	"inventory_count": "recording a stock count",
+	"purchase_request": "requesting items to buy",
+	"supplier_payment": "recording a payment to a supplier",
+	"stock_transfer": "sending stock to a branch",
+	"stock_question": "checking an item's stock",
+	"monthly_payment": "paying rent or a salary for a month",
+	"journey_note": "logging a visit or a note on a B2B customer",
+	"new_lead": "adding a new B2B lead",
+	"task": "creating a task or a reminder",
+	"task_update": "following up or changing an existing task",
+	"order_note": "writing a note on an order",
+	"label_order": "ordering labels for a customer",
+	"roster_change": "changing a shift or a day off",
+	"business_question": "checking sales, cash balance or what we owe suppliers",
+	"ask": "answering any question: recipes, ingredient quantities, prices and calculations",
+	"approval": "approving or rejecting expenses, receipts, transfers and purchase requests",
+	"undo": "taking back the last thing you confirmed",
+	"delivery": "recording an order delivery and collecting the money",
+	"sales_order": "taking a phone order for a customer",
+	"cash_transfer": "moving money between cash and bank accounts",
 }
 
 
@@ -816,6 +851,8 @@ _UOM_AR = {
 def _uom_ar(uom: Any) -> str:
 	"""A UOM name in speech: ``Kg`` -> كيلو (others unchanged)."""
 	name = _text(uom) or ""
+	if lang_mod.is_en():
+		return name
 	key = units.canonical_unit(name) or units.canonical_unit(name.split(" ", 1)[0])
 	return _UOM_AR.get(name.casefold()) or _UOM_AR.get(key or "") or name
 
@@ -905,6 +942,9 @@ def _unit_line(
 			f"Line {n}: '{source or spoken or ''}' - unit '{spoken}' is not set up for {name}; "
 			f"how many {stock} in one?"
 		)
+		if lang_mod.is_en():
+			out["ask_unit"] = f"How many {stock} are in one {spoken}?"
+			return out
 		article = spoken if spoken.startswith("ال") else f"ال{spoken}" if re.search("[؀-ۿ]", spoken) else spoken
 		out["ask_unit"] = f"{article} فيها كام {_uom_ar(stock)}؟"
 		return out
@@ -971,7 +1011,8 @@ def _guess_phrases(draft: dict[str, Any] | None) -> list[str]:
 	for ln in (draft or {}).get("lines") or []:
 		if isinstance(ln, dict) and ln.get("entered_uom") and ln.get("entered_qty"):
 			out.append(
-				f"حسبت {_fmt_qty(ln['entered_qty'])} {_uom_ar(ln['entered_uom'])} = "
+				pick("حسبت", "I took")
+				+ f" {_fmt_qty(ln['entered_qty'])} {_uom_ar(ln['entered_uom'])} = "
 				f"{_fmt_qty(ln.get('stock_qty'))} {_uom_ar(ln.get('stock_uom'))}"
 			)
 	return out
@@ -981,21 +1022,23 @@ def stock_answer_text(rows: list[dict[str, Any]], missing: list[str] | None = No
 	"""A short Arabic sentence built from stock rows (never from the model)."""
 	missing = missing or []
 	if not rows:
-		return "مفيش رصيد مسجل للأصناف المطلوبة." if not missing else "مش لاقي الأصناف دي في المخزن."
+		if not missing:
+			return pick("مفيش رصيد مسجل للأصناف المطلوبة.", "There is no recorded stock for the requested items.")
+		return pick("مش لاقي الأصناف دي في المخزن.", "I could not find those items in stock.")
 	by_item: dict[str, list[dict[str, Any]]] = {}
 	for row in rows:
 		by_item.setdefault(row.get("item_code") or "", []).append(row)
 	parts = []
 	for code, group in by_item.items():
 		name = group[0].get("item_name") or code
-		where = "، ".join(
-			f"{_fmt_qty(r.get('qty'))} {r.get('uom') or ''} في {r.get('warehouse')}".replace("  ", " ")
+		where = pick("، ", ", ").join(
+			f"{_fmt_qty(r.get('qty'))} {r.get('uom') or ''} {pick('في', 'in')} {r.get('warehouse')}".replace("  ", " ")
 			for r in group
 		)
 		parts.append(f"{name}: {where}")
-	text = "الرصيد الحالي — " + " | ".join(parts)
+	text = pick("الرصيد الحالي — ", "Current stock — ") + " | ".join(parts)
 	if missing:
-		text += " — مش لاقي: " + "، ".join(missing)
+		text += pick(" — مش لاقي: ", " — not found: ") + pick("، ", ", ").join(missing)
 	return text
 
 
@@ -1005,10 +1048,13 @@ def _fmt_qty(value: Any) -> str:
 
 
 def capabilities_answer(kinds: dict[str, bool]) -> str:
-	"""Arabic sentence listing what this user can ask the assistant to do."""
-	can = [text for key, text in DEFAULT_CAPABILITIES_AR.items() if kinds.get(key)]
+	"""Sentence (Arabic, or English when the reply language is English) listing what this user can ask for."""
+	en = lang_mod.is_en()
+	can = [text for key, text in (DEFAULT_CAPABILITIES_EN if en else DEFAULT_CAPABILITIES_AR).items() if kinds.get(key)]
 	if not can:
-		return "المساعد مش متاح لحسابك."
+		return pick("المساعد مش متاح لحسابك.", "The assistant is not available for your account.")
+	if en:
+		return "I can help you with: " + ", ".join(can) + "."
 	return "أقدر أساعدك في: " + "، ".join(can) + "."
 
 
@@ -1243,6 +1289,7 @@ def user_prompt_text(
 	has_image: bool,
 	revision: dict[str, Any] | None = None,
 	history: str | None = None,
+	lang: str | None = None,
 ) -> str:
 	"""The user turn text: the typed words and/or the transcript, fenced as data.
 
@@ -1257,6 +1304,8 @@ def user_prompt_text(
 		parts.append(revision_text(revision))
 	if kind:
 		parts.append(f"Forced kind: {kind}")
+	if lang_mod.normalize(lang) == "en":
+		parts.append(lang_mod.PROMPT_EN)
 	if photos == 1:
 		parts.append("A photo is attached (read it fully).")
 	elif photos > 1:
@@ -1284,7 +1333,9 @@ def postprocess_all(
 ) -> list[dict[str, Any]]:
 	"""One validated result per action in the model output (at most ``MAX_ACTIONS``, never empty)."""
 	items = action_items(raw) or [{"kind": "unsupported"}]
-	outs = [_postprocess_one(item, ctx, forced_kind) for item in items[:MAX_ACTIONS]]
+	lang = lang_mod.normalize(ctx.get("lang")) or lang_mod.current()
+	with lang_mod.use(lang):
+		outs = [{**_postprocess_one(item, ctx, forced_kind), "lang": lang} for item in items[:MAX_ACTIONS]]
 	if len(items) > MAX_ACTIONS:
 		outs[0]["warnings"].append(
 			f"Only the first {MAX_ACTIONS} actions were kept; {len(items) - MAX_ACTIONS} more were dropped"
@@ -1379,7 +1430,9 @@ def _postprocess_one(
 			(ln["ask_unit"] for ln in out["draft"].get("lines") or [] if isinstance(ln, dict) and ln.get("ask_unit")),
 			None,
 		)
-		if kind == "inventory_count" and out["draft"].get("warehouse") and "فرع" in (ask_back or ""):
+		if kind == "inventory_count" and out["draft"].get("warehouse") and re.search(
+			"فرع|branch", ask_back or "", re.IGNORECASE
+		):
 			ask_back = None  # the place was found (a factory store counts too): the model's "which branch?" is stale
 		out["ask_back"] = unit_ask or ask_back or default_ask_back(kind, out["draft"])
 		if (
@@ -1388,12 +1441,15 @@ def _postprocess_one(
 			and not out["draft"].get("pos_profile")
 			and "Pick the branch" in warnings
 		):
-			out["ask_back"] = "أي فرع؟"
+			out["ask_back"] = pick("أي فرع؟", "Which branch?")
 		fix = out["draft"].get("shortage_fix") if kind == "production" else None
 		if fix and not fix.get("enabled") and not out["ask_back"]:
-			names = "، ".join(str(i.get("item_name")) for i in fix["items"][:3])
-			out["ask_back"] = "أظبط الناقص؟"
-			out["say"] = f"فيه ناقص في {names} ومش هينفع أسجل من غيره. أظبط الناقص؟"
+			names = pick("، ", ", ").join(str(i.get("item_name")) for i in fix["items"][:3])
+			out["ask_back"] = pick("أظبط الناقص؟", "Shall I fix what is short?")
+			out["say"] = pick(
+				f"فيه ناقص في {names} ومش هينفع أسجل من غيره. أظبط الناقص؟",
+				f"{names} is short and I cannot record this without fixing it. Shall I fix what is short?",
+			)
 		elif out["ask_back"]:
 			out["say"] = out["ask_back"]
 		else:
@@ -1405,6 +1461,16 @@ def _postprocess_one(
 
 
 NEEDS_REVIEW_AR = "فيه حاجات محتاجة تراجعها قبل التأكيد"
+NEEDS_REVIEW_EN = "there are things to review before confirming"
+_SEPARATORS_EN = " ,;:-—"
+#: English: the last sentence when it is a question about confirming / saving / posting
+_CONFIRM_TAIL_EN = re.compile(
+	r"(?:^|(?<=[,;:\-—!])|(?<=[^\d]\.))\s*((?:\d\.\d|[^,;:\-—.!?])*"
+	r"\b(?:confirm|save|record|post|submit|register|log|send|go ahead|proceed|ok|okay|correct|right|shall i|should i"
+	r"|want me to|do you want)\b"
+	r"[^?]*\?)\s*$",
+	re.IGNORECASE,
+)
 _SEPARATORS = " ،,؛;:-—"
 #: the closing "shall I confirm it?" clause of a spoken sentence
 _CONFIRM_TAIL = re.compile(
@@ -1426,17 +1492,18 @@ def honest_say(say: Any, warnings: list[str], draft: dict[str, Any] | None) -> s
 	lines = [ln for ln in (draft or {}).get("lines") or [] if isinstance(ln, dict)]
 	blocking = bool(warnings) or any(ln.get("confidence") == "low" for ln in lines)
 	phrases = _guess_phrases(draft)
-	tail = _CONFIRM_TAIL.search(text)
+	en = lang_mod.is_en()
+	tail = (_CONFIRM_TAIL_EN if en else _CONFIRM_TAIL).search(text)
 	if not tail and not phrases:
 		return text
 	head = text[: tail.start(1)] if tail else text
-	head = head.rstrip(_SEPARATORS)
+	head = head.rstrip(_SEPARATORS_EN if en else _SEPARATORS)
 	parts = [head, *phrases]
 	if tail and blocking:
-		parts.append(NEEDS_REVIEW_AR)
+		parts.append(NEEDS_REVIEW_EN if en else NEEDS_REVIEW_AR)
 	elif tail:
 		parts.append(tail.group(1).strip())
-	return "، ".join(x for x in parts if x)
+	return (", " if en else "، ").join(x for x in parts if x)
 
 
 def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
@@ -1624,7 +1691,10 @@ def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -
 						warnings.append(f"Line {n}: No batch size in the recipe for {name}")
 					unit = _unit_line(n, code, info, {}, 0.0, [], source)
 					unit["low"] = True
-					unit["ask_unit"] = f"الضربة بتطلع كام {_uom_ar(info.get('stock_uom'))}؟"
+					unit["ask_unit"] = pick(
+						f"الضربة بتطلع كام {_uom_ar(info.get('stock_uom'))}؟",
+						f"How many {info.get('stock_uom')} does one batch make?",
+					)
 			else:
 				unit = _unit_line(n, code, info, ln, 0.0, [], source)
 				warnings.append(f"Line {n}: quantity is missing")
@@ -2286,6 +2356,9 @@ def _task(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict
 			warnings.append("Pick who the task is for")
 	priority = _pick_option(sec.get("priority"), list(PRIORITIES)) or "Normal"
 	branch = resolve_branch(sec.get("branch"), ctx, warnings, only=False) if _text(sec.get("branch")) else None
+	subtasks = tasks_mod.create_subtasks(
+		[ln for ln in sec.get("lines") or [] if isinstance(ln, dict)], ctx, warnings
+	)
 	return {
 		"title": title,
 		"description": str(sec.get("description") or "").strip() or None,
@@ -2295,7 +2368,7 @@ def _task(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict
 		"due_date": _upcoming(sec.get("due_date"), ctx, warnings, "due date"),
 		"priority": priority,
 		"branch": branch,
-		"subtasks": tasks_mod.create_subtasks([ln for ln in sec.get("lines") or [] if isinstance(ln, dict)], ctx, warnings),
+		"subtasks": subtasks,
 	}
 
 
@@ -2454,8 +2527,18 @@ def _weekly_preview(draft: dict[str, Any], ctx: dict[str, Any], warnings: list[s
 		"dates": list(res.get("dates") or [])[:8],
 		"kept_count": int(res.get("kept_count") or 0),
 		"text": (
-			f"هيتكرر كل أسبوع من {res.get('start')}: {count} يوم دلوقتي، وبعدها في جدول الشيفتات."
-			+ (f" {int(res.get('kept_count') or 0)} يوم معدّل يدوي هيفضل زي ما هو." if res.get("kept_count") else "")
+			pick(
+				f"هيتكرر كل أسبوع من {res.get('start')}: {count} يوم دلوقتي، وبعدها في جدول الشيفتات.",
+				f"Repeats every week from {res.get('start')}: {count} days now, then in the shift roster.",
+			)
+			+ (
+				pick(
+					f" {int(res.get('kept_count') or 0)} يوم معدّل يدوي هيفضل زي ما هو.",
+					f" {int(res.get('kept_count') or 0)} manually edited days stay as they are.",
+				)
+				if res.get("kept_count")
+				else ""
+			)
 		),
 	}
 
@@ -2463,7 +2546,11 @@ def _weekly_preview(draft: dict[str, Any], ctx: dict[str, Any], warnings: list[s
 # ── Version 3: ask, approval, undo, delivery, sales_order ─────────────────
 
 
-def _ask_failed(text: str = "مقدرتش أجاوب على السؤال ده دلوقتي، جرب تاني بعد شوية.") -> dict[str, Any]:
+def _ask_failed(text: str | None = None) -> dict[str, Any]:
+	text = text or pick(
+		"مقدرتش أجاوب على السؤال ده دلوقتي، جرب تاني بعد شوية.",
+		"I could not answer that question right now, please try again in a moment.",
+	)
 	return {"answer": text, "say": text, "rows": [], "tools": [], "tokens": (0, 0)}
 
 
@@ -2471,19 +2558,19 @@ def _ask(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[
 	"""Read-only Q&A through ``assistant_ask.answer`` (its tools re-check every gate); never writes."""
 	question = _text(sec.get("question")) or _text(ctx.get("input_text"))
 	if not question:
-		return _ask_failed("اكتب أو قول السؤال بالتفصيل.")
+		return _ask_failed(pick("اكتب أو قول السؤال بالتفصيل.", "Type or say the question in detail."))
 	fn = ctx.get("ask")
 	if not fn:
 		return _ask_failed()
 	try:
 		res = fn(question) or {}
 	except frappe.PermissionError:
-		return _ask_failed("السؤال ده مش متاح لحسابك.")
+		return _ask_failed(pick("السؤال ده مش متاح لحسابك.", "That question is not available for your account."))
 	except Exception as exc:
 		# One failing question must not fail a whole multi-action note.
 		frappe.log_error(title="assistant: ask failed", message=f"{type(exc).__name__}: {exc}"[:500])
 		return _ask_failed()
-	answer = _text(res.get("answer")) or "معنديش إجابة على السؤال ده."
+	answer = _text(res.get("answer")) or pick("معنديش إجابة على السؤال ده.", "I have no answer to that question.")
 	rows = [
 		{"label": str(r.get("label") or ""), "value": str(r.get("value") if r.get("value") is not None else "")}
 		for r in res.get("rows") or []
@@ -2598,6 +2685,23 @@ UNDO_FILLER = frozenset(
 	{"فاتوره", "فاتورة", "اوردر", "الاوردر", "اخر", "اخيره", "الاخيره", "اللي", "لسه", "عاملها", "عاملها", "invoice", "order"}
 )
 UNDO_DEFAULT_EXPLAIN = "مينفعش ألغي ده من المساعد، افتح التطبيق وعدّله من شاشته."
+UNDO_EXPLAIN_EN = {
+	"production": "Recorded production cannot be undone from the assistant. If it is wrong, make an adjustment from the manufacturing screen.",
+	"inventory_count": "A recorded count cannot be undone from the assistant. Make a new count from the count screen.",
+	"supplier_payment": "A recorded supplier payment cannot be undone from the assistant. Review it on the purchases screen.",
+	"order_note": "An order note cannot be removed from the assistant. Open the order in the app.",
+	"new_lead": "A lead that was added cannot be deleted from the assistant. Mark it not suitable from the customers screen.",
+	"approval": "An approval or rejection cannot be taken back from the assistant.",
+	"delivery": "An order delivery cannot be undone from the assistant. Talk to the manager.",
+	"cash_transfer": "A recorded money transfer cannot be undone from the assistant. Cancel its Journal Entry from Desk.",
+}
+UNDO_DEFAULT_EXPLAIN_EN = "I cannot undo that from the assistant, open the app and edit it from its own screen."
+
+
+def _undo_explain(kind: Any) -> str:
+	if lang_mod.is_en():
+		return UNDO_EXPLAIN_EN.get(kind, UNDO_DEFAULT_EXPLAIN_EN)
+	return UNDO_EXPLAIN.get(kind, UNDO_DEFAULT_EXPLAIN)
 
 
 def undoable_entry(entry: dict[str, Any]) -> bool:
@@ -2612,7 +2716,7 @@ def _undo(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> tupl
 	"""``(draft, None)`` for the request to take back, or ``(None, explanation)`` when it cannot be."""
 	recent = ctx.get("recent_confirmed") or []
 	if not recent:
-		return None, "مفيش حاجة اتأكدت من المساعد عشان ألغيها."
+		return None, pick("مفيش حاجة اتأكدت من المساعد عشان ألغيها.", "Nothing was confirmed through the assistant that I could undo.")
 	ref, said = _text(sec.get("ref")), _text(to_western_digits(sec.get("ref_text")))
 	entry = None
 	if ref:
@@ -2635,11 +2739,11 @@ def _undo(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> tupl
 		# "the last thing": the newest request that is still standing, even when it cannot be undone.
 		entry = next((e for e in recent if not e.get("undone_by")), None)
 	if entry is None:
-		return None, "مش لاقي الحاجة دي في آخر اللي أكدته من المساعد."
+		return None, pick("مش لاقي الحاجة دي في آخر اللي أكدته من المساعد.", "I cannot find that among what you last confirmed through the assistant.")
 	if entry.get("undone_by"):
-		return None, "ده اتلغى قبل كده."
+		return None, pick("ده اتلغى قبل كده.", "That was already undone.")
 	if not undoable_entry(entry):
-		return None, UNDO_EXPLAIN.get(entry.get("kind"), UNDO_DEFAULT_EXPLAIN)
+		return None, _undo_explain(entry.get("kind"))
 	plan = (ctx.get("undo_plan") or undo_plan)(entry)
 	if plan.get("error"):
 		return None, str(plan["error"])
@@ -2907,57 +3011,57 @@ def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 	if kind in ("production", "purchase_request", "stock_transfer", "inventory_count"):
 		qty_key = "counted_qty" if kind == "inventory_count" else "qty"
 		if kind == "stock_transfer" and not draft.get("to_warehouse"):
-			return "أي فرع؟"
+			return pick("أي فرع؟", "Which branch?")
 		if kind == "stock_transfer" and not draft.get("from_warehouse"):
-			return "هتبعت من فين؟"
+			return pick("هتبعت من فين؟", "Where are you sending it from?")
 		if kind == "inventory_count" and not (draft.get("pos_profile") or draft.get("warehouse")):
-			return "أي فرع؟"
+			return pick("أي فرع؟", "Which branch?")
 		if not any(ln.get("item_code") for ln in lines):
-			return "أي صنف بالظبط؟"
+			return pick("أي صنف بالظبط؟", "Which item exactly?")
 		if any(ln.get("item_code") and _num(ln.get(qty_key)) <= 0 for ln in lines):
-			return "كام الكمية؟"
+			return pick("كام الكمية؟", "How much?")
 	elif kind == "expense" and _num(draft.get("amount")) <= 0:
-		return "كام المبلغ؟"
+		return pick("كام المبلغ؟", "How much is the amount?")
 	elif kind == "supplier_payment":
 		if not draft.get("supplier"):
-			return "تدفع لأنهي مورد؟"
+			return pick("تدفع لأنهي مورد؟", "Which supplier are you paying?")
 		if _num(draft.get("amount")) <= 0:
-			return "كام المبلغ؟"
+			return pick("كام المبلغ؟", "How much is the amount?")
 	elif kind == "task_update":
 		return tasks_mod.default_ask_back(draft)
 	elif kind == "roster_change":
 		if not draft.get("employee"):
-			return "مين الموظف؟"
+			return pick("مين الموظف؟", "Which employee?")
 		if not draft.get("date"):
-			return "في أنهي يوم؟"
+			return pick("في أنهي يوم؟", "On which day?")
 	elif kind == "approval":
 		if not draft.get("action"):
-			return "توافق ولا ترفض؟"
+			return pick("توافق ولا ترفض؟", "Approve or reject?")
 		if not draft.get("queue"):
-			return "تقصد مصروفات ولا إيصالات ولا تحويلات ولا طلبات شراء؟"
+			return pick("تقصد مصروفات ولا إيصالات ولا تحويلات ولا طلبات شراء؟", "Do you mean expenses, receipts, transfers or purchase requests?")
 		if draft.get("action") == "reject" and not draft.get("reason"):
-			return "إيه سبب الرفض؟"
+			return pick("إيه سبب الرفض؟", "What is the reason for rejecting?")
 	elif kind == "delivery":
 		if not draft.get("invoice"):
-			return "أنهي أوردر سلمته؟"
+			return pick("أنهي أوردر سلمته؟", "Which order did you deliver?")
 		if draft.get("delivery_code_required") and not draft.get("delivery_code"):
-			return "الكود كام؟"
+			return pick("الكود كام؟", "What is the code?")
 	elif kind == "cash_transfer":
 		if not draft.get("from_account"):
-			return "من أي حساب؟"
+			return pick("من أي حساب؟", "From which account?")
 		if not draft.get("to_account"):
-			return "لأي حساب؟"
+			return pick("لأي حساب؟", "To which account?")
 		if draft.get("to_account") == draft.get("from_account"):
-			return "لأي حساب تاني؟"
+			return pick("لأي حساب تاني؟", "To which other account?")
 		if _num(draft.get("amount")) <= 0:
-			return "كام المبلغ؟"
+			return pick("كام المبلغ؟", "How much is the amount?")
 	elif kind == "sales_order":
 		if not draft.get("customer") and not draft.get("customer_text"):
-			return "الأوردر لمين؟"
+			return pick("الأوردر لمين؟", "Who is the order for?")
 		if not draft.get("pos_profile"):
-			return "أي فرع؟"
+			return pick("أي فرع؟", "Which branch?")
 		if not any(ln.get("item_code") for ln in lines):
-			return "إيه الأصناف والكميات؟"
+			return pick("إيه الأصناف والكميات؟", "Which items and quantities?")
 	return None
 
 
@@ -2969,7 +3073,12 @@ def _business_question(
 	allowed = ctx.get("biz_topics") or []
 	if topic not in allowed:
 		return [], (
-			"السؤال ده مش متاح لحسابك." if topic else "اسألني عن المبيعات أو رصيد الكاش أو مستحقات الموردين."
+			pick("السؤال ده مش متاح لحسابك.", "That question is not available for your account.")
+			if topic
+			else pick(
+				"اسألني عن المبيعات أو رصيد الكاش أو مستحقات الموردين.",
+				"Ask me about sales, the cash balance or what we owe suppliers.",
+			)
 		)
 	try:
 		if topic == "sales":
@@ -2978,13 +3087,16 @@ def _business_question(
 			return _answer_cash(sec, ctx)
 		return _answer_owed(sec, ctx, warnings)
 	except frappe.PermissionError:
-		return [], "السؤال ده مش متاح لحسابك."
+		return [], pick("السؤال ده مش متاح لحسابك.", "That question is not available for your account.")
 	except Exception as exc:
 		# One failing question must not fail a whole multi-action note.
 		frappe.log_error(
 			title="assistant: business question failed", message=f"{type(exc).__name__}: {exc}"[:500]
 		)
-		return [], "مقدرتش أجيب الرقم ده دلوقتي، جرب تاني بعد شوية."
+		return [], pick(
+			"مقدرتش أجيب الرقم ده دلوقتي، جرب تاني بعد شوية.",
+			"I could not get that figure right now, please try again in a moment.",
+		)
 
 
 # ── spoken names: branches and cash accounts ────────────────────────────
@@ -3136,20 +3248,26 @@ def _answer_sales(
 	only = _profile_filter(sec.get("warehouse"), profiles)
 	scope = [only] if only else (None if ctx.get("all_branches") else list(profiles))
 	if scope is not None and not scope:
-		return [], "مفيش فرع متسجل على حسابك."
+		return [], pick("مفيش فرع متسجل على حسابك.", "There is no branch on your account.")
 	data = ctx["sales_report"](start, end, scope)
 	total = round(sum(float(r.get("net") or 0) for r in data), 2)
 	orders = sum(int(r.get("orders") or 0) for r in data)
 	returns = round(sum(float(r.get("returns") or 0) for r in data), 2)
 	if start == end == today_:
-		when = "النهاردة"
+		when = pick("النهاردة", "today")
 	elif start == end:
-		when = f"يوم {start}"
+		when = pick(f"يوم {start}", f"on {start}")
 	else:
-		when = f"من {start} لحد {end}"
-	answer = f"صافي المبيعات {when}: {_fmt_money(total)} ج.م ({orders} أوردر)"
+		when = pick(f"من {start} لحد {end}", f"from {start} to {end}")
+	answer = pick(
+		f"صافي المبيعات {when}: {_fmt_money(total)} ج.م ({orders} أوردر)",
+		f"Net sales {when}: {_fmt_money(total)} EGP ({orders} orders)",
+	)
 	if returns:
-		answer += f" بعد خصم مرتجعات {_fmt_money(abs(returns))}"
+		answer += pick(
+			f" بعد خصم مرتجعات {_fmt_money(abs(returns))}",
+			f" after deducting returns of {_fmt_money(abs(returns))}",
+		)
 	if only:
 		answer += f" — {only}"
 	rows = [
@@ -3157,7 +3275,7 @@ def _answer_sales(
 		for r in sorted(data, key=lambda r: -float(r.get("net") or 0))
 	]
 	if len(rows) > 1:
-		rows.append({"label": "الإجمالي", "value": _fmt_money(total)})
+		rows.append({"label": pick("الإجمالي", "Total"), "value": _fmt_money(total)})
 	return rows, answer
 
 
@@ -3169,15 +3287,17 @@ def _answer_cash(sec: dict[str, Any], ctx: dict[str, Any]) -> tuple[list[dict[st
 	if only:
 		branches = [b for b in branches if b.get("name") == only]
 	if not branches:
-		return [], "مفيش رصيد كاش متاح للفروع على حسابك."
+		return [], pick("مفيش رصيد كاش متاح للفروع على حسابك.", "No branch cash balance is available on your account.")
 	total = round(sum(float(b.get("balance") or 0) for b in branches), 2)
 	rows = [
 		{"label": str(b.get("title") or b.get("name")), "value": _fmt_money(b.get("balance"))}
 		for b in branches
 	]
 	if len(rows) > 1:
-		rows.append({"label": "الإجمالي", "value": _fmt_money(total)})
-	return rows, f"رصيد الكاش دلوقتي: {_fmt_money(total)} ج.م" + (f" — {only}" if only else "")
+		rows.append({"label": pick("الإجمالي", "Total"), "value": _fmt_money(total)})
+	return rows, pick(
+		f"رصيد الكاش دلوقتي: {_fmt_money(total)} ج.م", f"Cash balance now: {_fmt_money(total)} EGP"
+	) + (f" — {only}" if only else "")
 
 
 def _answer_owed(
@@ -3197,19 +3317,25 @@ def _answer_owed(
 		owed = round(float(payables.get(supplier) or 0), 2)
 		name = suppliers.get(supplier) or supplier
 		if owed <= 0:
-			return [], f"مفيش مستحقات علينا لـ {name}."
+			return [], pick(f"مفيش مستحقات علينا لـ {name}.", f"We owe {name} nothing.")
 		invoices = ctx["outstanding_invoices"](supplier)
 		rows = [
 			{"label": str(i.get("bill_no") or i["name"]), "value": _fmt_money(i.get("outstanding"))}
 			for i in invoices[:15]
 		]
-		return rows, f"المستحق لـ {name}: {_fmt_money(owed)} ج.م ({len(invoices)} فاتورة)"
+		return rows, pick(
+			f"المستحق لـ {name}: {_fmt_money(owed)} ج.م ({len(invoices)} فاتورة)",
+			f"Owed to {name}: {_fmt_money(owed)} EGP ({len(invoices)} invoices)",
+		)
 	total = round(sum(float(v or 0) for v in payables.values()), 2)
 	if total <= 0:
-		return [], "مفيش مستحقات علينا لأي مورد."
+		return [], pick("مفيش مستحقات علينا لأي مورد.", "We owe no supplier anything.")
 	top = sorted(payables.items(), key=lambda kv: -float(kv[1] or 0))[:15]
 	rows = [{"label": suppliers.get(k) or k, "value": _fmt_money(v)} for k, v in top]
-	return rows, f"إجمالي المستحق للموردين: {_fmt_money(total)} ج.م ({len(payables)} مورد)"
+	return rows, pick(
+		f"إجمالي المستحق للموردين: {_fmt_money(total)} ج.م ({len(payables)} مورد)",
+		f"Total owed to suppliers: {_fmt_money(total)} EGP ({len(payables)} suppliers)",
+	)
 
 
 def parse_model_json(text: str) -> dict[str, Any]:
@@ -4158,67 +4284,67 @@ def undo_plan(entry: dict[str, Any]) -> dict[str, Any]:
 	kind, doctype, name = entry.get("kind"), entry.get("result_doctype"), entry.get("result_name")
 	label = entry.get("label") or name or ""
 	if not undoable_entry(entry):
-		return {"error": UNDO_EXPLAIN.get(kind, UNDO_DEFAULT_EXPLAIN)}
+		return {"error": _undo_explain(kind)}
 	if not name or not doctype:
-		return {"error": "مفيش مستند مسجل للطلب ده عشان ألغيه."}
+		return {"error": pick("مفيش مستند مسجل للطلب ده عشان ألغيه.", "There is no document recorded for this request to cancel.")}
 	if not frappe.db.exists(doctype, name):
-		return {"error": "المستند اللي اتعمل اتمسح قبل كده."}
+		return {"error": pick("المستند اللي اتعمل اتمسح قبل كده.", "The document that was made has already been deleted.")}
 	plan: dict[str, Any] = {"name": name, "needs_reason": False}
 	if kind == "expense":
 		docstatus, rejected = None, None
 		row = frappe.db.get_value(doctype, name, ["docstatus", "rejected_on"], as_dict=True) or {}
 		docstatus, rejected = row.get("docstatus"), row.get("rejected_on")
 		if docstatus == 2:
-			return {"error": "المصروف ده اتلغى قبل كده."}
+			return {"error": pick("المصروف ده اتلغى قبل كده.", "This expense was already cancelled.")}
 		if docstatus == 0 and rejected:
-			return {"error": "المصروف ده اترفض قبل كده."}
+			return {"error": pick("المصروف ده اترفض قبل كده.", "This expense was already rejected.")}
 		if docstatus == 0:
-			plan.update(undo="reject_expense", needs_reason=True, effect=f"هيتم رفض طلب المصروف ({label}) لأنه لسه ماتدفعش.")
+			plan.update(undo="reject_expense", needs_reason=True, effect=pick(f"هيتم رفض طلب المصروف ({label}) لأنه لسه ماتدفعش.", f"The expense request ({label}) will be rejected because it has not been paid yet."))
 		else:
-			plan.update(undo="cancel_expense", needs_reason=True, effect=f"هيتم إلغاء المصروف المعتمد ({label}) وعكس قيد اليومية بتاعه.")
+			plan.update(undo="cancel_expense", needs_reason=True, effect=pick(f"هيتم إلغاء المصروف المعتمد ({label}) وعكس قيد اليومية بتاعه.", f"The approved expense ({label}) will be cancelled and its journal entry reversed."))
 	elif kind == "journey_note":
-		plan.update(undo="delete_journey_note", effect=f"هيتم حذف ملاحظة الزيارة ({label}).")
+		plan.update(undo="delete_journey_note", effect=pick(f"هيتم حذف ملاحظة الزيارة ({label}).", f"The visit note ({label}) will be deleted."))
 	elif kind == "task":
-		plan.update(undo="archive_task", effect=f"هيتم أرشفة المهمة ({label}).")
+		plan.update(undo="archive_task", effect=pick(f"هيتم أرشفة المهمة ({label}).", f"The task ({label}) will be archived."))
 	elif kind == "label_order":
-		plan.update(undo="cancel_print_order", effect=f"هيتم إلغاء طلب طباعة الليبل ({label}).")
+		plan.update(undo="cancel_print_order", effect=pick(f"هيتم إلغاء طلب طباعة الليبل ({label}).", f"The label print order ({label}) will be cancelled."))
 	elif kind == "roster_change":
 		row = frappe.db.get_value(doctype, name, ["employee", "off_date"], as_dict=True) or {}
 		if not row.get("employee") or not row.get("off_date"):
-			return {"error": "الأجازة دي اتشالت قبل كده."}
+			return {"error": pick("الأجازة دي اتشالت قبل كده.", "This day off was already removed.")}
 		plan.update(
 			undo="clear_day_off",
 			employee=row["employee"],
 			date=str(row["off_date"])[:10],
-			effect=f"هيتم إلغاء الأجازة ({label}) ورجوع الموظف ومن غطاه لشيفتاتهم الأصلية.",
+			effect=pick(f"هيتم إلغاء الأجازة ({label}) ورجوع الموظف ومن غطاه لشيفتاتهم الأصلية.", f"The day off ({label}) will be cancelled and the employee and their cover go back to their original shifts."),
 		)
 	elif kind == "stock_transfer":
-		plan.update(undo="cancel_handover", effect=f"هيتم سحب تحويل المخزون ({label}) طالما لسه مستني الرد ومحدش عدّل عليه.")
+		plan.update(undo="cancel_handover", effect=pick(f"هيتم سحب تحويل المخزون ({label}) طالما لسه مستني الرد ومحدش عدّل عليه.", f"The stock transfer ({label}) will be withdrawn as long as it is still waiting for a reply and untouched."))
 	elif kind == "purchase_request":
-		plan.update(undo="stop_request", effect=f"هيتم إيقاف طلب الشراء ({label}).")
+		plan.update(undo="stop_request", effect=pick(f"هيتم إيقاف طلب الشراء ({label}).", f"The purchase request ({label}) will be stopped."))
 	elif kind == "purchase_invoice":
 		row = frappe.db.get_value(doctype, name, ["docstatus", "is_return"], as_dict=True) or {}
 		if row.get("docstatus") != 1 or row.get("is_return"):
-			return {"error": "فاتورة الشراء دي مش قابلة للمرتجع."}
+			return {"error": pick("فاتورة الشراء دي مش قابلة للمرتجع.", "This purchase invoice cannot be returned.")}
 		if frappe.db.exists(doctype, {"return_against": name, "docstatus": 1}):
-			return {"error": "فاتورة الشراء دي اتعمل لها مرتجع قبل كده."}
+			return {"error": pick("فاتورة الشراء دي اتعمل لها مرتجع قبل كده.", "This purchase invoice was already returned.")}
 		plan.update(
 			undo="return_purchase_invoice",
 			needs_reason=False,
-			effect=f"هيتم عمل إشعار مدين (مرتجع كامل) لفاتورة الشراء ({label}) بكل بنودها.",
+			effect=pick(f"هيتم عمل إشعار مدين (مرتجع كامل) لفاتورة الشراء ({label}) بكل بنودها.", f"A debit note (full return) will be made for the purchase invoice ({label}) with all its lines."),
 		)
 	elif kind == "monthly_payment":
 		if frappe.db.get_value(doctype, name, "docstatus") == 2:
-			return {"error": "الدفعة دي اتلغت قبل كده."}
-		plan.update(undo="cancel_payment", needs_reason=True, effect=f"هيتم إلغاء الدفعة ({label}) وعكس قيدها.")
+			return {"error": pick("الدفعة دي اتلغت قبل كده.", "This payment was already cancelled.")}
+		plan.update(undo="cancel_payment", needs_reason=True, effect=pick(f"هيتم إلغاء الدفعة ({label}) وعكس قيدها.", f"The payment ({label}) will be cancelled and its entry reversed."))
 	elif kind == "sales_order":
 		if frappe.db.get_value(doctype, name, "docstatus") == 2:
-			plan.update(undo="cancel_invoice", already=True, effect=f"الفاتورة ({label}) ملغية فعلاً.")
+			plan.update(undo="cancel_invoice", already=True, effect=pick(f"الفاتورة ({label}) ملغية فعلاً.", f"The invoice ({label}) is already cancelled."))
 		else:
 			plan.update(
 				undo="cancel_invoice",
 				needs_reason=True,
-				effect=f"هيتم إلغاء فاتورة البيع ({label}) وده ممكن بس قبل خروجها للتوصيل.",
+				effect=pick(f"هيتم إلغاء فاتورة البيع ({label}) وده ممكن بس قبل خروجها للتوصيل.", f"The sales invoice ({label}) will be cancelled; this is only possible before it goes out for delivery."),
 			)
 	return plan
 
@@ -4387,16 +4513,20 @@ def ask_for(user: str, history: str | None = None) -> Callable[[str], dict[str, 
 
 	def ask(question: str) -> dict[str, Any]:
 		module = importlib.import_module("jarz_pos.services.assistant_ask")
+		lang = lang_mod.current()
 		if history:
-			return module.answer(user, question, lang="ar", history=history)
-		return module.answer(user, question, lang="ar")
+			return module.answer(user, question, lang=lang, history=history)
+		return module.answer(user, question, lang=lang)
 
 	return ask
 
 
-def run_briefing(user: str, date: str | None = None) -> dict[str, Any]:
+def run_briefing(user: str, date: str | None = None, lang: str | None = None) -> dict[str, Any]:
+	"""The morning briefing in ``lang`` (en / ar; none = the user's profile language, else Arabic)."""
 	module = importlib.import_module("jarz_pos.services.assistant_ask")
-	return module.briefing(user, date=date) if date else module.briefing(user)
+	language = lang_mod.resolve(None, lang, user)
+	out = module.briefing(user, date=date, lang=language) if date else module.briefing(user, lang=language)
+	return {**out, "lang": language}
 
 
 def _bom_item(row: dict[str, Any]) -> dict[str, Any]:
@@ -5022,6 +5152,7 @@ def _view_meta(out: dict[str, Any], source: str | None = None) -> str:
 			"tools": out.get("tools"),
 			"raw": out.get("raw"),
 			"source": source,
+			"lang": out.get("lang"),
 		},
 		ensure_ascii=False,
 		default=str,
@@ -5047,6 +5178,7 @@ def interpret(
 	source: str | None = None,
 	thread: str | None = None,
 	images: Any = None,
+	lang: str | None = None,
 ) -> dict[str, Any]:
 	"""Turn one input into a draft. Creates the Request row first, fills it as it goes.
 
@@ -5056,6 +5188,9 @@ def interpret(
 	``follow_up_of``) the first request created becomes a new conversation.
 	``images`` (Version 8) is a list (or JSON string of a list) of ``{"data": base64, "mime"}``, up to 4 photos
 	with ``image_data``; text, voice and photos are ONE message.
+
+	``lang`` (Version 9, ``en`` / ``ar``) is the app's locale: the reply language only when the message has no
+	words of its own (a photo alone); the language of the words wins, else this, else the user's profile, else Arabic.
 	"""
 	from jarz_pos.services import assistant_threads as threads_mod
 	from jarz_pos.services import chat_media
@@ -5184,6 +5319,9 @@ def interpret(
 		if not (transcript or "").strip() and not (text or image):
 			fail(doc, "Empty transcript", _("The voice note was silent or unclear, please try again"))
 	ctx["input_text"] = " ".join(x for x in (transcript, text) if x) or None
+	prior_lang = _loads(getattr(prior, "view_json", None)).get("lang") if prior else None
+	language = lang_mod.resolve(ctx["input_text"], lang or prior_lang, user)
+	ctx["lang"] = language
 
 	revision = None
 	if prior:
@@ -5206,6 +5344,7 @@ def interpret(
 				len(photos),
 				revision,
 				history=threads_mod.history_for_model(history_block) if history_block else None,
+				lang=language,
 			),
 			[chat_media.image_block(pic, typ) for pic, typ in photos] or None,
 		)
@@ -5334,6 +5473,7 @@ def _action_view(doc: Any, out: dict[str, Any]) -> dict[str, Any]:
 		"say": out.get("say"),
 		"ask_back": out.get("ask_back"),
 		"tools": out.get("tools"),
+		"lang": out.get("lang") or lang_mod.DEFAULT,
 		"batch": doc.batch or doc.name,
 		**_conversation_fields(doc),
 	}
@@ -5392,8 +5532,11 @@ def _conversation_fields(doc: Any) -> dict[str, Any]:
 	}
 
 
-def request_view(doc: Any) -> dict[str, Any]:
-	"""A stored request in the shape ``interpret`` returns an action in (``get_request``, the deep link)."""
+def request_view(doc: Any, lang: str | None = None) -> dict[str, Any]:
+	"""A stored request in the shape ``interpret`` returns an action in (``get_request``, the deep link).
+
+	``lang`` is only the fallback for a request stored before Version 9 (no language kept, nothing to detect).
+	"""
 	view = _loads(getattr(doc, "view_json", None))
 	stored = _loads_any(getattr(doc, "draft_json", None))
 	answered = doc.status == "Answered" or doc.kind in ANSWER_KINDS
@@ -5413,6 +5556,10 @@ def request_view(doc: Any) -> dict[str, Any]:
 		"say": view.get("say") or (getattr(doc, "answer", None) if answered else None),
 		"ask_back": view.get("ask_back") if doc.status in ("Draft", "Failed") else None,
 		"tools": view.get("tools"),
+		"lang": lang_mod.normalize(view.get("lang"))
+		or lang_mod.detect(f"{view.get('say') or ''} {getattr(doc, 'answer', None) or ''}")
+		or lang_mod.normalize(lang)
+		or lang_mod.DEFAULT,
 		"batch": getattr(doc, "batch", None) or doc.name,
 		"status": doc.status,
 		"more": [],
@@ -5431,9 +5578,9 @@ def request_view(doc: Any) -> dict[str, Any]:
 	return out
 
 
-def get_request(user: str, request: str) -> dict[str, Any]:
+def get_request(user: str, request: str, lang: str | None = None) -> dict[str, Any]:
 	"""The caller's own request as ``interpret`` shows it (a System Manager may read any)."""
-	return request_view(_load_request(request, user, lock=False))
+	return request_view(_load_request(request, user, lock=False), lang)
 
 
 def _audio_ext(mime: Any) -> str:
@@ -6557,7 +6704,10 @@ def _confirm_cash_transfer(
 		checkpoint([{"journal_entry": name}])
 	message = f"Journal Entry {name}"
 	if res.get("deduplicated"):
-		message = f"التحويل ده اتسجل قبل كده ({name})، ومتسجلش تحويل جديد"
+		message = pick(
+			f"التحويل ده اتسجل قبل كده ({name})، ومتسجلش تحويل جديد",
+			f"This transfer was already recorded ({name}); no new transfer was made",
+		)
 	return {"doctype": "Journal Entry", "name": name, "result": res, "message": message}
 
 
@@ -6721,7 +6871,24 @@ def _produced_before(doc: Any, key: str = "_produced") -> list[dict[str, Any]]:
 
 
 def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
-	"""Post the (edited) draft through the existing endpoint; never twice."""
+	"""Post the (edited) draft through the existing endpoint; never twice.
+
+	What the confirmation says (messages, errors the assistant words itself) is in the language of the request.
+	"""
+	with lang_mod.use(_request_lang(request)):
+		return _confirm(user, request, draft)
+
+
+def _request_lang(request: str) -> str | None:
+	"""The reply language stored on a request (``None`` when it has none or cannot be read)."""
+	try:
+		stored = frappe.db.get_value(REQUEST, request, "view_json") if request else None
+	except Exception:
+		return None
+	return _loads(stored).get("lang") if isinstance(stored, str) else None
+
+
+def _confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	doc = _load_request(request, user)
 	if doc.status == "Confirmed":
 		return _stored_result(doc)

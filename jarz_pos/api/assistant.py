@@ -54,6 +54,7 @@ def interpret(
 	follow_up_of: str | None = None,
 	thread: str | None = None,
 	images: Any = None,
+	lang: str | None = None,
 ) -> dict[str, Any]:
 	"""Turn a voice note / photo / text into drafts (base64 media, JSON body).
 
@@ -62,6 +63,9 @@ def interpret(
 
 	The first action fills the v1 fields; further actions of the same note are in ``more``.
 	``follow_up_of`` (an open draft of yours) revises THAT request: the answer to its ``ask_back`` or a voice edit.
+
+	Version 9: the reply is in the language of the person's words (English or Egyptian Arabic); ``lang``
+	(``en`` / ``ar``, the app's locale) decides only when there are none (a photo alone). The response carries ``lang``.
 	"""
 	return svc.interpret(
 		frappe.session.user,
@@ -75,13 +79,17 @@ def interpret(
 		follow_up_of=follow_up_of,
 		thread=thread,
 		images=images,
+		lang=lang,
 	)
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def get_request(request: str) -> dict[str, Any]:
-	"""One of your requests in the shape ``interpret`` returns (the WhatsApp deep link opens it)."""
-	return svc.get_request(frappe.session.user, request)
+def get_request(request: str, lang: str | None = None) -> dict[str, Any]:
+	"""One of your requests in the shape ``interpret`` returns (the WhatsApp deep link opens it).
+
+	The reply carries the ``lang`` it was written in; ``lang`` here is only the fallback for an older request.
+	"""
+	return svc.get_request(frappe.session.user, request, lang=lang)
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -101,9 +109,13 @@ def get_thread(thread: str) -> dict[str, Any]:
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def briefing() -> dict[str, Any]:
-	"""The morning briefing: ``assistant_ask.briefing`` for the logged-in user."""
-	return svc.run_briefing(frappe.session.user)
+def briefing(lang: str | None = None) -> dict[str, Any]:
+	"""The morning briefing: ``assistant_ask.briefing`` for the logged-in user.
+
+	Version 9: in ``lang`` (``en`` / ``ar``, the app's locale), else the user's profile language, else Arabic;
+	the response carries ``lang``.
+	"""
+	return svc.run_briefing(frappe.session.user, lang=lang)
 
 
 @frappe.whitelist(methods=["POST"])

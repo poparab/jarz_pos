@@ -4072,10 +4072,10 @@ class V3EndpointsTest(unittest.TestCase):
 		with mock.patch.object(frappe, "session", SimpleNamespace(user="u@x")):
 			with mock.patch.object(a, "get_request", return_value={"request": "R"}) as g:
 				self.assertEqual(api.get_request("R"), {"request": "R"})
-				g.assert_called_once_with("u@x", "R")
+				g.assert_called_once_with("u@x", "R", lang=None)
 			with mock.patch.object(a, "run_briefing", return_value={"answer": "b"}) as b:
 				self.assertEqual(api.briefing(), {"answer": "b"})
-				b.assert_called_once_with("u@x")
+				b.assert_called_once_with("u@x", lang=None)
 			with mock.patch.object(a, "interpret", return_value={}) as i:
 				api.interpret(text="x", follow_up_of="AST-1")
 				self.assertEqual(i.call_args.kwargs["follow_up_of"], "AST-1")

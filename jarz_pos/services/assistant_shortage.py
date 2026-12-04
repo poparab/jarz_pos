@@ -31,6 +31,8 @@ from typing import Any
 import frappe
 from frappe import _
 
+from jarz_pos.services import assistant_lang as lang_mod
+
 BASE_LEAD_MINUTES = 10
 METHODS = ("make", "count")
 PLAN_BUDGET_SECONDS = 8.0  # the raw sub-plans are skipped once the plan took this long
@@ -513,15 +515,23 @@ _UOM_AR = {"kg": "كيلو", "litre": "لتر", "nos": "حبة", "piece": "حب�
 
 def fix_message(fixes: dict[str, Any]) -> str:
 	"""«اتعمل 2.77 كيلو بلوبيري ميكس (WO)، واتضاف بالجرد: ...»; empty when nothing was fixed."""
+	en = lang_mod.is_en()
+	uoms = {} if en else _UOM_AR
 	made = [
-		f"{_qty(w['qty'])} {_UOM_AR.get(str(w.get('uom')).casefold(), w.get('uom') or '')} {w.get('item_name')} ({w.get('work_order')})"
+		f"{_qty(w['qty'])} {uoms.get(str(w.get('uom')).casefold(), w.get('uom') or '')} {w.get('item_name')} ({w.get('work_order')})"
 		for w in fixes.get("work_orders") or []
 	]
 	added = [
-		f"{_qty(c['qty'])} {_UOM_AR.get(str(c.get('uom')).casefold(), c.get('uom') or '')} {c.get('item_name')}"
+		f"{_qty(c['qty'])} {uoms.get(str(c.get('uom')).casefold(), c.get('uom') or '')} {c.get('item_name')}"
 		for c in fixes.get("counted") or []
 	]
 	parts = []
+	if en:
+		if made:
+			parts.append("Made " + ", ".join(made))
+		if added:
+			parts.append("added to the count: " + ", ".join(added) if parts else "Added to the count: " + ", ".join(added))
+		return ", ".join(parts)
 	if made:
 		parts.append("اتعمل " + "، ".join(made))
 	if added:
