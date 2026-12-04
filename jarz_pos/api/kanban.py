@@ -3450,6 +3450,24 @@ def get_invoice_details(invoice_id: str) -> dict[str, Any]:
 		data["shipping_income"] = float(shipping.get("income") or 0.0)
 		data["shipping_expense"] = float(shipping.get("expense") or 0.0)
 		data["was_free_shipping"] = bool(shipping.get("was_free_shipping", False))
+		# For the POS edit cart: a free delivery a person chose follows the order
+		# into an amendment; any other is re-judged on the edited cart, which then
+		# starts from the territory's own rate (owner, 2026-12-04).
+		try:
+			from jarz_pos.services.amendment_carry import source_free_delivery_was_chosen
+
+			data["amendment_keeps_free_delivery"] = bool(
+				float(shipping.get("income") or 0.0) <= 0.005 and source_free_delivery_was_chosen(invoice)
+			)
+		except Exception:
+			data["amendment_keeps_free_delivery"] = False
+		try:
+			_territory = str(invoice.get("territory") or "").strip()
+			data["territory_delivery_income"] = (
+				float(frappe.db.get_value("Territory", _territory, "delivery_income") or 0.0) if _territory else 0.0
+			)
+		except Exception:
+			data["territory_delivery_income"] = 0.0
 		# Add is_pickup flag consistently
 		try:
 			data["is_pickup"] = _is_pickup_invoice(invoice)

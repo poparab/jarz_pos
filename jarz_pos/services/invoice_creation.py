@@ -2364,6 +2364,9 @@ def create_pos_invoice(
 			# charges none; keep the audit trail even when the money was carried as a
 			# pinned 0 delivery income rather than through the suppress flags.
 			_append_audit_marker(invoice_doc, "[ZERO SHIPPING OVERRIDE]")
+		if delivery_income_override is not None and delivery_income_override <= 0:
+			# A person chose free delivery; an amendment keeps only a chosen one.
+			_append_audit_marker(invoice_doc, _amendment_carry_mod.FREE_DELIVERY_OVERRIDE_MARKER)
 		if any(
 			(
 				(

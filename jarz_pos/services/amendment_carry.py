@@ -40,6 +40,10 @@ CUSTOM_LINE_PRICING_MARKER = "[CUSTOM LINE PRICING]"
 # keeps the list price, so the charged price is only recoverable from its children.
 BUNDLE_PRICING_MARKER = "[BUNDLE PRICING]"
 ZERO_SHIPPING_MARKER = "[ZERO SHIPPING OVERRIDE]"
+#: A person set this order's delivery income to 0 (custom_delivery_income=0).
+#: ``custom_delivery_income`` is NOT NULL DEFAULT 0, so the column alone cannot
+#: tell "chose free" from "never set"; this marker can.
+FREE_DELIVERY_OVERRIDE_MARKER = "[FREE DELIVERY OVERRIDE]"
 DISCOUNT_CARRIED_MARKER = "[AMENDMENT DISCOUNT CARRIED]"
 
 _RATE_TOLERANCE = 0.005
@@ -79,6 +83,20 @@ def source_has_marker(source: Any, marker: str) -> bool:
 	if _get(source, "woo_order_id"):
 		return False
 	return marker in str(_get(source, "remarks") or "")
+
+
+def source_free_delivery_was_chosen(source: Any) -> bool:
+	"""True when a person made ``source``'s delivery free, not a rule.
+
+	Only a chosen free delivery follows the order into an amendment. A free
+	delivery a rule gave (a free-shipping bundle, the >= 999 promotion, a code,
+	the website's own free shipping, pickup) is re-judged on the edited cart:
+	turning a free-shipping bundle into loose jars must charge delivery again
+	(owner, 2026-12-04; 9 edited orders since 2026-10-25 kept it wrongly).
+	"""
+	return source_has_marker(source, ZERO_SHIPPING_MARKER) or source_has_marker(
+		source, FREE_DELIVERY_OVERRIDE_MARKER
+	)
 
 
 def source_line_rate_overrides(source: Any) -> dict[str, float]:

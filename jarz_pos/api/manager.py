@@ -98,12 +98,12 @@ except Exception:  # pragma: no cover - defensive, mirrors the import above
 		return cleaned or None
 
 
-from jarz_pos.services.amendment_cart import build_amendment_cart_from_invoice
 from jarz_pos.services.amendment_carry import apply_source_bundle_pricing as _apply_source_bundle_pricing
 from jarz_pos.services.amendment_carry import apply_source_line_pricing as _apply_source_line_pricing
 from jarz_pos.services.amendment_carry import build_amendment_carry as _build_amendment_carry
 from jarz_pos.services.amendment_carry import parse_requested_promo_codes as _parse_requested_promo_codes
 from jarz_pos.services.amendment_carry import with_requested_promo_codes as _with_requested_promo_codes
+from jarz_pos.services.amendment_cart import build_amendment_cart_from_invoice
 from jarz_pos.services.state_log import record_state_change
 from jarz_pos.utils.access_control import (
 	ensure_profile_scoped_invoice_access as _shared_ensure_profile_scoped_invoice_access,
@@ -2032,6 +2032,14 @@ def _resolve_amendment_delivery_income(
 	# income to zero. The invoice's own Shipping Income tax row is the only
 	# unambiguous record of what it charged.
 	actual_income = frappe.utils.flt(read_invoice_shipping_income(source_invoice))
+	if actual_income <= 0.005:
+		# A free source stays free only when a person chose it. A rule's free
+		# delivery (free-shipping bundle, >= 999, a code, the website's own free
+		# shipping, pickup) is re-judged on the edited cart: pinning 0 here kept
+		# free delivery on bundles edited into loose jars (owner, 2026-12-04).
+		from jarz_pos.services.amendment_carry import source_free_delivery_was_chosen
+
+		return 0.0 if source_free_delivery_was_chosen(source_invoice) else None
 	territory_income = _territory_default_delivery_income(source_invoice.get("territory"))
 	# Charging exactly the territory rate means nothing was ever overridden. Leave it
 	# unset so the replacement re-derives it — otherwise every amended order would pin

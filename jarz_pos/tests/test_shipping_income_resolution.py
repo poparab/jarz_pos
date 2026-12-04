@@ -55,14 +55,12 @@ class TestReadInvoiceShippingIncome(unittest.TestCase):
 class TestAmendmentPreservesShippingIncome(unittest.TestCase):
 	"""Test class for jarz_pos.api.manager._resolve_amendment_delivery_income."""
 
-	def _resolve(self, *, source_taxes, territory_income, requested=None, territory="T1"):
+	def _resolve(self, *, source_taxes, territory_income, requested=None, territory="T1", markers=""):
 		from jarz_pos.api import manager
+		from jarz_pos.utils.invoice_utils import POS_AUDIT_MARKERS_FIELD
 
-		source_invoice = SimpleNamespace(
-			get=lambda field, default=None: (
-				source_taxes if field == "taxes" else (territory if field == "territory" else default)
-			)
-		)
+		fields = {"taxes": source_taxes, "territory": territory, POS_AUDIT_MARKERS_FIELD: markers}
+		source_invoice = SimpleNamespace(get=lambda field, default=None: fields.get(field, default))
 		with patch.object(manager, "_territory_default_delivery_income", return_value=territory_income):
 			return manager._resolve_amendment_delivery_income(source_invoice, requested)
 
@@ -84,14 +82,39 @@ class TestAmendmentPreservesShippingIncome(unittest.TestCase):
 
 		self.assertIsNone(resolved, "Must stay unset so a new territory can re-price it")
 
-	def test_deliberate_free_delivery_survives(self):
-		"""Zero against a paying territory is a real override and must be preserved."""
+	def test_chosen_free_delivery_survives(self):
+		"""A free delivery a person chose (zero-shipping switch) is preserved."""
 		resolved = self._resolve(
 			source_taxes=[_tax("Freight and Forwarding Charges", 50.0)],
 			territory_income=60.0,
+			markers="[ZERO SHIPPING OVERRIDE]",
 		)
 
 		self.assertEqual(resolved, 0.0)
+
+	def test_chosen_zero_delivery_income_survives(self):
+		resolved = self._resolve(
+			source_taxes=[], territory_income=60.0, markers="[CUSTOM LINE PRICING] [FREE DELIVERY OVERRIDE]"
+		)
+
+		self.assertEqual(resolved, 0.0)
+
+	def test_rule_free_delivery_is_rejudged(self):
+		"""2026-12-04: a free-shipping bundle edited into loose jars kept free delivery.
+
+		A free delivery no person chose (bundle, >= 999 rule, code, website) is left
+		unpinned so the edited cart is judged on its own.
+		"""
+		resolved = self._resolve(
+			source_taxes=[_tax("Freight and Forwarding Charges", 50.0)],
+			territory_income=60.0,
+			markers="[DELIVERY PROMO] Free over 999 | merchandise_subtotal=1200.00",
+		)
+
+		self.assertIsNone(resolved)
+
+	def test_free_source_in_unresolved_territory_is_rejudged(self):
+		self.assertIsNone(self._resolve(source_taxes=[], territory_income=None, territory=""))
 
 	def test_custom_amount_survives(self):
 		resolved = self._resolve(
@@ -101,11 +124,11 @@ class TestAmendmentPreservesShippingIncome(unittest.TestCase):
 
 		self.assertEqual(resolved, 100.0)
 
-	def test_row_less_invoice_stays_free(self):
-		"""No shipping row means the order was free; an edit must not re-charge it."""
+	def test_row_less_invoice_is_rejudged(self):
+		"""No shipping row and no chosen override: the edited cart decides."""
 		resolved = self._resolve(source_taxes=[], territory_income=60.0)
 
-		self.assertEqual(resolved, 0.0)
+		self.assertIsNone(resolved)
 
 	def test_explicit_amount_wins_over_the_source(self):
 		resolved = self._resolve(
