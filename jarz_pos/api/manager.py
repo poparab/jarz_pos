@@ -2032,7 +2032,7 @@ def _resolve_amendment_delivery_income(
 	# income to zero. The invoice's own Shipping Income tax row is the only
 	# unambiguous record of what it charged.
 	actual_income = frappe.utils.flt(read_invoice_shipping_income(source_invoice))
-	if actual_income <= 0.005:
+	if float(actual_income) <= 0.005:
 		# A free source stays free only when a person chose it. A rule's free
 		# delivery (free-shipping bundle, >= 999, a code, the website's own free
 		# shipping, pickup) is re-judged on the edited cart: pinning 0 here kept
