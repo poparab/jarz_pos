@@ -1,0 +1,141 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-06 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "device_id",
+  "user",
+  "full_name",
+  "pos_profile",
+  "permission",
+  "tracking",
+  "app_build",
+  "platform",
+  "device_model",
+  "last_seen",
+  "last_sync_at",
+  "last_call_at",
+  "calls_seen_48h"
+ ],
+ "fields": [
+  {
+   "fieldname": "device_id",
+   "fieldtype": "Data",
+   "label": "Device ID",
+   "read_only": 1,
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "label": "User",
+   "read_only": 1,
+   "options": "User",
+   "in_list_view": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "full_name",
+   "fieldtype": "Data",
+   "label": "Full Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "pos_profile",
+   "fieldtype": "Link",
+   "label": "Branch (POS Profile)",
+   "read_only": 1,
+   "options": "POS Profile",
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "permission",
+   "fieldtype": "Select",
+   "label": "Call Log Permission",
+   "read_only": 1,
+   "options": "\ngranted\ndenied\npermanently_denied\nunsupported",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "tracking",
+   "fieldtype": "Check",
+   "label": "Tracking",
+   "read_only": 1
+  },
+  {
+   "fieldname": "app_build",
+   "fieldtype": "Int",
+   "label": "App Build",
+   "read_only": 1
+  },
+  {
+   "fieldname": "platform",
+   "fieldtype": "Data",
+   "label": "Platform",
+   "read_only": 1
+  },
+  {
+   "fieldname": "device_model",
+   "fieldtype": "Data",
+   "label": "Device Model",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_seen",
+   "fieldtype": "Datetime",
+   "label": "Last Seen",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "last_sync_at",
+   "fieldtype": "Datetime",
+   "label": "Last Sync",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_call_at",
+   "fieldtype": "Datetime",
+   "label": "Newest Call Seen",
+   "read_only": 1
+  },
+  {
+   "fieldname": "calls_seen_48h",
+   "fieldtype": "Int",
+   "label": "Calls Seen (48h)",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-06 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz Call Device",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "JARZ Manager"
+  }
+ ],
+ "sort_field": "last_seen",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

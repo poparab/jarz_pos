@@ -452,3 +452,99 @@ class TestOrderCalls(unittest.TestCase):
 		)
 		res = oc.get_device_calls("2031-03-10", "2031-03-10", self.branch)
 		self.assertEqual((res["totals"]["calls"], res["by_user"][0]["calls"], res["totals"]["talk_seconds"]), (1, 1, 10))
+
+
+class TestCallDevices(unittest.TestCase):
+	"""Heartbeat upsert, status derivation, scope and silent logins."""
+
+	DEV = "testdev-hb"
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		self.now = datetime(2031, 3, 10, 13, 0, 0)
+		self._p = patch.object(oc, "now_datetime", side_effect=lambda: self.now)
+		self._p.start()
+		frappe.db.delete("Jarz Call Device", {"device_id": ["like", "testdev-%"]})
+
+	def tearDown(self):
+		self._p.stop()
+		frappe.db.delete("Jarz Call Device", {"device_id": ["like", "testdev-%"]})
+		frappe.db.commit()
+
+	def _row(self, **kw):
+		return frappe.db.get_value("Jarz Call Device", {"device_id": kw.pop("device", self.DEV)}, ["*"], as_dict=True)
+
+	def test_upsert_overwrites_and_ignores_bad_values(self):
+		oc.report_call_device(self.DEV, "granted", 1, last_sync_ms=ms(self.now), last_call_ms="junk", calls_seen_48h="x", platform="android")
+		r = self._row()
+		self.assertEqual((r.user, r.permission, r.tracking, r.last_sync_at, r.platform), ("Administrator", "granted", 1, self.now, "android"))
+		self.assertIsNone(r.last_call_at)
+		oc.report_call_device(self.DEV, "bogus", 0, calls_seen_48h=7, pos_profile="No Such Branch")
+		r2 = self._row()
+		self.assertEqual((r2.permission, r2.tracking, r2.calls_seen_48h, r2.pos_profile), ("granted", 0, 7, None))
+		self.assertEqual(frappe.db.count("Jarz Call Device", {"device_id": self.DEV}), 1)
+		with self.assertRaises(frappe.ValidationError):
+			oc.report_call_device("")
+
+	def test_status_derivation(self):
+		now = self.now
+		base = {"last_seen": now, "tracking": 1, "permission": "granted", "last_sync_at": now, "calls_seen_48h": 3}
+		d = oc.derive_device_status
+		self.assertEqual(d(base, now), "ok")
+		self.assertEqual(d({**base, "last_seen": now - timedelta(hours=3)}, now), "stale")
+		self.assertEqual(d({**base, "tracking": 0}, now), "not_tracked")
+		self.assertEqual(d(base, now, True), "not_tracked")
+		self.assertEqual(d({**base, "permission": "denied"}, now), "permission_off")
+		self.assertEqual(d({**base, "last_sync_at": now - timedelta(hours=1)}, now), "not_syncing")
+		self.assertEqual(d({**base, "calls_seen_48h": 0}, now), "no_calls")
+
+	def test_get_call_devices_shapes_scope_and_access(self):
+		oc.report_call_device(self.DEV, "granted", 1, last_sync_ms=ms(self.now), calls_seen_48h=2)
+		res = oc.get_call_devices()
+		mine = [x for x in res["devices"] if x["device_id"] == self.DEV][0]
+		self.assertEqual(
+			set(mine),
+			{"device_id", "user", "full_name", "pos_profile", "permission", "tracking", "app_build", "last_seen",
+			 "last_sync_at", "last_call_at", "calls_seen_48h", "uploads_48h", "status"},
+		)
+		self.assertEqual(mine["status"], "not_tracked")  # Administrator is a manager-tier login
+		self.assertEqual(mine["uploads_48h"], 0)
+		with patch.object(oc, "_manager_scope", return_value=(True, {"Other Branch"})):
+			self.assertEqual([x for x in oc.get_call_devices()["devices"] if x["device_id"] == self.DEV], [])
+		with patch.object(oc, "_manager_scope", return_value=(False, set())):
+			with self.assertRaises(frappe.PermissionError):
+				oc.get_call_devices()
+
+	def test_silent_logins_are_staff_without_a_device_row(self):
+		rows = frappe.db.sql(
+			"""SELECT u.name, pu.parent FROM `tabUser` u
+			   JOIN `tabHas Role` hr ON hr.parent = u.name AND hr.parenttype = 'User' AND hr.role IN ('POS User', 'Jarz POS Staff')
+			   JOIN `tabPOS Profile User` pu ON pu.user = u.name AND pu.parenttype = 'POS Profile'
+			   WHERE u.enabled = 1 AND u.name NOT IN ('Administrator', 'Guest') LIMIT 1""",
+			as_dict=True,
+		)
+		if not rows:
+			self.skipTest("no branch staff login on this site")
+		user, branch = rows[0].name, rows[0].parent
+		old = frappe.db.get_value("User", user, "last_active")
+		frappe.db.set_value("User", user, "last_active", self.now - timedelta(hours=1), update_modified=False)
+		try:
+			tier = set(frappe.get_roles(user)) & {"JARZ Manager", "System Manager", "jarz line manager", "JARZ line manager"}
+			names = {s["user"] for s in oc.get_call_devices()["silent_logins"]}
+			if tier:
+				self.assertNotIn(user, names)
+			else:
+				self.assertIn(user, names)
+				entry = [s for s in oc.get_call_devices()["silent_logins"] if s["user"] == user][0]
+				self.assertIn(branch, entry["branches"])
+				with patch.object(oc, "_manager_scope", return_value=(True, {"Other Branch"})):
+					self.assertNotIn(user, {s["user"] for s in oc.get_call_devices()["silent_logins"]})
+				# once it reports, it is no longer silent
+				frappe.set_user(user)
+				try:
+					oc.report_call_device(self.DEV + "-s", "granted", 1)
+				finally:
+					frappe.set_user("Administrator")
+				self.assertNotIn(user, {s["user"] for s in oc.get_call_devices()["silent_logins"]})
+		finally:
+			frappe.db.set_value("User", user, "last_active", old, update_modified=False)

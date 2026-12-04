@@ -905,3 +905,227 @@ def get_call_compliance(from_date=None, to_date=None, pos_profile=None):
 		"by_user": by_user,
 		"uncalled": uncalled[:UNCALLED_LIMIT],
 	}
+
+
+# ── device heartbeat ──────────────────────────────────────────────────────
+
+DEVICE_DOCTYPE = "Jarz Call Device"
+_PERMISSIONS = ("granted", "denied", "permanently_denied", "unsupported")
+STALE_AFTER_HOURS = 2
+SYNC_FRESH_MINUTES = 30
+SILENT_WINDOW_HOURS = 48
+_STAFF_ROLES = ("POS User", "Jarz POS Staff")
+
+
+def _opt_ms(value: Any) -> datetime | None:
+	"""Epoch ms -> site datetime, or None for anything unusable (never raises)."""
+	try:
+		if value in (None, "", 0, "0"):
+			return None
+		dt = epoch_ms_to_site_datetime(float(value))
+		return dt if dt.year >= 2000 else None
+	except Exception:
+		return None
+
+
+def _opt_str(value: Any, limit: int = 140) -> str | None:
+	text = str(value).strip()[:limit] if value not in (None, "") else ""
+	return text or None
+
+
+def _request_build() -> int | None:
+	try:
+		from jarz_pos.api.app_release import BUILD_HEADER, _as_build_number
+
+		headers = getattr(getattr(frappe.local, "request", None), "headers", None)
+		return _as_build_number(headers.get(BUILD_HEADER)) if headers is not None else None
+	except Exception:
+		return None
+
+
+@frappe.whitelist()
+def report_call_device(
+	device_id=None,
+	permission=None,
+	tracking=0,
+	pos_profile=None,
+	last_sync_ms=None,
+	last_call_ms=None,
+	calls_seen_48h=None,
+	platform=None,
+	device_model=None,
+):
+	"""Heartbeat from the app: what call tracking is doing on this phone.
+
+	Any logged-in user. One upsert by ``device_id`` (a device now used by another
+	login is overwritten), a single UPDATE or INSERT. Bad optional values are
+	ignored rather than raised.
+	"""
+	user = frappe.session.user
+	if not user or user == "Guest":
+		frappe.throw(_("Login required"), frappe.PermissionError)
+	device_id = _opt_str(device_id)
+	if not device_id:
+		frappe.throw(_("device_id is required"))
+
+	values: dict[str, Any] = {
+		"user": user,
+		"full_name": _opt_str(frappe.db.get_value("User", user, "full_name") or user),
+		"tracking": 1 if cint(tracking) else 0,
+		"last_seen": now_datetime().replace(microsecond=0),
+	}
+	perm = str(permission or "").strip().lower()
+	if perm in _PERMISSIONS:
+		values["permission"] = perm
+	hint = _opt_str(pos_profile)
+	if hint and frappe.db.exists("POS Profile", hint):
+		values["pos_profile"] = hint
+	build = _request_build()
+	if build is not None:
+		values["app_build"] = build
+	for field, val in (("last_sync_at", _opt_ms(last_sync_ms)), ("last_call_at", _opt_ms(last_call_ms))):
+		if val:
+			values[field] = val
+	if calls_seen_48h not in (None, ""):
+		try:
+			values["calls_seen_48h"] = max(int(float(calls_seen_48h)), 0)
+		except Exception:
+			pass
+	for field, val in (("platform", _opt_str(platform, 40)), ("device_model", _opt_str(device_model))):
+		if val:
+			values[field] = val
+
+	name = frappe.db.get_value(DEVICE_DOCTYPE, {"device_id": device_id}, "name")
+	if name:
+		frappe.db.set_value(DEVICE_DOCTYPE, name, values)
+		return {"ok": True}
+	try:
+		frappe.db.savepoint("call_device")
+		frappe.get_doc({"doctype": DEVICE_DOCTYPE, "device_id": device_id, **values}).insert(ignore_permissions=True)
+	except (frappe.DuplicateEntryError, UniqueValidationError):
+		frappe.db.rollback(save_point="call_device")
+		name = frappe.db.get_value(DEVICE_DOCTYPE, {"device_id": device_id}, "name")
+		if name:
+			frappe.db.set_value(DEVICE_DOCTYPE, name, values)
+	return {"ok": True}
+
+
+def derive_device_status(dev: dict, now: datetime, is_manager_login: bool = False) -> str:
+	"""stale > not_tracked > permission_off > not_syncing > no_calls > ok."""
+	seen = dev.get("last_seen")
+	if not seen or get_datetime(seen) < now - timedelta(hours=STALE_AFTER_HOURS):
+		return "stale"
+	if is_manager_login or not cint(dev.get("tracking")):
+		return "not_tracked"
+	if dev.get("permission") != "granted":
+		return "permission_off"
+	synced = dev.get("last_sync_at")
+	if not synced or abs(get_datetime(seen) - get_datetime(synced)) > timedelta(minutes=SYNC_FRESH_MINUTES):
+		return "not_syncing"
+	if cint(dev.get("calls_seen_48h")) == 0:
+		return "no_calls"
+	return "ok"
+
+
+@frappe.whitelist()
+def get_call_devices():
+	"""Every phone's call-tracking state, plus branch logins that never reported (manager tier).
+
+	Status: ``stale`` (not seen for 2 h), ``not_tracked`` (manager-tier login or
+	tracking off), ``permission_off``, ``not_syncing`` (granted but the last
+	upload is more than 30 min behind last_seen; an addition to the five asked
+	for), ``no_calls`` (synced, but the phone saw no calls in 48 h), ``ok``.
+	"""
+	from jarz_pos.constants import ROLES
+
+	scope = _require_manager_scope()
+	now = now_datetime()
+	if not frappe.db.table_exists(DEVICE_DOCTYPE):
+		return {"devices": [], "silent_logins": []}
+
+	tier_roles = tuple(set(ROLES.LINE_MANAGER_TIER) | {ROLES.JARZ_MANAGER, ROLES.SYSTEM_MANAGER, ROLES.ADMINISTRATOR})
+	devices = frappe.get_all(
+		DEVICE_DOCTYPE,
+		fields=["device_id", "user", "full_name", "pos_profile", "permission", "tracking", "app_build",
+		        "platform", "device_model", "last_seen", "last_sync_at", "last_call_at", "calls_seen_48h"],
+		order_by="last_seen desc",
+		limit=0,
+	)
+	users = sorted({d["user"] for d in devices if d.get("user")})  # logins that already reported
+
+	branches: dict[str, set[str]] = {}
+	for r in frappe.db.sql(
+		"""SELECT pu.user, pu.parent FROM `tabPOS Profile User` pu
+		   JOIN `tabPOS Profile` p ON p.name = pu.parent AND p.disabled = 0
+		   WHERE pu.parenttype = 'POS Profile'""",
+		as_dict=True,
+	):
+		branches.setdefault(r["user"], set()).add(r["parent"])
+	tier_users: set[str] = set()
+	staff_users: set[str] = set()
+	for r in frappe.db.sql(
+		"SELECT parent, role FROM `tabHas Role` WHERE parenttype = 'User' AND role IN %(roles)s",
+		{"roles": tier_roles + _STAFF_ROLES},
+		as_dict=True,
+	):
+		(tier_users if r["role"] in tier_roles else staff_users).add(r["parent"])
+
+	uploads: dict[str, int] = {}
+	if _table_ready():
+		for r in frappe.db.sql(
+			f"""SELECT device_id, COUNT(*) AS n FROM `tab{CALL_DOCTYPE}`
+			    WHERE creation >= %(since)s AND IFNULL(device_id, '') != '' GROUP BY device_id""",
+			{"since": now - timedelta(hours=SILENT_WINDOW_HOURS)},
+			as_dict=True,
+		):
+			uploads[r["device_id"]] = cint(r["n"])
+
+	def _visible(profile_names: set[str]) -> bool:
+		return scope is None or bool(profile_names & scope)
+
+	out = []
+	for d in devices:
+		own = branches.get(d.get("user"), set())
+		hint = {d["pos_profile"]} if d.get("pos_profile") else set()
+		if not _visible(own | hint):
+			continue
+		out.append(
+			{
+				"device_id": d["device_id"],
+				"user": d.get("user"),
+				"full_name": d.get("full_name"),
+				"pos_profile": d.get("pos_profile"),
+				"permission": d.get("permission"),
+				"tracking": bool(cint(d.get("tracking"))),
+				"app_build": d.get("app_build"),
+				"last_seen": _iso(d.get("last_seen")),
+				"last_sync_at": _iso(d.get("last_sync_at")),
+				"last_call_at": _iso(d.get("last_call_at")),
+				"calls_seen_48h": d.get("calls_seen_48h"),
+				"uploads_48h": uploads.get(d["device_id"], 0),
+				"status": derive_device_status(d, now, d.get("user") in tier_users),
+			}
+		)
+
+	# Branch logins that never opened the updated app's tracking.
+	silent = []
+	candidates = sorted(staff_users - tier_users - set(users))
+	if candidates:
+		for u in frappe.db.sql(
+			"""SELECT name, full_name, last_active FROM `tabUser`
+			   WHERE enabled = 1 AND name IN %(names)s AND last_active >= %(since)s
+			   ORDER BY last_active DESC""",
+			{"names": tuple(candidates), "since": now - timedelta(hours=SILENT_WINDOW_HOURS)},
+			as_dict=True,
+		):
+			own = branches.get(u["name"], set())
+			if own and _visible(own):
+				silent.append(
+					{
+						"user": u["name"],
+						"full_name": u.get("full_name") or u["name"],
+						"branches": sorted(own),
+						"last_active": _iso(u.get("last_active")),
+					}
+				)
+	return {"devices": out, "silent_logins": silent}
