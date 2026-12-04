@@ -33,14 +33,24 @@ def normalize(value: Any) -> str | None:
 	return code if code in LANGS else None
 
 
+_NOISE = re.compile(r"https?://\S+|www\.\S+|[@#]\S+")
+
+
 def detect(text: Any) -> str | None:
-	"""The language of ``text`` by its letters (digits and punctuation are ignored); ``None`` when undecided."""
-	value = str(text or "")
-	arabic = len(_ARABIC.findall(value))
-	latin = len(_LATIN.findall(value))
-	if arabic == latin:
+	"""The language of ``text`` by its WORDS, weighted to Arabic; ``None`` when undecided.
+
+	Staff write Arabic sentences with English item names ("عملنا 40 Blueberry Medium"), links and times ("7pm"):
+	Arabic script also drops short vowels, so counting letters would call those English. URLs, @handles and #tags
+	are ignored; a message is Arabic when it has 2+ Arabic words or Arabic is at least 30% of its words.
+	"""
+	words = _NOISE.sub(" ", str(text or "")).split()
+	arabic = sum(1 for w in words if _ARABIC.search(w))
+	latin = sum(1 for w in words if not _ARABIC.search(w) and _LATIN.search(w))
+	if not arabic and not latin:
 		return None
-	return "ar" if arabic > latin else "en"
+	if arabic >= 2 or arabic >= 0.3 * (arabic + latin):
+		return "ar"
+	return "en"
 
 
 def user_language(user: str | None) -> str | None:

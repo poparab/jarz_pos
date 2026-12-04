@@ -20,6 +20,12 @@ class DetectTest(unittest.TestCase):
 		self.assertEqual(L.detect("عملنا 40 مانجو"), "ar")
 		self.assertEqual(L.detect("عملنا 30 mango medium وبعتنا 10 للدقي"), "ar")
 		self.assertEqual(L.detect("make 30 medium mango and send 10 to دقي"), "en")
+		# Arabic sentences carrying English item names, links or times stay Arabic (word count, Arabic-weighted)
+		self.assertEqual(L.detect("عملنا 40 Blueberry Medium"), "ar")
+		self.assertEqual(L.detect("نزلت الستوري، ده اللينك https://www.instagram.com/stories/jarz.eg/1"), "ar")
+		self.assertEqual(L.detect("خليها 7pm"), "ar")
+		self.assertEqual(L.detect("send 20 Tiramisu Medium to Dokki tomorrow"), "en")
+		self.assertIsNone(L.detect("https://example.com #tag @x"))
 		self.assertIsNone(L.detect("40"))
 		self.assertIsNone(L.detect(""))
 
