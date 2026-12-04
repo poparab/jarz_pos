@@ -921,6 +921,143 @@ def _user_names(users: Iterable[str]) -> dict[str, str]:
 	return names
 
 
+DUPLICATE_LOOKBACK_DAYS = 3
+_DUPLICATE_MAX = 10
+
+
+def find_possible_duplicates(
+	source: str,
+	target: str,
+	item_codes: Iterable[str],
+	since: Any = None,
+	exclude_entries: Iterable[str] = (),
+	exclude_handovers: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+	"""Documents that may already cover a ``source -> target`` move of any of ``item_codes``.
+
+	Pending Jarz Stock Handovers on the route (or a pending send out of ``source``
+	not yet matched to a destination), and Material Transfer Stock Entries posted
+	``source -> target`` since ``since`` (default: now minus ``DUPLICATE_LOOKBACK_DAYS``),
+	including those a confirmed handover posted through transit. Each entry lists
+	only the overlapping items. Newest first, at most 10. Read-only.
+	"""
+	wanted = {str(c) for c in item_codes if c}
+	if not source or not target or not wanted:
+		return []
+	since = get_datetime(since) if since else _now() - timedelta(days=DUPLICATE_LOOKBACK_DAYS)
+	skip_se = {n for n in exclude_entries if n}
+	skip_h = {n for n in exclude_handovers if n}
+	found: list[dict[str, Any]] = []
+	codes = sorted(wanted)
+
+	if _doctype_ready():
+		intended = _has_intended_column()
+		cond = "(h.to_warehouse = %(target)s OR (IFNULL(h.to_warehouse, '') = ''"
+		if intended:
+			cond += " AND (IFNULL(h.intended_to_warehouse, '') IN ('', %(target)s))"
+		cond += "))"
+		pending = frappe.db.sql(
+			f"""
+			SELECT h.name, h.creation, h.declared_by, h.owner
+			FROM `tabJarz Stock Handover` h
+			WHERE h.status = %(status)s AND h.from_warehouse = %(source)s AND {cond}
+			ORDER BY h.creation DESC LIMIT 50
+			""",
+			{"status": STATUS_PENDING, "source": source, "target": target},
+			as_dict=True,
+		)
+		pending = [r for r in pending or [] if r.get("name") not in skip_h]
+		items = _load_items([r.get("name") for r in pending])
+		for r in pending:
+			hit = [
+				{"item_code": i.get("item_code"), "item_name": i.get("item_name") or i.get("item_code"), "qty": flt(i.get("qty"))}
+				for i in items.get(r.get("name"), [])
+				if i.get("item_code") in wanted
+			]
+			if hit:
+				who = r.get("declared_by") or r.get("owner")
+				found.append(
+					{
+						"reference": r.get("name"),
+						"doctype": DOCTYPE,
+						"state": "pending",
+						"created_at": r.get("creation"),
+						"posting_date": None,
+						"by": who,
+						"items": hit,
+					}
+				)
+
+	rows = frappe.db.sql(
+		"""
+		SELECT se.name, se.creation, se.owner, se.posting_date,
+			d.item_code, d.item_name, d.qty
+		FROM `tabStock Entry` se
+		INNER JOIN `tabStock Entry Detail` d ON d.parent = se.name
+		WHERE se.docstatus = 1 AND se.stock_entry_type = 'Material Transfer'
+			AND se.creation >= %(since)s
+			AND d.s_warehouse = %(source)s AND d.t_warehouse = %(target)s
+			AND d.item_code IN %(codes)s
+		ORDER BY se.creation DESC LIMIT 200
+		""",
+		{"since": since, "source": source, "target": target, "codes": tuple(codes)},
+		as_dict=True,
+	)
+	if _doctype_ready():
+		# A confirmed handover that went through transit: the Stock Entry that
+		# reached the target left the transit warehouse, not ``source``.
+		rows = list(rows or []) + list(
+			frappe.db.sql(
+				"""
+				SELECT se.name, se.creation, se.owner, se.posting_date,
+					d.item_code, d.item_name, d.qty
+				FROM `tabJarz Stock Handover` h
+				INNER JOIN `tabStock Entry` se ON se.name = h.stock_entry
+				INNER JOIN `tabStock Entry Detail` d ON d.parent = se.name
+				WHERE h.status = %(status)s AND h.from_warehouse = %(source)s
+					AND h.to_warehouse = %(target)s AND h.confirmed_at >= %(since)s
+					AND IFNULL(h.transit_warehouse, '') != ''
+					AND se.docstatus = 1 AND d.s_warehouse = h.transit_warehouse
+					AND d.t_warehouse = %(target)s AND d.item_code IN %(codes)s
+				ORDER BY h.confirmed_at DESC LIMIT 200
+				""",
+				{"status": STATUS_CONFIRMED, "source": source, "target": target, "since": since, "codes": tuple(codes)},
+				as_dict=True,
+			)
+			or []
+		)
+	by_se: dict[str, dict[str, Any]] = {}
+	for r in rows or []:
+		name = r.get("name")
+		if name in skip_se:
+			continue
+		entry = by_se.get(name)
+		if entry is None:
+			entry = {
+				"reference": name,
+				"doctype": "Stock Entry",
+				"state": "posted",
+				"created_at": r.get("creation"),
+				"posting_date": str(r.get("posting_date")) if r.get("posting_date") else None,
+				"by": r.get("owner"),
+				"items": [],
+			}
+			by_se[name] = entry
+		if not any(i["item_code"] == r.get("item_code") for i in entry["items"]):
+			entry["items"].append(
+				{"item_code": r.get("item_code"), "item_name": r.get("item_name") or r.get("item_code"), "qty": flt(r.get("qty"))}
+			)
+	found.extend(by_se.values())
+
+	found.sort(key=lambda e: get_datetime(e["created_at"]) if e.get("created_at") else since, reverse=True)
+	found = found[:_DUPLICATE_MAX]
+	names = _user_names(e.get("by") for e in found)
+	for e in found:
+		e["by_name"] = names.get(e.get("by")) or e.get("by")
+		e["created_at"] = _iso(e.get("created_at"))
+	return found
+
+
 def _kind(row: Any) -> str:
 	"""``Dispatch`` or ``Handover`` (a row with no ``kind`` is a one-to-one handover)."""
 	return DOC_KIND_DISPATCH if _g(row, "kind") == DOC_KIND_DISPATCH else DOC_KIND_HANDOVER
@@ -3005,6 +3142,7 @@ def respond(
 	reason: str | None = None,
 	pos_profile: str | None = None,
 	act_as: str | None = None,
+	check_duplicates: Any = 0,
 ) -> dict[str, Any]:
 	action = (action or "").strip().lower()
 	if action not in ("confirm", "change", "reject"):
@@ -3039,6 +3177,19 @@ def respond(
 			frappe.PermissionError,
 		)
 	_refuse_other_side(doc, actor, awaiting_side, _("answer"))
+
+	if action == "confirm" and cint(check_duplicates):
+		since = get_datetime(doc.declared_at or doc.creation) - timedelta(days=DUPLICATE_LOOKBACK_DAYS)
+		dups = find_possible_duplicates(
+			doc.from_warehouse,
+			doc.to_warehouse,
+			[row.item_code for row in doc.items],
+			since=since,
+			exclude_entries=[n for n in (doc.get("stock_entry"), doc.get("transit_entry")) if n],
+			exclude_handovers=[doc.name],
+		)
+		if dups:
+			return {"ok": False, "needs_confirmation": True, "possible_duplicates": dups}
 
 	if action == "confirm":
 		_append_actor_log(doc, actor, awaiting_side, ACTION_CONFIRM)

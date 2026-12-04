@@ -113,10 +113,22 @@ def respond(
 	reason: str | None = None,
 	pos_profile: str | None = None,
 	act_as: str | None = None,
+	check_duplicates: Any = 0,
 ) -> dict[str, Any]:
-	"""Answer a pending handover: ``confirm`` (posts the transfer), ``change`` (new qtys) or ``reject``."""
+	"""Answer a pending handover: ``confirm`` (posts the transfer), ``change`` (new qtys) or ``reject``.
+
+	``check_duplicates=1`` on a confirm returns ``{"ok": False, "needs_confirmation": True,
+	"possible_duplicates": [...]}`` without posting when a Stock Entry already moved the same items on
+	this route; the client then re-sends with ``check_duplicates=0`` to confirm anyway.
+	"""
 	return service.respond(
-		name, action, lines=lines, reason=reason, pos_profile=pos_profile, **_act(act_as)
+		name,
+		action,
+		lines=lines,
+		reason=reason,
+		pos_profile=pos_profile,
+		check_duplicates=check_duplicates,
+		**_act(act_as),
 	)
 
 

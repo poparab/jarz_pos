@@ -392,6 +392,7 @@ def submit_transfer(
 	posting_date: str | None = None,
 	direct: Any = 0,
 	carton_plan: Any = None,
+	check_duplicates: Any = 0,
 ) -> dict[str, Any]:
 	"""Create a Stock Entry (Material Transfer) between warehouses for given items.
 
@@ -411,6 +412,11 @@ def submit_transfer(
 	for it is refused rather than silently sent down the handover path.
 
 	Transfers touching no branch keep posting immediately, unchanged.
+
+	``check_duplicates=1`` on a branch direct post first looks for a pending handover or a recent Stock
+	Entry on the same route with overlapping items; if any, nothing is posted or claimed and the reply is
+	``{"ok": False, "needs_confirmation": True, "possible_duplicates": [...]}``. The client re-sends with
+	``check_duplicates=0`` to go ahead anyway. Old clients never send it.
 
 	``carton_plan`` (JSON string or dict, optional) is the factory's carton packing
 	plan; it is stored on the pending handover only and silently dropped when it
@@ -460,6 +466,13 @@ def submit_transfer(
 			)
 		if shortage:
 			frappe.throw(shortage)
+
+	if branch and direct and cint(check_duplicates):
+		dups = handover_service.find_possible_duplicates(
+			source_warehouse, target_warehouse, [ln["item_code"] for ln in cleaned]
+		)
+		if dups:
+			return {"ok": False, "needs_confirmation": True, "possible_duplicates": dups}
 
 	# A repeat tap while the server is slow must not move the stock twice
 	# (or open a second pending handover for the same goods).
