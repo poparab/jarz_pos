@@ -34,7 +34,10 @@ def search_items(query: str = "", kind: str = "", limit: int = 20, pos_profile: 
 def search_refs(kind: str = "", query: str = "", limit: int = 20) -> dict[str, Any]:
 	"""Pickers for the Release 2 cards: ``{"results": [{"value", "label", "sub"}]}``.
 
-	``kind``: recurring, employee, party, user, invoice, label, shift_type or customer.
+	``kind``: recurring, employee, party, user, invoice, label, shift_type, customer or task.
+	``task`` (Version 7) lists the caller's visible open tasks as ``{"value": name, "label": title, "sub" /
+	"description": "assignee . status"}``; ``query`` is searched by the board itself (``get_board(search=)``: title,
+	description, name), so a task outside the assistant catalog's top 40 can still be picked.
 	"""
 	return svc.search_refs(frappe.session.user, kind=kind, query=query, limit=limit)
 

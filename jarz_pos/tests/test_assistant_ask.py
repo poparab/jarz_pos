@@ -1987,3 +1987,130 @@ class V5WiringTests(unittest.TestCase):
 		sent = [t["name"] for t in client.calls[0]["tools"]]
 		for name in V5_TOOLS:
 			self.assertIn(name, sent)
+
+
+# ── version 7: task board tools ─────────────────────────────────────────────────────────────────
+
+V7_TOOLS = ("get_tasks", "get_task_detail")
+
+
+def card(name, title, status="To Do", who="ahmed@x.com", whoname="Ahmed", due=None, overdue=False, done=0, total=0):
+	return {
+		"name": name, "title": title, "status": status, "priority": "Normal", "assigned_to": who,
+		"assigned_to_name": whoname, "due_date": due, "is_overdue": overdue,
+		"subtasks_done": done, "subtasks_total": total,
+	}
+
+
+BOARD = {
+	"columns": {
+		"To Do": [card("T-1", "Fix freezer", due="2026-12-10"), card("T-2", "Order cups", who="mona@x.com", whoname="Mona")],
+		"In Progress": [card("T-3", "Clean oven", "In Progress", due="2026-12-01", overdue=True, done=1, total=3)],
+		"In Review": [],
+		"Done": [card("T-4", "Old thing", "Done")],
+	},
+	"counts": {},
+}
+
+
+def task_payload():
+	return {
+		"task": {**card("T-1", "Fix freezer", "In Progress", due="2026-12-02", overdue=True), "description": "  the   freezer\nis warm ", "branch": "Dokki", "started_on": "2026-12-01", "created_by": "boss", "created_by_name": "Boss"},
+		"subtasks": [
+			{"id": "s1", "title": "Call tech", "assigned_to_name": "Ahmed", "is_done": True, "due_date": None, "is_overdue": False},
+			{"id": "s2", "title": "Buy part", "assigned_to_name": None, "is_done": False, "due_date": "2026-12-01", "is_overdue": True},
+		],
+		"entries": [{"kind": "Log", "author": "a", "author_name": f"U{i}", "content": f"note {i}", "creation": f"2026-12-0{i + 1}", "event": None} for i in range(7)],
+	}
+
+
+class V7TaskTests(unittest.TestCase):
+	def setUp(self):
+		self.api = mock.Mock()
+		self.api.get_board.return_value = BOARD
+		self.api.get_task.return_value = task_payload()
+		p = mock.patch.object(ask, "_tasks_api", return_value=self.api)
+		p.start()
+		self.addCleanup(p.stop)
+		self.a = access(LINE, profiles={"D": "D"})
+
+	def test_overdue_first_and_counts(self):
+		res = ask.tool_get_tasks(self.a, {})
+		self.assertEqual([t["name"] for t in res["tasks"]], ["T-3", "T-1", "T-4", "T-2"])
+		self.assertEqual(res["total"], 4)
+		self.assertEqual(res["overdue"], 1)
+		self.assertEqual(res["by_status"], {"In Progress": 1, "To Do": 2, "Done": 1})
+		self.assertEqual(res["tasks"][0]["subtasks_total"], 3)
+		self.assertFalse(res["truncated"])
+
+	def test_overdue_only_and_search_go_to_the_board(self):
+		ask.tool_get_tasks(self.a, {"overdue_only": True, "search": "freezer"})
+		kw = self.api.get_board.call_args.kwargs
+		self.assertEqual((kw["overdue_only"], kw["search"], kw["view"]), (1, "freezer", "all"))
+		self.assertNotIn("assigned_to", kw)
+
+	def test_assignee_by_name_is_matched_here_by_email_goes_to_the_board(self):
+		res = ask.tool_get_tasks(self.a, {"assigned_to": "mon"})
+		self.assertEqual([t["name"] for t in res["tasks"]], ["T-2"])
+		ask.tool_get_tasks(self.a, {"assigned_to": "ahmed@x.com"})
+		self.assertEqual(self.api.get_board.call_args.kwargs["assigned_to"], "ahmed@x.com")
+
+	def test_status_filter(self):
+		res = ask.tool_get_tasks(self.a, {"status": "in progress"})
+		self.assertEqual([t["name"] for t in res["tasks"]], ["T-3"])
+		self.assertIn("error", ask.tool_get_tasks(self.a, {"status": "Nope"}))
+
+	def test_limit_caps_rows(self):
+		self.api.get_board.return_value = {"columns": {"To Do": [card(f"T{i}", f"t{i}") for i in range(30)]}}
+		res = ask.tool_get_tasks(self.a, {"limit": 100})
+		self.assertEqual(len(res["tasks"]), 20)
+		self.assertEqual(res["total"], 30)
+		self.assertTrue(res["truncated"])
+		self.assertLessEqual(len(ask.cap_result(res)), ask.TOOL_RESULT_CHARS)
+
+	def test_detail_last_five_entries_and_subtasks(self):
+		res = ask.tool_get_task_detail(self.a, {"name": "T-1"})
+		self.assertEqual(res["status"], "In Progress")
+		self.assertEqual(res["description"], "the freezer is warm")
+		self.assertEqual(res["entries_total"], 7)
+		self.assertEqual([e["text"] for e in res["last_entries"]], [f"note {i}" for i in range(2, 7)])
+		self.assertEqual((res["subtasks_done"], res["subtasks_total"]), (1, 2))
+		self.assertTrue(res["subtasks"][1]["overdue"])
+		self.assertEqual(res["assignee"], "Ahmed")
+
+	def test_detail_errors(self):
+		self.assertIn("error", ask.tool_get_task_detail(self.a, {}))
+		class DoesNotExistError(Exception):
+			pass
+		self.api.get_task.side_effect = DoesNotExistError()
+		self.assertEqual(ask.tool_get_task_detail(self.a, {"name": "X"})["error"], "task not found")
+
+	def test_board_permission_error_becomes_not_allowed(self):
+		self.api.get_board.side_effect = frappe.PermissionError()
+		self.api.get_task.side_effect = frappe.PermissionError()
+		self.assertEqual(ask.run_tool(access(MANAGER), "get_tasks", {}), {"error": "not allowed"})
+		self.assertEqual(ask.run_tool(access(MANAGER), "get_task_detail", {"name": "T-1"}), {"error": "not allowed"})
+
+	def test_gate_and_refusal_never_calls_the_board(self):
+		for roles, ok in ((MANAGER, True), (LINE, True), (PURCHASER, False), (FLOOR, False), (POS_USER, False), (NOBODY, False)):
+			a = access(roles, profiles={"D": "D"})
+			for name in V7_TOOLS:
+				self.assertEqual(a.allows(name), ok, (roles, name))
+		with mock.patch.object(ask.Access, "board", new_callable=mock.PropertyMock, return_value=False):
+			self.assertEqual(ask.run_tool(access(MANAGER), "get_tasks", {}), {"error": "not allowed"})
+		self.api.get_board.assert_not_called()
+
+	def test_full_access_user_outside_the_roles_is_allowed(self):
+		with mock.patch("jarz_pos.services.task_board.get_full_access_users", return_value=["someone@example.com"]):
+			self.assertTrue(access(NOBODY).allows("get_tasks"))
+
+	def test_wiring_prompt_and_summaries(self):
+		for name in V7_TOOLS:
+			self.assertIn(name, ask.TOOL_NAMES)
+		self.assertEqual(set(ask.TOOL_FUNCS), set(ask.TOOL_NAMES))
+		self.assertEqual(set(ask.TOOL_DEFS), set(ask.TOOL_NAMES))
+		text = ask._system_prompt(access(MANAGER), list(ask.TOOL_NAMES), "ar")
+		self.assertIn("التاسكات المتأخرة", text)
+		self.assertIn("get_task_detail", text)
+		self.assertIn("4", ask.summarize_call("get_tasks", {}, {"total": 4, "overdue": 1}))
+		self.assertNotIn("\n", ask.summarize_call("get_task_detail", {}, {"title": "x", "status": "Done"}))

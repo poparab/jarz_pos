@@ -48,7 +48,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Kind",
-   "options": "purchase_invoice\nexpense\nproduction\ninventory_count\npurchase_request\nsupplier_payment\nstock_transfer\nmonthly_payment\njourney_note\nnew_lead\ntask\norder_note\nlabel_order\nroster_change\napproval\nundo\ndelivery\nsales_order\ncash_transfer\nstock_question\nbusiness_question\nask\nunsupported"
+   "options": "purchase_invoice\nexpense\nproduction\ninventory_count\npurchase_request\nsupplier_payment\nstock_transfer\nmonthly_payment\njourney_note\nnew_lead\ntask\norder_note\nlabel_order\nroster_change\napproval\nundo\ndelivery\nsales_order\ncash_transfer\ntask_update\nstock_question\nbusiness_question\nask\nunsupported"
   },
   {
    "description": "Name of the first request of the same voice note / text (all actions of one note share it).",

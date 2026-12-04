@@ -63,6 +63,8 @@ TOOL_NAMES = (
 	"get_customer_stats",
 	"get_where_used",
 	"convert_units",
+	"get_tasks",
+	"get_task_detail",
 	"calculate",
 )
 
@@ -94,6 +96,7 @@ Rules:
 - A recipe's `bom_yield` is what ONE batch (one run of the recipe: ضربة / باتش / حلة / عجنة / دفعة) makes, in `bom_uom`. For a jar or finished product it is 1 unit, but for a mix or base it can be many (for example 13.674 Kg of biscuit per batch). `get_recipe` scales it to what you ask: pass `batches` for "N ضربات / N batches" (it multiplies the yield for you) or `qty` for a quantity of the finished item in its stock unit; it already converts units. NEVER pass the number of batches as `qty`. Always say the yield per batch in the answer when the question is about batches. When the user wants to swap one ingredient between two products, get both recipes, work out how much of that ingredient the target needs, and how many units of the other product that is (round UP to whole units, and mention the unit count just below that falls short).
 - "How many X can we make" = stock on hand of the limiting ingredient divided by the ingredient per unit (round DOWN); use get_stock and get_recipe. For batches it is the same with batches=1: "عندنا زبدة تكفي كام ضربة بسكويت" = get_stock(butter) divided by the butter line of get_recipe(biscuit, batches=1), rounded down, via `calculate`.
 - "How many jars does one batch of a mix make" (الضربة بتطلع كام برطمان) = `get_where_used(mix)`: it lists the recipes that consume the mix with the mix quantity per ONE unit of each product and `parents_per_batch` (batch yield divided by that quantity); show the working with `calculate`. Use `get_where_used` too for "what uses this ingredient".
+- The task board: "إيه التاسكات المتأخرة؟" = `get_tasks(overdue_only=true)`; "أحمد عنده إيه؟" = `get_tasks(assigned_to="أحمد")` (a name or part of one is fine); a task asked about by title ("تاسك الفريزر وصل لفين؟") = `get_tasks(search="الفريزر")` to find its `name`, then `get_task_detail(name)` for the status, subtasks and the last log entries. Say the status, who has it and the due date; never invent progress that is not in the entries. If the tool says not allowed, the user has no access to the board.
 - Units: stock is kept in the item's stock unit. For "how many cartons / bags / grams" use `convert_units(item_code, qty, from_uom, to_uom)` (or `get_stock` with `uom`), never your own factor; when it says the unit is unknown, say so and ask for the factor. Round purchase counts UP to whole bags / cartons / boxes (`calculate` with ceil).
 - Best sellers / "what sells most" = `get_top_items` (a bundle is counted by the items inside it, never twice). "What is running out / what should we buy" = `get_low_stock` (cover = days of average usage left; transfers between warehouses are not usage). Cost, margin or profit of one item = `get_item_cost` (exploded recipe cost against the selling price). Who works / who is off / who checked in = `get_roster`. Couriers' deliveries and cash = `get_courier_stats`. New vs returning customers and top customers = `get_customer_stats`. Ranges, averages and comparisons always come from these tools, never from memory.
 - When a result has `truncated: true`, say how many were left out (`total` minus the rows shown), for example "showing 14 of 21"; do not apologise.
@@ -352,9 +355,29 @@ class Access:
 			return None
 		return list(dict.fromkeys([*self.profiles().values(), *self.side_warehouses()]))
 
+	@property
+	def board(self) -> bool:
+		"""The task board's own viewer rule: line-manager tier, Administrator, or on the Jarz Task Settings full-access list.
+
+		Only a cheap pre-check so the tool is not offered to people who cannot use it; the board endpoints
+		(`api.tasks.get_board` / `get_task`) re-check and a PermissionError becomes ``not allowed``.
+		"""
+		from jarz_pos.constants import ROLES
+
+		if self._has(ROLES.LINE_MANAGER_TIER) or self.user == ROLES.ADMINISTRATOR:
+			return True
+		try:
+			from jarz_pos.services import task_board
+
+			return self.user in set(task_board.get_full_access_users() or [])
+		except Exception:
+			return False
+
 	def allows(self, tool: str) -> bool:
 		if tool == "calculate":
 			return True
+		if tool in ("get_tasks", "get_task_detail"):
+			return self.board
 		if tool in ("find_items", "get_stock"):
 			return self.stock
 		if tool in ("get_recipe", "get_where_used"):
@@ -2009,6 +2032,123 @@ def tool_get_where_used(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	return result
 
 
+def _tasks_api() -> Any:
+	"""The task board endpoints, called in-process (their own permission checks apply)."""
+	from jarz_pos.api import tasks
+
+	return tasks
+
+
+def _clip(value: Any, limit: int) -> str:
+	text = " ".join(str(value or "").split())
+	return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def tool_get_tasks(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	assigned = str(args.get("assigned_to") or "").strip()[:80]
+	status = str(args.get("status") or "").strip()[:30]
+	search = str(args.get("search") or "").strip()[:80]
+	overdue_only = args.get("overdue_only") in (True, 1, "1", "true", "True")
+	limit = max(1, min(int(_num(args.get("limit")) or 15), 20))
+	call: dict[str, Any] = {"view": "all", "overdue_only": 1 if overdue_only else 0, "search": search or None}
+	if "@" in assigned:
+		call["assigned_to"] = assigned
+	board = _tasks_api().get_board(**call)
+	columns = board.get("columns") or {}
+	if status:
+		wanted = [k for k in columns if k.casefold() == status.casefold()]
+		if not wanted:
+			return {"error": f"unknown status '{status}'", "statuses": list(columns)}
+		columns = {k: columns[k] for k in wanted}
+	needle = assigned.casefold() if assigned and "@" not in assigned else ""
+	rows: list[dict[str, Any]] = []
+	for col, cards in columns.items():
+		for c in cards:
+			if needle and needle not in f"{c.get('assigned_to_name') or ''} {c.get('assigned_to') or ''}".casefold():
+				continue
+			rows.append(
+				{
+					"name": c.get("name"),
+					"title": c.get("title"),
+					"assignee": c.get("assigned_to_name") or c.get("assigned_to"),
+					"status": c.get("status") or col,
+					"priority": c.get("priority"),
+					"due": c.get("due_date"),
+					"overdue": bool(c.get("is_overdue")),
+					"subtasks_done": int(_num(c.get("subtasks_done"))),
+					"subtasks_total": int(_num(c.get("subtasks_total"))),
+				}
+			)
+	rows.sort(key=lambda r: (not r["overdue"], r["due"] or "9999-99-99", str(r["title"] or "")))
+	shown = rows[:limit]
+	by_status: dict[str, int] = {}
+	for r in rows:
+		by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+	return {
+		"tasks": shown,
+		"total": len(rows),
+		"truncated": len(rows) > len(shown),
+		"by_status": by_status,
+		"overdue": sum(1 for r in rows if r["overdue"]),
+		"note": "Done tasks are shown for the last 30 days only; archived tasks are not included.",
+	}
+
+
+def tool_get_task_detail(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	name = str(args.get("name") or "").strip()[:140]
+	if not name:
+		return {"error": "name is required (find it with get_tasks)"}
+	try:
+		data = _tasks_api().get_task(name)
+	except frappe.PermissionError:
+		raise
+	except Exception as exc:
+		if type(exc).__name__ in ("DoesNotExistError", "DoesNotExist"):
+			return {"error": "task not found", "name": name}
+		raise
+	t = data.get("task") or {}
+	subs = data.get("subtasks") or []
+	entries = data.get("entries") or []
+	return {
+		"name": t.get("name") or name,
+		"title": t.get("title"),
+		"status": t.get("status"),
+		"priority": t.get("priority"),
+		"assignee": t.get("assigned_to_name") or t.get("assigned_to"),
+		"created_by": t.get("created_by_name") or t.get("created_by"),
+		"due": t.get("due_date"),
+		"overdue": bool(t.get("is_overdue")),
+		"branch": t.get("branch"),
+		"description": _clip(t.get("description"), 600),
+		"started_on": t.get("started_on"),
+		"completed_on": t.get("completed_on"),
+		"archived": bool(t.get("archived")),
+		"subtasks_done": sum(1 for x in subs if x.get("is_done")),
+		"subtasks_total": len(subs),
+		"subtasks": [
+			{
+				"title": _clip(x.get("title"), 120),
+				"assignee": x.get("assigned_to_name") or x.get("assigned_to"),
+				"done": bool(x.get("is_done")),
+				"due": x.get("due_date"),
+				"overdue": bool(x.get("is_overdue")),
+			}
+			for x in subs[:MAX_ROWS]
+		],
+		"entries_total": len(entries),
+		"last_entries": [
+			{
+				"kind": e.get("kind"),
+				"by": e.get("author_name") or e.get("author"),
+				"at": e.get("creation"),
+				"event": e.get("event"),
+				"text": _clip(e.get("content"), 300),
+			}
+			for e in entries[-5:]
+		],
+	}
+
+
 def tool_calculate(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	return calculate(args.get("expression"))
 
@@ -2030,6 +2170,8 @@ TOOL_FUNCS = {
 	"get_customer_stats": tool_get_customer_stats,
 	"get_where_used": tool_get_where_used,
 	"convert_units": tool_convert_units,
+	"get_tasks": tool_get_tasks,
+	"get_task_detail": tool_get_task_detail,
 	"calculate": tool_calculate,
 }
 
@@ -2164,6 +2306,31 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
 		),
 		"input_schema": _schema({"item_code": _STR, "qty": _NUM, "from_uom": _STR, "to_uom": _STR}, ["item_code", "qty", "from_uom", "to_uom"]),
 	},
+	"get_tasks": {
+		"description": (
+			"Tasks on the team task board (cards), most urgent first: overdue, then by due date. Filters: "
+			"`assigned_to` (a person's name or part of it, or their user id), `status` (To Do / In Progress / "
+			"In Review / Done), `overdue_only`, `search` (title, description or task id). Returns name (id), title, "
+			"assignee, status, priority, due, overdue and subtasks done/total, plus total and per-status counts. "
+			"Only managers and line managers can read the board."
+		),
+		"input_schema": _schema(
+			{
+				"assigned_to": _STR,
+				"status": _STR,
+				"overdue_only": {"type": "boolean"},
+				"search": _STR,
+				"limit": _NUM,
+			}
+		),
+	},
+	"get_task_detail": {
+		"description": (
+			"One task by its `name` (id from get_tasks): status, assignee, due date, description, its subtasks "
+			"(done or not, who) and the last 5 log entries / comments / status changes with who and when."
+		),
+		"input_schema": _schema({"name": _STR}, ["name"]),
+	},
 	"calculate": {
 		"description": (
 			"Exact arithmetic. Use it for EVERY calculation. Supports + - * / // % ** ( ) and "
@@ -2231,6 +2398,10 @@ def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
 		return f"بيدخل في {result.get('item_name') or args.get('item_code')}: {int(_num(result.get('total')))} منتج"
 	if name == "convert_units":
 		return f"تحويل {_fmt(result.get('qty'), 4)} {result.get('from_uom') or ''} → {_fmt(result.get('result'), 4)} {result.get('to_uom') or ''}".strip()
+	if name == "get_tasks":
+		return f"التاسكات: {int(_num(result.get('total')))} ({int(_num(result.get('overdue')))} متأخرة)"
+	if name == "get_task_detail":
+		return f"تاسك {result.get('title') or args.get('name')}: {result.get('status') or '-'}"
 	if name == "calculate":
 		return f"{result.get('expression')} = {result.get('result')}"
 	return name

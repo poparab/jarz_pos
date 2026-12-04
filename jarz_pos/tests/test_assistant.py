@@ -495,6 +495,7 @@ class BootstrapGatesTest(unittest.TestCase):
 				"journey_note": False,
 				"new_lead": False,
 				"task": False,
+				"task_update": False,
 				"order_note": True,
 				"label_order": False,
 				"roster_change": False,

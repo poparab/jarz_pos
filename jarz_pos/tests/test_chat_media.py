@@ -14,6 +14,8 @@ installed. Nothing here can reach OpenAI or Anthropic.
 import base64
 import datetime
 import sys
+import threading
+import time
 import types
 import unittest
 from types import SimpleNamespace
@@ -1046,6 +1048,197 @@ class GeminiFallbackChainTest(unittest.TestCase):
 		self.assertIn("a:", str(ctx.exception))
 		self.assertIn("b:", str(ctx.exception))
 		self.assertNotIn(self.KEY, str(ctx.exception))
+
+
+class GeminiHedgedRaceTest(unittest.TestCase):
+	"""``_post_gemini_chain`` as a hedged race: timing is real, the constants are shrunk."""
+
+	KEY = "AIzaSyFAKEKEY1234567890abcdefghijklmno"
+	CHAIN = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-transcribe", "gemini-3.5-flash-lite"]
+
+	def setUp(self):
+		for name, value in (
+			("GEMINI_HEDGE_SECONDS", 0.3),
+			("GEMINI_PREFER_GRACE_SECONDS", 0.15),
+			("GEMINI_BUDGET_SECONDS", 2.0),
+			("GEMINI_LAST_RESORT_RESERVE_SECONDS", 0.5),
+		):
+			patcher = mock.patch.object(tr, name, value)
+			patcher.start()
+			self.addCleanup(patcher.stop)
+
+	def run_chain(self, plan, models=None):
+		"""*plan*: model -> (delay, text or Exception). Returns (result or error, calls, elapsed)."""
+		calls = []
+
+		def post(key, model, mime, content, instruction):
+			calls.append((model, time.monotonic() - t0))
+			delay, outcome = plan[model]
+			time.sleep(delay)
+			if isinstance(outcome, Exception):
+				raise outcome
+			return outcome
+
+		t0 = time.monotonic()
+		with mock.patch.object(tr, "_post_gemini", side_effect=post):
+			try:
+				out = tr._post_gemini_chain(self.KEY, models or self.CHAIN, "audio/ogg", b"x", "i")
+			except RuntimeError as exc:
+				out = exc
+		return out, dict(calls), time.monotonic() - t0
+
+	def test_preferred_model_answering_before_the_hedge_is_alone(self):
+		out, calls, _t = self.run_chain({"gemini-4-hydrogen": (0.05, "تمام")})
+		self.assertEqual(out, ("تمام", "gemini-4-hydrogen"))
+		self.assertEqual(list(calls), ["gemini-4-hydrogen"])
+
+	def test_fast_failure_starts_the_next_model_at_once(self):
+		plan = {
+			"gemini-4-hydrogen": (0.05, RuntimeError("HTTP 503 UNAVAILABLE")),
+			"gemini-3.8-flash": (0.05, "ثاني"),
+		}
+		out, calls, elapsed = self.run_chain(plan)
+		self.assertEqual(out, ("ثاني", "gemini-3.8-flash"))
+		self.assertLess(calls["gemini-3.8-flash"], tr.GEMINI_HEDGE_SECONDS)
+		self.assertLess(elapsed, 0.28)
+		self.assertNotIn("gemini-3.5-transcribe", calls)
+
+	def test_garbage_text_counts_as_a_failure(self):
+		plan = {"gemini-4-hydrogen": (0.02, "."), "gemini-3.8-flash": (0.02, "تمام")}
+		out, calls, _t = self.run_chain(plan)
+		self.assertEqual(out[1], "gemini-3.8-flash")
+
+	def test_slow_model_gets_a_parallel_hedge_after_the_delay(self):
+		plan = {"gemini-4-hydrogen": (1.0, "بطيء"), "gemini-3.8-flash": (0.05, "سريع")}
+		out, calls, elapsed = self.run_chain(plan)
+		self.assertEqual(out, ("سريع", "gemini-3.8-flash"))
+		self.assertGreaterEqual(calls["gemini-3.8-flash"], tr.GEMINI_HEDGE_SECONDS - 0.02)
+		self.assertLess(elapsed, 0.3 + 0.05 + tr.GEMINI_PREFER_GRACE_SECONDS + 0.1)
+
+	def test_preferred_model_wins_within_the_grace(self):
+		plan = {"gemini-4-hydrogen": (0.4, "الأول"), "gemini-3.8-flash": (0.05, "الثاني")}
+		out, _calls, _t = self.run_chain(plan)  # 3.8 answers at 0.35, hydrogen at 0.40
+		self.assertEqual(out, ("الأول", "gemini-4-hydrogen"))
+
+	def test_later_model_wins_when_the_preferred_misses_the_grace(self):
+		plan = {"gemini-4-hydrogen": (1.2, "الأول"), "gemini-3.8-flash": (0.05, "الثاني")}
+		out, _calls, elapsed = self.run_chain(plan)
+		self.assertEqual(out, ("الثاني", "gemini-3.8-flash"))
+		self.assertLess(elapsed, 0.8)
+
+	def test_last_resort_models_wait_until_both_preferred_failed(self):
+		plan = {
+			"gemini-4-hydrogen": (0.05, RuntimeError("503")),
+			"gemini-3.8-flash": (0.2, RuntimeError("503")),
+			"gemini-3.5-transcribe": (0.05, "آخر"),
+		}
+		out, calls, _t = self.run_chain(plan)
+		self.assertEqual(out, ("آخر", "gemini-3.5-transcribe"))
+		self.assertGreaterEqual(calls["gemini-3.5-transcribe"], 0.05 + 0.2 - 0.02)
+		self.assertNotIn("gemini-3.5-flash-lite", calls)
+
+	def test_last_resort_models_run_one_at_a_time(self):
+		plan = {
+			"gemini-4-hydrogen": (0.01, RuntimeError("503")),
+			"gemini-3.8-flash": (0.01, RuntimeError("503")),
+			"gemini-3.5-transcribe": (0.1, RuntimeError("503")),
+			"gemini-3.5-flash-lite": (0.01, "أخير"),
+		}
+		out, calls, _t = self.run_chain(plan)
+		self.assertEqual(out, ("أخير", "gemini-3.5-flash-lite"))
+		self.assertGreaterEqual(calls["gemini-3.5-flash-lite"], calls["gemini-3.5-transcribe"] + 0.09)
+
+	def test_all_failing_names_every_model_and_no_key(self):
+		plan = {m: (0.01, RuntimeError(f"HTTP 503 {self.KEY}")) for m in self.CHAIN}
+		out, calls, _t = self.run_chain(plan)
+		self.assertIsInstance(out, RuntimeError)
+		for model in self.CHAIN:
+			self.assertIn(f"{model}:", str(out))
+		self.assertNotIn(self.KEY, str(out))
+
+	def test_overall_budget_stops_hanging_models(self):
+		plan = {m: (5.0, "never") for m in self.CHAIN}
+		out, calls, elapsed = self.run_chain(plan)
+		self.assertIsInstance(out, RuntimeError)
+		self.assertLess(elapsed, tr.GEMINI_BUDGET_SECONDS + 0.5)
+		self.assertGreaterEqual(elapsed, tr.GEMINI_BUDGET_SECONDS - 0.1)
+		# the hung preferred models were hedged, and the first last-resort model stood by at the second hedge
+		self.assertIn("gemini-3.8-flash", calls)
+		self.assertIn("gemini-3.5-transcribe", calls)
+		self.assertGreaterEqual(calls["gemini-3.5-transcribe"], 2 * tr.GEMINI_HEDGE_SECONDS - 0.05)
+		self.assertLess(calls["gemini-3.5-transcribe"], 2 * tr.GEMINI_HEDGE_SECONDS + 0.2)
+
+	def test_standby_starts_at_the_second_hedge_and_waits_for_both_preferred_to_fail(self):
+		# hydrogen hangs until 1.0 s, 3.8 starts at 0.3 and fails at 0.9: worst case 0.9 + nothing else
+		plan = {
+			"gemini-4-hydrogen": (1.0, RuntimeError("timeout")),
+			"gemini-3.8-flash": (0.6, RuntimeError("503")),
+			"gemini-3.5-transcribe": (0.05, "احتياطي"),
+		}
+		out, calls, elapsed = self.run_chain(plan)
+		self.assertEqual(out, ("احتياطي", "gemini-3.5-transcribe"))
+		self.assertGreaterEqual(calls["gemini-3.5-transcribe"], 2 * 0.3 - 0.05)  # started in parallel at ~0.6
+		self.assertLess(calls["gemini-3.5-transcribe"], 0.9)
+		self.assertGreaterEqual(elapsed, 1.0 - 0.05)  # but used only once hydrogen (the last preferred) was out
+		self.assertNotIn("gemini-3.5-flash-lite", calls)
+
+	def test_standby_answer_never_beats_a_later_preferred_answer(self):
+		plan = {
+			"gemini-4-hydrogen": (0.9, "الأول"),
+			"gemini-3.8-flash": (0.8, RuntimeError("503")),
+			"gemini-3.5-transcribe": (0.02, "احتياطي"),
+		}
+		out, calls, _t = self.run_chain(plan)
+		self.assertEqual(out, ("الأول", "gemini-4-hydrogen"))  # the standby had answered at ~0.62
+		self.assertIn("gemini-3.5-transcribe", calls)
+
+	def test_standby_is_not_started_when_a_preferred_model_answers_in_time(self):
+		plan = {"gemini-4-hydrogen": (0.4, "تمام"), "gemini-3.8-flash": (0.5, "x")}
+		out, calls, _t = self.run_chain(plan)
+		self.assertEqual(out[1], "gemini-4-hydrogen")
+		self.assertNotIn("gemini-3.5-transcribe", calls)
+
+	def test_per_call_timeout_is_15_seconds(self):
+		self.assertEqual(tr.GEMINI_TIMEOUT_SECONDS, 15)
+
+	def test_a_hanging_preferred_model_is_answered_by_the_second(self):
+		plan = {"gemini-4-hydrogen": (5.0, "never"), "gemini-3.8-flash": (0.1, "ثاني")}
+		out, _calls, elapsed = self.run_chain(plan)
+		self.assertEqual(out, ("ثاني", "gemini-3.8-flash"))
+		self.assertLess(elapsed, tr.GEMINI_HEDGE_SECONDS + 0.1 + 0.2)
+
+	def test_configured_model_leads_the_race(self):
+		plan = {"gemini-3.1-pro-preview": (0.01, "برو")}
+		out, _c, _t = self.run_chain(plan, models=["gemini-3.1-pro-preview", *self.CHAIN])
+		self.assertEqual(out, ("برو", "gemini-3.1-pro-preview"))
+
+	def test_workers_never_touch_frappe_and_logs_come_from_the_calling_thread(self):
+		threads = []
+		blocked = mock.Mock(status_code=200, json=mock.Mock(return_value={"promptFeedback": {"blockReason": "SAFETY"}}))
+		ok = {"candidates": [{"content": {"parts": [{"text": "تمام"}]}}]}
+		good = mock.Mock(status_code=200, json=mock.Mock(return_value=ok))
+
+		def fake_post(url, **kwargs):
+			threads.append(threading.current_thread())
+			return blocked if "hydrogen" in url else good
+
+		def log(*args, **kwargs):
+			threads.append(("log", threading.current_thread()))
+
+		frappe_stub = mock.MagicMock()
+		with (
+			mock.patch("requests.post", side_effect=fake_post),
+			mock.patch.object(tr.cc, "safe_log_error", side_effect=log) as safe_log,
+			mock.patch.object(tr, "frappe", frappe_stub),
+		):
+			out = tr._post_gemini_chain(self.KEY, self.CHAIN, "audio/ogg", b"x", "i")
+		self.assertEqual(out[1], "gemini-3.8-flash")
+		workers = [t for t in threads if isinstance(t, threading.Thread)]
+		self.assertTrue(workers)
+		self.assertTrue(all(t is not threading.main_thread() for t in workers))
+		safe_log.assert_called_once()
+		self.assertIn(("log", threading.main_thread()), threads)
+		self.assertEqual(frappe_stub.mock_calls, [])
 
 
 if __name__ == "__main__":

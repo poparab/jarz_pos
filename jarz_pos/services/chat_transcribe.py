@@ -35,7 +35,10 @@ and tested alone. :func:`transcribe` never raises and never logs an API key.
 from __future__ import annotations
 
 import base64
+import queue
 import re
+import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote
@@ -68,9 +71,24 @@ GEMINI_FALLBACK_MODELS = (
 	"gemini-3.5-transcribe",
 	"gemini-3.5-flash-lite",
 )
-#: Per call. A 5-minute note took 17 s on gemini-3.8-flash; a hung model must not
-#: hold the chain much longer than that.
-GEMINI_TIMEOUT_SECONDS = 45
+#: Per call, hard. A 5-minute note took 17 s on gemini-3.8-flash; no clip needed more
+#: than 15 s on a working model, so a hung one is cut at 15 s.
+GEMINI_TIMEOUT_SECONDS = 15
+#: Hedged race (see :func:`_post_gemini_chain`): when the model in front has not answered
+#: after this long, the next one starts in parallel.
+GEMINI_HEDGE_SECONDS = 7.0
+#: When a later model answers first, an earlier (preferred) one that is still running
+#: gets this long to answer too before the later answer is taken.
+GEMINI_PREFER_GRACE_SECONDS = 2.0
+#: Everything (race plus last resorts) is given up after this long.
+GEMINI_BUDGET_SECONDS = 35.0
+#: The last-resort models are held back until the race models have failed, or this much
+#: of the budget is left, whichever comes first.
+GEMINI_LAST_RESORT_RESERVE_SECONDS = 8.0
+#: Fewer characters than this is no transcript (a failure, so the next model is tried).
+GEMINI_MIN_TEXT_CHARS = 2
+#: Models that changed the meaning of amounts in 5 of 14 notes: only after the others failed.
+GEMINI_LAST_RESORT_MODELS = ("gemini-3.5-transcribe", "gemini-3.5-flash-lite")
 #: How far back the scheduler looks for voice notes that got no transcript.
 RETRY_WINDOW_HOURS = 24
 #: Inline audio rides in the JSON body, which Gemini caps at 20 MB; base64 adds a
@@ -111,6 +129,8 @@ _GEMINI_EXTENSION_MIME = {
 	"wav": "audio/wav",
 	"flac": "audio/flac",
 }
+#: Worker threads must not touch frappe: ``_post_gemini`` puts what it would log here instead.
+_THREAD = threading.local()
 _GEMINI_INSTRUCTION = (
 	"Transcribe this Egyptian Arabic customer voice note verbatim, in the original language and "
 	"script: Arabic script for Arabic, Latin letters for English words exactly as spoken. Do not "
@@ -351,7 +371,9 @@ def _post(api_key: str, filename: str, content_type: str, content: bytes, form: 
 def _post_gemini(api_key: str, model: str, mime: str, content: bytes, instruction: str) -> str:
 	"""One Gemini ``generateContent`` call. Returns the transcript text; raises on any failure.
 
-	A blocked or malformed answer is logged (without the key) and returns ``""``.
+	A blocked or malformed answer is logged (without the key) and returns ``""``. In a
+	race worker thread the log line is collected in ``_THREAD.sink`` and written by the
+	main thread instead.
 	"""
 	import requests
 
@@ -372,39 +394,167 @@ def _post_gemini(api_key: str, model: str, mime: str, content: bytes, instructio
 		raise RuntimeError(f"Gemini returned HTTP {resp.status_code}{redact(detail, api_key)}")
 	text, problem = parse_gemini_response(resp.json())
 	if problem:
-		cc.safe_log_error("chat: voice note transcription got no text", redact(f"Gemini {problem}", api_key))
+		line = redact(f"Gemini {problem}", api_key)
+		sink = getattr(_THREAD, "sink", None)
+		if sink is not None:
+			sink.append(line)
+		else:
+			cc.safe_log_error("chat: voice note transcription got no text", line)
 	return text
+
+
+def _gemini_worker(out: queue.Queue, idx: int, model: str, api_key: str, *call: Any) -> None:
+	"""Thread body of one race entry. Touches no frappe state; reports through *out*."""
+	sink: list[str] = []
+	_THREAD.sink = sink
+	try:
+		text = _post_gemini(api_key, model, *call)
+		if len(str(text or "").strip()) < GEMINI_MIN_TEXT_CHARS:
+			raise RuntimeError("empty answer")
+		out.put((idx, str(text), None, sink))
+	except Exception as exc:
+		out.put((idx, "", f"{type(exc).__name__} {redact(str(exc), api_key)[:120]}", sink))
 
 
 def _post_gemini_chain(
 	api_key: str, models: Iterable[str], mime: str, content: bytes, instruction: str
 ) -> tuple[str, str]:
-	"""Try each model in turn until one answers. Returns ``(text, model)``.
-
-	Any failure of one model (503 high demand, 429 quota, 404 retired, timeout)
-	moves on to the next. Raises the last model's error when all of them fail;
-	the message names every model tried, never the key.
-	"""
-	errors: list[str] = []
-	last: Exception | None = None
-	for model in models:
-		try:
-			return _post_gemini(api_key, model, mime, content, instruction), model
-		except Exception as exc:
-			last = exc
-			errors.append(f"{model}: {type(exc).__name__} {redact(str(exc), api_key)[:120]}")
-	if last is None:
-		raise RuntimeError("no Gemini model to try")
-	raise RuntimeError(" | ".join(errors)) from last
+	""":func:`_gemini_race`, then the collected log lines are written here (calling thread, frappe allowed)."""
+	problems: list[str] = []
+	try:
+		return _gemini_race(api_key, models, mime, content, instruction, problems)
+	finally:
+		for line in problems:
+			cc.safe_log_error("chat: voice note transcription got no text", line)
 
 
-def transcribe_bytes(
-	content: bytes, mime: Any, file_name: Any = None, instruction: str | None = None
+def _gemini_race(
+	api_key: str,
+	models: Iterable[str],
+	mime: str,
+	content: bytes,
+	instruction: str,
+	problems: list[str],
 ) -> tuple[str, str]:
-	"""Transcribe raw audio with the chat's Gemini settings. Returns ``(text, model)``; raises.
+	"""Hedged race over the models. Returns ``(text, model)``.
 
-	Used outside the inbox (the staff assistant), so it ignores the
-	``transcribe_voice_notes`` switch, which is about customer messages only.
+	* The first model starts at once. When it fails (503 high demand, 429, 5xx, empty
+	  text) the next starts at once; when it is merely slow, the next starts in
+	  parallel after :data:`GEMINI_HEDGE_SECONDS`.
+	* The first good answer wins, except that an earlier (preferred) model still
+	  running gets :data:`GEMINI_PREFER_GRACE_SECONDS` to answer too, and then wins.
+	* :data:`GEMINI_LAST_RESORT_MODELS` run one at a time, only after every other model
+	  has failed (or the budget is nearly spent). The FIRST of them also starts as a
+	  STANDBY one hedge after the last preferred model started (the second hedge, ~14 s),
+	  so a hung pair of preferred models costs ~22 s, not ~30 s: its answer is used only
+	  when every preferred model has failed or timed out, never in place of a preferred
+	  answer, even a later one. Everything stops at :data:`GEMINI_BUDGET_SECONDS`.
+
+	Each call is a daemon thread with its own ``requests`` call: keys and bytes are
+	passed in and nothing there touches frappe; log lines are written here, in the
+	calling thread. Raises when every model fails; the message names every model
+	tried, never the key.
+	"""
+	names = list(models)
+	if not names:
+		raise RuntimeError("no Gemini model to try")
+	order = [m for m in names if m not in GEMINI_LAST_RESORT_MODELS] + [
+		m for m in names if m in GEMINI_LAST_RESORT_MODELS
+	]
+	n_race = sum(1 for m in names if m not in GEMINI_LAST_RESORT_MODELS)
+	t0 = time.monotonic()
+	overall = t0 + GEMINI_BUDGET_SECONDS
+	race_deadline = overall - GEMINI_LAST_RESORT_RESERVE_SECONDS
+	results: queue.Queue = queue.Queue()
+	started: set[int] = set()
+	finished: set[int] = set()
+	good: dict[int, str] = {}
+	standby_good: dict[int, str] = {}  # answers of last-resort models: used only when no preferred model can
+	errors: dict[int, str] = {}
+	next_idx = 0
+	last_start = t0
+	grace_deadline = 0.0
+
+	def running(i: int) -> bool:
+		return i in started and i not in finished
+
+	def start(i: int) -> None:
+		started.add(i)
+		threading.Thread(
+			target=_gemini_worker,
+			args=(results, i, order[i], api_key, mime, content, instruction),
+			daemon=True,
+		).start()
+
+	while True:
+		now = time.monotonic()
+		if good:
+			best = min(good)
+			if now >= grace_deadline or not any(running(i) for i in range(best)):
+				return good[best], order[best]
+		elif standby_good and (
+			now >= race_deadline or not any(running(i) for i in range(min(next_idx, n_race)))
+			and next_idx >= n_race
+		):
+			best = min(standby_good)
+			return standby_good[best], order[best]
+		elif now >= overall:
+			break
+		if not good:
+			race_busy = any(running(i) for i in range(min(next_idx, n_race)))
+			if next_idx < n_race:
+				if not race_busy or now - last_start >= GEMINI_HEDGE_SECONDS:
+					start(next_idx)
+					next_idx += 1
+					last_start = now
+			elif race_busy and next_idx == n_race < len(order) and now - last_start >= GEMINI_HEDGE_SECONDS:
+				start(next_idx)  # the standby: the first last-resort model, in parallel with the preferred ones
+				next_idx += 1
+				last_start = now
+			elif (not race_busy or now >= race_deadline) and next_idx < len(order):
+				if not any(running(i) for i in range(n_race, len(order))):
+					start(next_idx)
+					next_idx += 1
+					last_start = now
+			if next_idx >= len(order) and not any(running(i) for i in started):
+				break
+		waits = [overall - now]
+		if good:
+			waits.append(grace_deadline - now)
+		elif next_idx < n_race:
+			waits.append(last_start + GEMINI_HEDGE_SECONDS - now)
+		elif next_idx == n_race < len(order) and now - last_start < GEMINI_HEDGE_SECONDS:
+			waits.append(last_start + GEMINI_HEDGE_SECONDS - now)
+		elif next_idx < len(order) and now < race_deadline:
+			waits.append(race_deadline - now)
+		try:
+			idx, text, error, sink = results.get(timeout=max(0.005, min(waits)))
+		except queue.Empty:
+			continue
+		finished.add(idx)
+		problems.extend(sink)
+		if error is None and idx >= n_race:
+			standby_good[idx] = text
+		elif error is None:
+			if not good:
+				grace_deadline = min(time.monotonic() + GEMINI_PREFER_GRACE_SECONDS, overall)
+			good[idx] = text
+		else:
+			errors[idx] = error
+	for i in sorted(started - finished):
+		errors[i] = "Timeout no answer within the budget"
+	if not errors:
+		raise RuntimeError("no Gemini model to try")
+	raise RuntimeError(" | ".join(f"{order[i]}: {errors[i]}" for i in sorted(errors)))
+
+
+def prepare_gemini(
+	content: bytes, mime: Any, file_name: Any = None, instruction: str | None = None
+) -> dict[str, Any]:
+	"""Everything that needs frappe, resolved on the calling (request) thread: settings, key, model chain, mime.
+
+	Raises the same errors :func:`transcribe_bytes` always raised. The result is plain data for
+	:func:`run_gemini_chain`, which can then run in any thread.
 	"""
 	from jarz_pos.services.chat_settings import get_chat_settings
 
@@ -422,8 +572,43 @@ def transcribe_bytes(
 	models = gemini_model_chain(settings) if provider_of(settings) == PROVIDER_GEMINI else list(
 		GEMINI_FALLBACK_MODELS
 	)
-	raw, model = _post_gemini_chain(key, models, clean_mime, bytes(content), instruction or _GEMINI_INSTRUCTION)
+	return {
+		"key": key,
+		"models": list(models),
+		"mime": clean_mime,
+		"content": bytes(content),
+		"instruction": instruction or _GEMINI_INSTRUCTION,
+	}
+
+
+def run_gemini_chain(prepared: dict[str, Any], problems: list[str] | None = None) -> tuple[str, str]:
+	"""The network race only: touches no frappe state, so it may run in a plain thread.
+
+	Log lines for answers with no text are appended to ``problems`` (when given) for the caller to write with
+	:func:`log_problems`; with ``problems=None`` they are written at the end, as before.
+	"""
+	args = (prepared["key"], prepared["models"], prepared["mime"], prepared["content"], prepared["instruction"])
+	if problems is None:
+		raw, model = _post_gemini_chain(*args)
+	else:
+		raw, model = _gemini_race(*args, problems)
 	return clean_transcript(raw), model
+
+
+def log_problems(problems: Iterable[str]) -> None:
+	for line in problems:
+		cc.safe_log_error("chat: voice note transcription got no text", line)
+
+
+def transcribe_bytes(
+	content: bytes, mime: Any, file_name: Any = None, instruction: str | None = None
+) -> tuple[str, str]:
+	"""Transcribe raw audio with the chat's Gemini settings. Returns ``(text, model)``; raises.
+
+	Used outside the inbox (the staff assistant), so it ignores the
+	``transcribe_voice_notes`` switch, which is about customer messages only.
+	"""
+	return run_gemini_chain(prepare_gemini(content, mime, file_name, instruction))
 
 
 def retry_recent_failures(limit: int = 20) -> int:

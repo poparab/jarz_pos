@@ -16,6 +16,7 @@ import datetime as _dt
 import importlib
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +24,8 @@ from typing import Any
 import frappe
 from frappe import _
 
+from jarz_pos.services import assistant_shortage as shortage
+from jarz_pos.services import assistant_tasks as tasks_mod
 from jarz_pos.services import assistant_units as units
 
 REQUEST ="Jarz Assistant Request"
@@ -59,6 +62,8 @@ ACTION_KINDS = (
 	"sales_order",
 	# Version 4
 	"cash_transfer",
+	# Version 7
+	"task_update",
 )
 #: ``ask`` is read-only Q&A answered by ``assistant_ask`` (tools, never writes).
 QUESTION_KINDS = ("stock_question", "business_question", "ask")
@@ -180,6 +185,10 @@ _ITEM = _obj(
 				# Version 3
 				"ask_back": _STR,
 				"repeat_weekly": {"type": "boolean"},
+				# Version 6: "add what is missing" - fix the materials the batch is short of
+				"fix_shortages": {"type": "boolean"},
+				# Version 7: archive the task (task_update)
+				"archive": {"type": "boolean"},
 				# Version 4: the two spoken sides of a cash transfer
 				"from_text": _STR,
 				"to_text": _STR,
@@ -257,6 +266,7 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 		},
 		"production": lambda: {
 			"posting_datetime": h.get("datetime"),
+			"fix_shortages": h.get("fix_shortages"),
 			"lines": pick("source_text", "item_code", "qty", "uom", "batches", "qty_text", "confidence"),
 		},
 		"inventory_count": lambda: {
@@ -328,6 +338,21 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 			"ref_text": h.get("ref_text"),
 			"due_date": h.get("date"),
 			"priority": h.get("priority"),
+			"branch": h.get("warehouse"),
+			"lines": pick("source_text", "item_code", "qty_text", "uom"),
+		},
+		"task_update": lambda: {
+			"ref": h.get("ref"),
+			"ref_text": h.get("ref_text"),
+			"new_status": h.get("target"),
+			"reassign_ref": h.get("ref2"),
+			"reassign_text": h.get("ref2_text"),
+			"due_date": h.get("date"),
+			"priority": h.get("priority"),
+			"comment": h.get("body"),
+			"log": h.get("next_action"),
+			"archive": h.get("archive"),
+			"lines": pick("source_text", "item_code", "qty", "qty_text", "uom"),
 		},
 		"order_note": lambda: {"ref_text": h.get("ref_text"), "note": h.get("body")},
 		"label_order": lambda: {
@@ -429,6 +454,7 @@ month ("ادفع إيجار الدقي لشهر 12", "قبضنا بلال مرت
 سيجما النهاردة، عايزين عينة، كلمهم الأحد").
 - new_lead: a NEW B2B prospect to record ("ليد جديد: كافيه اسمه بلو في التجمع رقمه ...").
 - task: a to-do for someone ("فكرني أكلم المورد يوم الأحد", "خلي أحمد يعد الفريزر بكرة").
+- task_update: follow-up or change on an EXISTING task listed in OPEN TASKS ("تابع مع أحمد على تاسك الفريزر", "خلص تاسك X", "غير ميعاد تاسك X", "ضيف خطوة لتاسك X", "أحمد خلص نص الفريزر").
 - order_note: a note written on an existing customer ORDER ("اكتب على أوردر 16826 إن العميل عايز التوصيل بعد 5").
 - label_order: ordering printed label sheets for a B2B customer ("اطلب 3 شيت ليبل مانجو لارج لسيجما").
 - roster_change: a shift or day-off change for an employee ("بلال أجازة الجمعة ويغطيه كريم شيفت الصبح", "خلي منة \
@@ -467,8 +493,8 @@ Header fields per kind:
 - purchase_invoice: supplier, supplier_text, bill_no, bill_date, date (posting date), is_paid, payment_option, \
 remarks, total_on_document; lines: source_text, item_code, qty, uom, qty_text, rate, amount, confidence.
 - expense: amount, reason_account, paying_account, date (expense date), remarks, period_from, period_to; no lines.
-- production: datetime (when it was made, "YYYY-MM-DD HH:MM:SS", "" = now); lines: source_text, item_code, qty, \
-uom, batches, qty_text, confidence (rule 26).
+- production: datetime (when it was made, "YYYY-MM-DD HH:MM:SS", "" = now), fix_shortages; lines: source_text, item_code, qty, \
+uom, batches, qty_text, confidence (rule 26); fix_shortages (rule 30).
 - inventory_count: warehouse, date; lines: source_text, item_code, qty (the counted quantity), uom, qty_text, \
 confidence.
 - purchase_request: date (needed by), remarks (a note); lines: source_text, item_code, qty, uom, qty_text, \
@@ -486,7 +512,8 @@ contact_phone, next_action (what to do next), next_action_date; no lines.
 - new_lead: title (the business name), contact_phone, area (district / city), body (other notes); no lines.
 - task: title (short), body (details, "" if none), ref (the assignee's user copied from TASK USERS; "" when the \
 speaker means himself: "فكرني" / "remind me"), ref_text (the assignee's name as said), date (due), priority \
-(Normal, High or Urgent); no lines.
+(Normal, High or Urgent), warehouse (the branch it is for, only when said, copied from USER POS PROFILES, else ""); lines = its SUBTASKS ("عايز منه 3 حاجات"): source_text the subtask title, item_code the person's user copied from TASK USERS ("" = none), qty_text the person as said, uom its due date YYYY-MM-DD ("" = none), qty 0. A detailed description goes in `body`.
+- task_update: ref (the task's name copied from OPEN TASKS, "" if none fits), ref_text (the words said about it), target (the new status: "To Do", "In Progress", "In Review" or "Done"; ابدأ / شغال عليه = In Progress, خلصت / اتعمل / خلص = Done or In Review: write Done and the board decides; "" = unchanged), ref2 (a user copied from TASK USERS to hand the task to, "" none), ref2_text (that person as said), date (a new due date), priority ("" = unchanged), body (a follow-up COMMENT for the assignee: "متابعة: ..."), next_action (a progress LOG written by the assignee: "خلصت نص الفريزر"), archive (true to archive); lines: a subtask to ADD has qty 0 (source_text title, item_code person from TASK USERS, qty_text person as said, uom due date); a subtask to TICK as done has qty 1 and source_text = its title words from the task's subtasks list.
 - order_note: ref_text (the order number, customer name or phone as said), body (the note text); no lines.
 - label_order: ref (its id copied from LABELS), ref_text (the label as said), amount (the number of SHEETS), \
 body (a note, "" if none); no lines.
@@ -602,6 +629,10 @@ arithmetic copy the words in `qty_text` and leave qty 0 (the server reads them).
 one; when it has none write the word as said in `uom`.
 29. «جرد المصنع» / «جرد الخامات» / «جرد الجاهز» / «جرد المستهلكات» is an inventory_count: put the place as said in \
 `warehouse` ("المصنع", "الخامات", "الجاهز", "المستهلكات"); a branch name for a branch.
+30. Production shortages: `fix_shortages` is true when the note asks to add what is missing ("ولو في أي حاجة \
+ناقصة حطيها", "ظبط الناقص", "كملها", "add what's missing") or when the user answers yes to «أظبط الناقص؟»; \
+otherwise false. The server finds what is short and fixes it; never list the missing items yourself.
+31. Follow-ups: "تابع مع X على Y يوم الأحد" / "follow up with X on Y on Sunday" where Y is a task in OPEN TASKS = ONE task_update (body = «متابعة: ...», date = that day). When Y is not in OPEN TASKS it is a NEW `task` for X with that due date. "فكرني أتابع مع X" / "remind me to follow up with X" is a task for the speaker (ref ""). Never invent a task name: copy `ref` from OPEN TASKS or leave it "" and put the words in ref_text.
 """
 
 DEFAULT_CAPABILITIES_AR = {
@@ -617,6 +648,7 @@ DEFAULT_CAPABILITIES_AR = {
 	"journey_note": "تسجيل زيارة أو ملاحظة على عميل B2B",
 	"new_lead": "إضافة عميل B2B جديد",
 	"task": "إنشاء مهمة أو تذكير",
+	"task_update": "متابعة أو تعديل مهمة موجودة",
 	"order_note": "كتابة ملاحظة على أوردر",
 	"label_order": "طلب طباعة ليبل لعميل",
 	"roster_change": "تغيير شيفت أو أجازة",
@@ -648,6 +680,7 @@ def compute_kinds(
 	profile_names: list[str],
 	can_transfer: bool = False,
 	can_task: bool | None = None,
+	can_board: bool | None = None,
 ) -> dict[str, bool]:
 	"""Which kinds the user may use: the gates of the endpoints confirm calls, never looser.
 
@@ -684,6 +717,10 @@ def compute_kinds(
 			"new_lead": bool(roles & b2b),
 			# task board viewer.can_create
 			"task": bool(roles & set(ROLES.TASK_MANAGER)) if can_task is None else bool(can_task),
+			# task board: every endpoint the update calls opens with _require_board (viewer.is_board_user)
+			"task_update": (bool(roles & set(ROLES.TASK_MANAGER)) if can_task is None else bool(can_task))
+			if can_board is None
+			else bool(can_board),
 			# kanban.add_invoice_note scopes to the caller's POS profiles
 			"order_note": bool(profile_names),
 			# labels._ensure_access
@@ -1087,9 +1124,12 @@ def _release2_context(ctx: dict[str, Any]) -> list[str]:
 		lines.append("\nJOURNEY OPTIONS:")
 		lines.append("entry types: " + ", ".join(opts.get("entry_types") or []))
 		lines.append("outcomes: " + ", ".join(opts.get("outcomes") or []))
-	if kinds.get("task"):
+	if kinds.get("task") or kinds.get("task_update"):
 		lines.append("\nTASK USERS (user | name):")
 		lines += [f"{u} | {n}" for u, n in (ctx.get("task_users") or {}).items()]
+	if kinds.get("task_update"):
+		lines.append("\nOPEN TASKS (name | title | assignee | status | due | subtasks: id:title, [x] = done):")
+		lines += tasks_mod.catalog_lines(ctx.get("open_tasks") or [])
 	if kinds.get("label_order"):
 		lines.append("\nLABELS (id | customer | label | item):")
 		lines += [
@@ -1284,6 +1324,7 @@ def _postprocess_one(
 		"journey_note": _journey_note,
 		"new_lead": _new_lead,
 		"task": _task,
+		"task_update": tasks_mod.task_update_draft,
 		"order_note": _order_note,
 		"label_order": _label_order,
 		"roster_change": _roster_change,
@@ -1325,10 +1366,18 @@ def _postprocess_one(
 			and "Pick the branch" in warnings
 		):
 			out["ask_back"] = "أي فرع؟"
-		if out["ask_back"]:
+		fix = out["draft"].get("shortage_fix") if kind == "production" else None
+		if fix and not fix.get("enabled") and not out["ask_back"]:
+			names = "، ".join(str(i.get("item_name")) for i in fix["items"][:3])
+			out["ask_back"] = "أظبط الناقص؟"
+			out["say"] = f"فيه ناقص في {names} ومش هينفع أسجل من غيره. أظبط الناقص؟"
+		elif out["ask_back"]:
 			out["say"] = out["ask_back"]
 		else:
-			out["say"] = honest_say(out["say"], warnings, out["draft"])
+			say_warnings = warnings
+			if fix and fix.get("enabled"):
+				say_warnings = [w for w in warnings if " short by " not in w or " - will be " not in w]
+			out["say"] = honest_say(out["say"], say_warnings, out["draft"])
 	return out
 
 
@@ -1590,7 +1639,51 @@ def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -
 			)
 		else:
 			warnings.append(f"{code} was already produced today - make sure this is a new batch")
-	return {"posting_datetime": production_when(sec.get("posting_datetime"), ctx["today"]), "lines": lines}
+	when = production_when(sec.get("posting_datetime"), ctx["today"])
+	draft: dict[str, Any] = {"posting_datetime": when, "lines": lines}
+	block = _shortage_block(lines, when, bool(sec.get("fix_shortages")), ctx, warnings)
+	if block:
+		draft["shortage_fix"] = block
+	return draft
+
+
+def _shortage_block(
+	lines: list[dict[str, Any]], when: str | None, wanted: bool, ctx: dict[str, Any], warnings: list[str]
+) -> dict[str, Any] | None:
+	"""What the batch is short of (the server's plan, never the model's), as the draft's ``shortage_fix``.
+
+	``enabled`` is true only when the note asked for it. A failing / slow plan is no plan: the draft stands.
+	"""
+	planner = ctx.get("shortage_plan")
+	todo = [
+		{
+			"item_code": ln["item_code"],
+			"bom_name": ln["bom_name"],
+			"item_qty": _num(ln.get("stock_qty")) or ln["qty"],
+		}
+		for ln in lines
+		if ln.get("item_code") and ln.get("bom_name") and _num(ln.get("qty")) > 0
+	]
+	if not planner or not todo:
+		return None
+	try:
+		plan = planner(todo, when)
+	except Exception as exc:
+		_log_lookup("shortage plan", exc)
+		return None
+	block = shortage.draft_block(plan, wanted)
+	if not block:
+		return None
+	for item in block["items"]:
+		note = f" ({shortage.NEEDS_MANAGER})" if item.get("blocked") or item.get("blocked_make") else ""
+		if wanted:
+			how = "will be made" if item["method"] == "make" else "will be added by stock count"
+		else:
+			how = "can be made" if item["method"] == "make" else "can be added by stock count"
+		warnings.append(f"{item['item_name']} short by {item['missing']:g} {item['uom']} - {how}{note}")
+	if not wanted:
+		warnings.append("The batch is short of materials: confirming fails unless the shortage is fixed")
+	return block
 
 
 def production_when(value: Any, today_: str) -> str | None:
@@ -2169,6 +2262,7 @@ def _task(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict
 		if not who:
 			warnings.append("Pick who the task is for")
 	priority = _pick_option(sec.get("priority"), list(PRIORITIES)) or "Normal"
+	branch = resolve_branch(sec.get("branch"), ctx, warnings, only=False) if _text(sec.get("branch")) else None
 	return {
 		"title": title,
 		"description": str(sec.get("description") or "").strip() or None,
@@ -2177,7 +2271,8 @@ def _task(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict
 		"assigned_text": text,
 		"due_date": _upcoming(sec.get("due_date"), ctx, warnings, "due date"),
 		"priority": priority,
-		"branch": None,
+		"branch": branch,
+		"subtasks": tasks_mod.create_subtasks([ln for ln in sec.get("lines") or [] if isinstance(ln, dict)], ctx, warnings),
 	}
 
 
@@ -2805,6 +2900,8 @@ def default_ask_back(kind: str, draft: dict[str, Any] | None) -> str | None:
 			return "تدفع لأنهي مورد؟"
 		if _num(draft.get("amount")) <= 0:
 			return "كام المبلغ؟"
+	elif kind == "task_update":
+		return tasks_mod.default_ask_back(draft)
 	elif kind == "roster_change":
 		if not draft.get("employee"):
 			return "مين الموظف؟"
@@ -3427,6 +3524,11 @@ def _log_lookup(what: str, exc: Exception) -> None:
 	frappe.log_error(title=f"assistant: {what} lookup failed", message=f"{type(exc).__name__}: {exc}"[:500])
 
 
+def can_use_board(user: str, roles: set[str]) -> bool:
+	"""The task board's own gate for reading and updating (``viewer.is_board_user``)."""
+	return tasks_mod.can_use_board(user, roles)
+
+
 def can_create_task(user: str, roles: set[str]) -> bool:
 	"""The task board's own gate (``viewer.can_create``), falling back to its role part."""
 	from jarz_pos.constants import ROLES
@@ -3962,6 +4064,8 @@ def request_label(kind: str, final: dict[str, Any]) -> str:
 		)[:140]
 	if kind == "task":
 		return first("title")[:140]
+	if kind == "task_update":
+		return tasks_mod.label(f)[:140]
 	if kind == "journey_note":
 		return " · ".join(x for x in (first("reference_label", "reference_text"), first("note")) if x)[:140]
 	if kind == "label_order":
@@ -4272,6 +4376,102 @@ def _bom_item(row: dict[str, Any]) -> dict[str, Any]:
 	}
 
 
+class _Transcription:
+	"""Voice-note transcription overlapped with ``load_context`` (Version 7 speed item).
+
+	Everything that needs Frappe (settings, key, model chain, mime, the size checks) is resolved HERE, on the
+	request thread, by ``chat_transcribe.prepare_gemini``; a plain thread then runs only the network race
+	(``run_gemini_chain``), which touches no Frappe state. ``result`` joins, writes the queued log lines on the
+	request thread and raises exactly what ``transcribe_bytes`` raised before (a preparation error is raised
+	there too, at the same point in ``interpret``).
+	"""
+
+	def __init__(self, audio: bytes, mime: Any, file_name: str, instruction: str) -> None:
+		from jarz_pos.services import chat_transcribe
+
+		self.value: tuple[str, str] | None = None
+		self.error: BaseException | None = None
+		self.problems: list[str] = []
+		self.thread_id: int | None = None
+		self.thread: threading.Thread | None = None
+		try:
+			self.prepared = chat_transcribe.prepare_gemini(audio, mime, file_name, instruction)
+		except Exception as exc:
+			self.error = exc
+			return
+		self.thread = threading.Thread(target=self._run, name="assistant-transcribe", daemon=True)
+		self.thread.start()
+
+	def _run(self) -> None:
+		# No frappe in here: only the prepared plain data and the network.
+		from jarz_pos.services import chat_transcribe
+
+		self.thread_id = threading.get_ident()
+		try:
+			self.value = chat_transcribe.run_gemini_chain(self.prepared, self.problems)
+		except BaseException as exc:  # noqa: BLE001 - handed to the request thread
+			self.error = exc
+
+	def result(self) -> tuple[str, str]:
+		if self.thread is not None:
+			self.thread.join()
+			from jarz_pos.services import chat_transcribe
+
+			chat_transcribe.log_problems(self.problems)
+		if self.error is not None:
+			raise self.error
+		assert self.value is not None
+		return self.value
+
+
+#: The monthly-expense board is a third of ``load_context``; a board that is at most this old is reused (per user).
+BOARD_CACHE_SECONDS = 60
+_BOARD_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def _board_key(user: str, month: str) -> tuple[str, str, str]:
+	try:
+		site = getattr(frappe.local, "site", "")
+		site = site if isinstance(site, str) else ""
+	except Exception:
+		site = ""
+	return site, user, month
+
+
+def cached_monthly_board(user: str, month: str, board: Callable[[str], dict[str, Any] | None]) -> dict[str, Any]:
+	"""``board(month)`` for ``user`` on this site, reused for 60 s. A failed read (``None``) is never cached."""
+	key = _board_key(user, month)
+	hit = _BOARD_CACHE.get(key)
+	now = time.monotonic()
+	if hit and now - hit[0] < BOARD_CACHE_SECONDS:
+		return hit[1]
+	fresh = board(month) or {}
+	for old in [k for k, v in _BOARD_CACHE.items() if now - v[0] >= BOARD_CACHE_SECONDS]:
+		_BOARD_CACHE.pop(old, None)
+	if fresh:
+		_BOARD_CACHE[key] = (now, fresh)
+	return fresh
+
+
+def clear_board_cache() -> None:
+	"""Called after a monthly payment is confirmed: the next draft must see the new remaining amounts."""
+	_BOARD_CACHE.clear()
+
+
+def _may_use_assistant(user: str, kind: str | None = None) -> bool:
+	"""A cheap, deliberately generous pre-check (roles and profiles only) that decides whether the transcription
+	may start before ``load_context``. The real gates run afterwards; a False here only delays it."""
+	try:
+		from jarz_pos.api import expenses
+
+		kinds = compute_kinds(
+			set(frappe.get_roles(user)), expenses._current_user_pos_profile_names(), True, True, True
+		)
+	except Exception:
+		return False
+	return bool(kinds.get(kind)) if kind else any(kinds.values())
+
+
 def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	"""Everything the prompt and the post-processing need, read once per request."""
 	from jarz_pos.api import expenses
@@ -4280,7 +4480,9 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	roles = set(frappe.get_roles(user))
 	profile_names = expenses._current_user_pos_profile_names()
 	transfer = transfer_sides()
-	kinds = compute_kinds(roles, profile_names, bool(transfer["from"]), can_create_task(user, roles))
+	kinds = compute_kinds(
+		roles, profile_names, bool(transfer["from"]), can_create_task(user, roles), can_use_board(user, roles)
+	)
 	profiles = user_profiles(roles)
 	queues = approval_queue_keys(bool(transfer["from"]))
 	sell_profiles = sellable_profiles(list(profiles))
@@ -4309,6 +4511,7 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"transfer_items": {},
 		"aliases": [],
 		"qty_of": _qty_of,
+		"shortage_plan": (lambda lines, when: shortage.shortage_plan(lines, when, user)) if kinds["production"] else None,
 		"items_in": items_in,
 		"count_warehouses": [],
 		"on_hand": _on_hand,
@@ -4327,6 +4530,7 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"find_party": find_party,
 		"lead_duplicates": lead_duplicates,
 		"task_users": {},
+		"open_tasks": [],
 		"find_invoices": find_invoices,
 		"labels": {},
 		"roster": {},
@@ -4405,7 +4609,7 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 	if kinds["monthly_payment"]:
 		ctx["monthly_board"] = make_monthly_board()
 		ctx["monthly_sources"] = monthly_sources()
-		board = ctx["monthly_board"](ctx["today"][:7]) or {}
+		board = cached_monthly_board(user, ctx["today"][:7], ctx["monthly_board"])
 		ctx["monthly_lists"] = {
 			"month": board.get("month"),
 			"recurring": board.get("recurring") or [],
@@ -4413,8 +4617,10 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		}
 	if kinds["journey_note"]:
 		ctx["journey_options"] = journey_options()
-	if kinds["task"]:
+	if kinds["task"] or kinds["task_update"]:
 		ctx["task_users"] = task_users()
+	if kinds["task_update"]:
+		ctx["open_tasks"] = tasks_mod.load_open_tasks()
 	if kinds["label_order"]:
 		ctx["labels"] = label_rows()
 	if kinds["roster_change"]:
@@ -4439,6 +4645,7 @@ def bootstrap(user: str) -> dict[str, Any]:
 		expenses._current_user_pos_profile_names(),
 		bool(transfer["from"]),
 		can_create_task(user, roles),
+		can_use_board(user, roles),
 	)
 	roster = roster_options() if kinds["roster_change"] else {}
 	queues = approval_queue_keys(bool(transfer["from"]))
@@ -4607,7 +4814,8 @@ REF_KINDS = {
 	"recurring": ("monthly_payment",),
 	"employee": ("roster_change", "monthly_payment"),
 	"party": ("journey_note",),
-	"user": ("task",),
+	"user": ("task", "task_update"),
+	"task": ("task_update",),
 	"invoice": ("order_note",),
 	"label": ("label_order",),
 	"shift_type": ("roster_change",),
@@ -4627,7 +4835,11 @@ def search_refs(user: str, kind: str = "", query: str = "", limit: int = 20) -> 
 
 	roles = set(frappe.get_roles(user))
 	kinds = compute_kinds(
-		roles, expenses._current_user_pos_profile_names(), False, can_create_task(user, roles)
+		roles,
+		expenses._current_user_pos_profile_names(),
+		False,
+		can_create_task(user, roles),
+		can_use_board(user, roles),
 	)
 	if kind == "customer":
 		kinds["sales_order"] = bool(sellable_profiles(list(user_profiles(roles))))
@@ -4679,6 +4891,13 @@ def search_refs(user: str, kind: str = "", query: str = "", limit: int = 20) -> 
 		out = [row(f"{m['doctype']}::{m['name']}", m["label"], m["doctype"]) for m in find_party(text, limit)]
 	elif kind == "user":
 		out = [row(u, n, u) for u, n in task_users().items() if hit(n, u)]
+	elif kind == "task":
+		# the board searches title / description / name itself (not only the catalog's top 40);
+		# nothing found that way: the catalog filtered by the assignee's name too
+		found = tasks_mod.load_open_tasks(search=text) if text else tasks_mod.load_open_tasks()
+		out = tasks_mod.ref_rows(found, lambda *p: True)
+		if not out and text:
+			out = tasks_mod.ref_rows(tasks_mod.load_open_tasks(), hit)
 	elif kind == "invoice":
 		out = [row(i["name"], i["label"], i["name"]) for i in find_invoices(text, limit)]
 	elif kind == "label":
@@ -4826,11 +5045,20 @@ def interpret(
 	if not api_key:
 		frappe.throw(_("The assistant is not configured yet (no AI key)"))
 
+	# Transcription is pure HTTP: start it now and read the context meanwhile (Version 7).
+	# Only for a user the cheap role check lets in (a superset of the real gates): never Gemini for a stranger.
+	transcribing = (
+		_Transcription(audio, audio_mime, f"voice.{_audio_ext(audio_mime)}", STAFF_INSTRUCTION)
+		if audio and _may_use_assistant(user, kind)
+		else None
+	)
 	ctx = load_context(user, pos_profile)
 	if not any(ctx["kinds"].values()):
 		frappe.throw(_("The assistant is not available for your account"), frappe.PermissionError)
 	if kind and not ctx["kinds"].get(kind):
 		frappe.throw(_("You are not allowed to use this assistant function"), frappe.PermissionError)
+	if audio and transcribing is None:
+		transcribing = _Transcription(audio, audio_mime, f"voice.{_audio_ext(audio_mime)}", STAFF_INSTRUCTION)
 
 	if prior:
 		doc = prior
@@ -4871,16 +5099,9 @@ def interpret(
 		fail(doc, f"Saving the input failed: {type(exc).__name__}", _("Could not save your input, try again"))
 
 	transcript = None
-	if audio:
-		from jarz_pos.services.chat_transcribe import transcribe_bytes
-
+	if audio and transcribing:
 		try:
-			transcript, transcription_model = transcribe_bytes(
-				audio,
-				audio_mime,
-				file_name=f"{doc.name}.{_audio_ext(audio_mime)}",
-				instruction=STAFF_INSTRUCTION,
-			)
+			transcript, transcription_model = transcribing.result()
 			if not prior:
 				doc.transcription_model = transcription_model
 		except Exception as exc:
@@ -5044,7 +5265,7 @@ def request_view(doc: Any) -> dict[str, Any]:
 	draft = None if answered else (stored if isinstance(stored, dict) else None)
 	if doc.status == "Confirmed":
 		final = _loads(getattr(doc, "final_json", None))
-		final = {k: v for k, v in final.items() if k not in PROGRESS_KEY.values()}
+		final = {k: v for k, v in final.items() if k not in PROGRESS_KEY.values() and k not in ("_fixes", "_result")}
 		draft = final or draft
 	out = {
 		"request": doc.name,
@@ -5066,6 +5287,11 @@ def request_view(doc: Any) -> dict[str, Any]:
 		out["result_name"] = getattr(doc, "result_name", None)
 	if doc.status == "Failed":
 		out["error"] = getattr(doc, "error", None)
+		fix = _loads(getattr(doc, "final_json", None)).get("shortage_fix")
+		if fix:
+			out["shortage_fix"] = fix
+			if isinstance(out.get("draft"), dict):
+				out["draft"] = {**out["draft"], "shortage_fix": fix}
 	return out
 
 
@@ -5227,7 +5453,31 @@ def _production_qty(n: int, ln: dict[str, Any]) -> float:
 	return qty
 
 
+def _merge_fixes(old: Any, new: Any) -> dict[str, Any]:
+	"""What the shortage fix posted so far (earlier attempts + this one): work orders, counts, reconciliations."""
+	out: dict[str, Any] = {"work_orders": [], "counted": [], "stock_reconciliations": []}
+	for part in (old, new):
+		if isinstance(part, dict):
+			for key in out:
+				out[key].extend(part.get(key) or [])
+	return out
+
+
 def _confirm_production(
+	draft: dict[str, Any],
+	produced_before: list[dict[str, Any]] | None = None,
+	checkpoint: Any = None,
+) -> dict[str, Any]:
+	"""With the shortage fix on, one named lock covers the fix AND the jars made after it, so a second request
+	cannot make the same base in between (the lock is re-entrant for this request: ``apply_fix`` finds it held)."""
+	fix = draft.get("shortage_fix")
+	if isinstance(fix, dict) and fix.get("enabled"):
+		with shortage.fix_lock():
+			return _confirm_production_body(draft, produced_before, checkpoint)
+	return _confirm_production_body(draft, produced_before, checkpoint)
+
+
+def _confirm_production_body(
 	draft: dict[str, Any],
 	produced_before: list[dict[str, Any]] | None = None,
 	checkpoint: Any = None,
@@ -5268,6 +5518,19 @@ def _confirm_production(
 			)
 	done = list(earlier)
 	errors = []
+	fix = draft.get("shortage_fix")
+	if todo and isinstance(fix, dict) and fix.get("enabled"):
+		# bases made / stock counted first (recomputed here: only the method choices come from the card)
+		try:
+			fixed = shortage.apply_fix(todo, draft.get("posting_datetime") or None, fix.get("choices"), frappe.session.user)
+		except Exception as exc:
+			draft["_fixes"] = _merge_fixes(draft.get("_fixes"), getattr(exc, "fixes", None))
+			if checkpoint:
+				checkpoint(list(done))
+			raise
+		draft["_fixes"] = _merge_fixes(draft.get("_fixes"), fixed)
+		if checkpoint and fixed and any(fixed.values()):
+			checkpoint(list(done))
 	produce = _target("manufacturing", "produce_now") if todo else None
 	for line in todo:
 		res = produce(lines=[line], strict_basket=1)
@@ -5287,11 +5550,12 @@ def _confirm_production(
 		err.produced = done
 		raise err
 	first = next((p.get("work_order") for p in done if p.get("work_order")), None)
+	note = shortage.fix_message(draft.get("_fixes") or {})
 	return {
 		"doctype": "Work Order",
 		"name": first,
-		"result": {"results": [{"ok": True, **p} for p in done]},
-		"message": f"{len(done)} work order(s) produced",
+		"result": {"results": [{"ok": True, **p} for p in done], **({"fixes": draft["_fixes"]} if draft.get("_fixes") else {})},
+		"message": f"{len(done)} work order(s) produced" + (f" - {note}" if note else ""),
 	}
 
 
@@ -5514,7 +5778,28 @@ def _confirm_lead(draft: dict[str, Any]) -> dict[str, Any]:
 	return {"doctype": "Lead", "name": name, "result": res, "message": f"Lead {name}"}
 
 
+def _confirm_subtasks(draft: dict[str, Any]) -> list[dict[str, Any]] | None:
+	"""``create_task(subtasks=)``: ``[{title, assigned_to, due_date}]`` from the (edited) card; blank titles dropped."""
+	out = []
+	for sub in draft.get("subtasks") or []:
+		if not isinstance(sub, dict) or not _text(sub.get("title")):
+			continue
+		out.append(
+			{
+				"title": _text(sub.get("title")),
+				"assigned_to": _text(sub.get("assigned_to")),
+				"due_date": _clean_date(sub.get("due_date"), _("The subtask due date")),
+			}
+		)
+	return out or None
+
+
+def _confirm_task_update(draft: dict[str, Any]) -> dict[str, Any]:
+	return tasks_mod.confirm_update(draft, frappe.session.user, _target)
+
+
 def _confirm_task(draft: dict[str, Any]) -> dict[str, Any]:
+	subtasks = _confirm_subtasks(draft)
 	title = _text(draft.get("title"))
 	if not title:
 		_invalid(_("Enter the task title"))
@@ -5523,6 +5808,9 @@ def _confirm_task(draft: dict[str, Any]) -> dict[str, Any]:
 	due = _clean_date(draft.get("due_date"), _("The due date"))
 	if due and due < today():
 		_invalid(_("The due date cannot be in the past"))
+	extra = {}
+	if subtasks:
+		extra["subtasks"] = subtasks
 	res = _target("tasks", "create_task")(
 		title=title,
 		assigned_to=draft["assigned_to"],
@@ -5530,6 +5818,7 @@ def _confirm_task(draft: dict[str, Any]) -> dict[str, Any]:
 		priority=_pick_option(draft.get("priority"), list(PRIORITIES)) or "Normal",
 		due_date=due,
 		branch=_text(draft.get("branch")),
+		**extra,
 	)
 	res = res or {}
 	name = res.get("name") or (res.get("task") or {}).get("name")
@@ -6193,14 +6482,17 @@ def learn_aliases(kind: str, draft: dict[str, Any]) -> None:
 
 
 def _stored_result(doc: Any) -> dict[str, Any]:
+	kept = _loads(getattr(doc, "final_json", None)).get("_result")
+	kept = kept if isinstance(kept, dict) else {}
 	return {
 		"ok": True,
 		"request": doc.name,
 		"kind": doc.kind,
 		"result_doctype": doc.result_doctype,
 		"result_name": doc.result_name,
-		"message": (f"{doc.result_doctype} {doc.result_name}" if doc.result_name else f"{doc.kind} done"),
-		"result": None,
+		"message": kept.get("message")
+		or (f"{doc.result_doctype} {doc.result_name}" if doc.result_name else f"{doc.kind} done"),
+		"result": kept.get("result"),
 		"already_confirmed": True,
 	}
 
@@ -6214,18 +6506,51 @@ def _load_request(request: str, user: str, lock: bool = True) -> Any:
 	return doc
 
 
+def _safe_log_error(title: str, message: str) -> None:
+	"""``frappe.log_error`` can raise (v16): logging never hides the error being handled."""
+	try:
+		frappe.log_error(title=title[:130], message=message[:1000])
+	except Exception:
+		pass
+
+
+def _drop_pending_callbacks() -> None:
+	"""Forget the commit callbacks (pushes, ``enqueue_after_commit`` jobs) queued since the last commit.
+
+	A rollback TO A SAVEPOINT does not clear ``frappe.db.after_commit``: the Failed save + commit that follows
+	would still fire the notifications of work that was just undone. Callbacks of work that committed earlier
+	already ran at that commit and are not in the list any more, so nothing legitimate is dropped.
+	"""
+	db = getattr(frappe, "db", None)
+	for name in ("after_commit", "before_commit"):
+		manager = getattr(db, name, None)
+		reset = getattr(manager, "reset", None)
+		if callable(reset):
+			try:
+				reset()
+			except Exception as exc:
+				_safe_log_error("assistant: clearing commit callbacks failed", f"{type(exc).__name__}: {exc}")
+	flags = getattr(frappe, "flags", None)
+	queued = getattr(flags, "enqueue_after_commit", None)
+	if isinstance(queued, list):
+		queued.clear()
+
+
 def _undo_target() -> None:
-	"""Roll back whatever the target wrote since the confirm savepoint.
+	"""Roll back whatever the target wrote since the confirm savepoint, and drop the pushes it queued.
 
 	A target that commits itself (production commits per line) releases the savepoint;
-	rolling back to it then fails, which must not hide the target's own error.
+	rolling back to it then fails, which must not hide the target's own error. In that case the
+	uncommitted rest is still going to be committed, so its callbacks are kept.
 	"""
 	try:
 		frappe.db.rollback(save_point=CONFIRM_SAVEPOINT)
 	except Exception as exc:
-		frappe.log_error(
-			title="assistant: savepoint rollback failed", message=f"{type(exc).__name__}: {exc}"[:500]
+		_safe_log_error(
+			"assistant: savepoint rollback failed", f"{type(exc).__name__}: {exc}"
 		)
+		return
+	_drop_pending_callbacks()
 
 
 POSTING_STALE_SECONDS = 600
@@ -6272,6 +6597,11 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	# What was already produced is the server's record, never the client's.
 	data.pop("_produced", None)
 	data.pop("_done", None)
+	data.pop("_fixes", None)
+	if doc.kind == "production":
+		earlier_fixes = _loads(getattr(doc, "final_json", None)).get("_fixes")
+		if earlier_fixes:
+			data["_fixes"] = earlier_fixes
 
 	# A target that commits inside its own call (``COMMITTING_KINDS``: production per line,
 	# the order note after its insert) cannot be rolled back. Mark the request Posting
@@ -6317,12 +6647,15 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			done = _confirm_transfer(doc.name, data)
 		elif doc.kind == "monthly_payment":
 			done = _confirm_monthly(data)
+			clear_board_cache()
 		elif doc.kind == "journey_note":
 			done = _confirm_journey(data)
 		elif doc.kind == "new_lead":
 			done = _confirm_lead(data)
 		elif doc.kind == "task":
 			done = _confirm_task(data)
+		elif doc.kind == "task_update":
+			done = _confirm_task_update(data)
 		elif doc.kind == "order_note":
 			done = _confirm_order_note(data, doc, prior_status in ("Failed", "Posting"))
 		elif doc.kind == "label_order":
@@ -6345,13 +6678,23 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 			done = _confirm_count(data)
 	except DraftInvalid as exc:
 		_undo_target()
+		fresh_fix = None
+		if doc.kind == "production":
+			data.pop("shortage_fix", None)  # never keep the client's block
+			if getattr(exc, "shortage", False) or "short" in str(exc).lower():
+				fresh_fix = _failed_shortage_fix(data, progress)
 		if doc.status == "Posting":
 			# Nothing was produced (validation runs before the first line): back to as it was.
 			# A stale Posting must not be restored as Posting (fresh modified = locked out for 10 minutes).
 			doc.status = "Failed" if prior_status == "Posting" else prior_status
 			doc.final_json = (
-				json.dumps({**data, progress_key: progress}, ensure_ascii=False) if progress else None
+				json.dumps({**data, progress_key: progress}, ensure_ascii=False)
+				if progress or data.get("_fixes")
+				else None
 			)
+			if fresh_fix:
+				data["shortage_fix"] = fresh_fix
+				doc.final_json = json.dumps({**data, progress_key: progress}, ensure_ascii=False)
 			if getattr(exc, "refreshed", None):
 				doc.draft_json = json.dumps(exc.refreshed, ensure_ascii=False)
 			doc.save(ignore_permissions=True)
@@ -6363,6 +6706,12 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 		produced = getattr(exc, "produced", None) or progress
 		if produced:
 			data[progress_key] = produced
+		if doc.kind == "production":
+			data.pop("shortage_fix", None)  # never keep the client's block: only a fresh server one
+			if getattr(exc, "shortage", False) or "shortage" in message.lower():
+				fresh = _failed_shortage_fix(data, produced)
+				if fresh:
+					data["shortage_fix"] = fresh
 		doc.status = "Failed"
 		doc.error = message
 		doc.final_json = json.dumps(data, ensure_ascii=False)
@@ -6374,6 +6723,8 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	doc.error = None
 	doc.result_doctype = done["doctype"]
 	doc.result_name = done["name"]
+	if doc.kind == "production":
+		data["_result"] = {"message": done["message"], "result": done["result"]}
 	doc.final_json = json.dumps(data, ensure_ascii=False)
 	doc.save(ignore_permissions=True)
 	try:
@@ -6392,6 +6743,31 @@ def confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 		"message": done["message"],
 		"result": done["result"],
 	}
+
+
+def _failed_shortage_fix(data: dict[str, Any], produced: list[dict[str, Any]]) -> dict[str, Any] | None:
+	"""A fresh (switched off) ``shortage_fix`` for the lines a failed production still has to make."""
+	made: dict[str, float] = {}
+	for p in produced or []:
+		made[p["item_code"]] = made.get(p["item_code"], 0.0) + _num(p.get("qty"))
+	remaining = []
+	for ln in data.get("lines") or []:
+		if not isinstance(ln, dict) or not ln.get("item_code") or not ln.get("bom_name"):
+			continue
+		qty = _num(ln.get("qty"))
+		took = min(qty, made.get(ln["item_code"], 0.0))
+		made[ln["item_code"]] = made.get(ln["item_code"], 0.0) - took
+		if qty - took > 1e-9:
+			remaining.append({"item_code": ln["item_code"], "bom_name": ln["bom_name"], "item_qty": qty - took})
+	if not remaining:
+		return None
+	try:
+		return shortage.draft_block(
+			shortage.shortage_plan(remaining, data.get("posting_datetime") or None, frappe.session.user), False
+		)
+	except Exception as exc:
+		_log_lookup("failed shortage plan", exc)
+		return None
 
 
 def discard(user: str, request: str) -> dict[str, Any]:
