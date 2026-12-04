@@ -709,6 +709,13 @@ scheduler_events = {
 		"* * * * *": [
 			"jarz_pos.services.chat_alerts.check_waiting",
 		],
+		# Recurring checklists: generate today's checkpoints, push "due within
+		# the hour" to the floor, overdue / missed to line managers + managers,
+		# and flip closed checkpoints to Missed. Bookkeeping on each row makes a
+		# re-run a no-op; never raises. See jarz_pos.services.checklist_cycle.
+		"*/15 * * * *": [
+			"jarz_pos.services.checklist_cycle.run_checklist_cycle",
+		],
 		# Chat inbox: rewrite the short AI notes of every chat with something
 		# new (read by AI drafts). 03:30 site time, enqueued on the long queue,
 		# capped per night. Off until Jarz Chat Settings is enabled; never
@@ -876,6 +883,22 @@ try:
 	_tasks_api.create_task
 	_tasks_api.set_status
 	_tasks_api.download_attachment
+except Exception:
+	pass
+
+try:
+	# Recurring checklist endpoints (feature checklists).
+	from jarz_pos.api import checklists as _checklists_api
+
+	_checklists_api.get_checklist_context
+	_checklists_api.get_my_checklist
+	_checklists_api.complete_item
+	_checklists_api.undo_item
+	_checklists_api.get_item_photo
+	_checklists_api.list_templates
+	_checklists_api.save_template
+	_checklists_api.set_template_active
+	_checklists_api.get_compliance
 except Exception:
 	pass
 

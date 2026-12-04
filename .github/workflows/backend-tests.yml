@@ -762,6 +762,11 @@ jobs:
             # a line manager can only assign subtasks to themselves, and that
             # the actor is never pushed about their own action.
             test_task_board
+            # Recurring checklists: business-day / period / due maths (04:00 cutoff,
+            # due times below 04:00, Sat-Fri weeks, monthly clamp), generation names,
+            # late / out-of-range, completion refusals, and the scheduler steps with the
+            # database mocked. Pure, so meaningful on the pre-migrate first run.
+            test_checklists
             # B2B settlement terms (Jarz Settlement Terms). Both modules are
             # pure / mocked, so they are meaningful on the pre-migrate first
             # run. test_settlement_schedule pins the date arithmetic -- an

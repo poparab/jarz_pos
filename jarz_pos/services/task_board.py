@@ -104,6 +104,7 @@ N_REOPENED = "reopened"
 N_MENTIONED = "mentioned"
 N_DUE_SOON = "due_soon"
 N_OVERDUE = "overdue"
+N_DUE_TODAY = "due_today"
 
 # ── Limits ─────────────────────────────────────────────────────────────────
 
@@ -180,11 +181,14 @@ class Viewer:
 
 	@property
 	def can_create(self) -> bool:
-		return self.is_board_user and (self.is_manager or self.can_view_all)
+		# 2026-12-04 (feature checklists): line managers may create board tasks
+		# too (reverses the 2026-09-23 "managers only assign" rule).
+		return self.is_board_user
 
 	@property
 	def can_view_overview(self) -> bool:
-		return self.can_create
+		# The overview stays with managers / full access: it spans every card.
+		return self.is_board_user and (self.is_manager or self.can_view_all)
 
 
 def make_viewer(
@@ -287,6 +291,20 @@ def is_creator(task: Any, viewer: Viewer) -> bool:
 
 def is_assignee(task: Any, viewer: Viewer) -> bool:
 	return bool(viewer.user) and _val(task, "assigned_to") == viewer.user
+
+
+def branch_error(viewer: Viewer, branch: str | None, member_profiles: Iterable[str]) -> str | None:
+	"""Why *viewer* may not tag a task with *branch*, or None.
+
+	Managers and full-access users may use any branch; a line manager only the
+	POS Profiles they are a member of (a task must not be pinned to a branch
+	they have no business in).
+	"""
+	if not branch or viewer.is_manager or viewer.can_view_all:
+		return None
+	if branch in set(member_profiles or ()):
+		return None
+	return "You can only choose one of your own branches."
 
 
 def can_edit_task(task: Any, viewer: Viewer) -> bool:
@@ -589,7 +607,7 @@ def notification_recipients(
 		base = [_val(task, "created_by")]
 	elif event == N_MENTIONED:
 		base = list(extra.get("mentions") or [])
-	elif event in (N_DUE_SOON, N_OVERDUE):
+	elif event in (N_DUE_SOON, N_OVERDUE, N_DUE_TODAY):
 		base = list(extra.get("recipients") or [_val(task, "assigned_to")])
 	else:
 		base = []
@@ -601,16 +619,27 @@ def _truncate(text: Any, limit: int) -> str:
 	return value if len(value) <= limit else value[: max(limit - 1, 0)].rstrip() + "…"
 
 
+def is_arabic(language: Any) -> bool:
+	"""True when a ``User.language`` value ('ar', 'ar-EG', ...) is Arabic."""
+	return str(language or "").strip().lower().startswith("ar")
+
+
 def notification_text(
-	event: str, task_title: str, actor_name: str, extra: dict[str, Any] | None = None
+	event: str,
+	task_title: str,
+	actor_name: str,
+	extra: dict[str, Any] | None = None,
+	lang: str | None = None,
 ) -> tuple[str, str]:
-	"""``(title, body)`` of a task push. English, per the contract."""
+	"""``(title, body)`` of a task push; Arabic when *lang* starts with ``ar``, else English."""
 	extra = extra or {}
 	title = _truncate(task_title, 80) or "Task"
 	actor = actor_name or "Jarz"
 	sub = _truncate(extra.get("subtask_title"), 60)
 	due = str(extra.get("due_date") or "").strip()
 	reason = _truncate(extra.get("reason"), MENTION_BODY_MAX)
+	if is_arabic(lang):
+		return _notification_text_ar(event, title, actor, sub, due, reason, extra)
 
 	if event == N_ASSIGNED:
 		return f"New task: {title}", f"From {actor}" + (f" · due {due}" if due else "")
@@ -635,10 +664,47 @@ def notification_text(
 	if event == N_DUE_SOON:
 		name = f"{sub} ({title})" if sub else title
 		return f"Due tomorrow: {name}", f"Due {due}" if due else "Due tomorrow"
+	if event == N_DUE_TODAY:
+		name = f"{sub} ({title})" if sub else title
+		return f"Due today: {name}", f"Due {due}" if due else "Due today"
 	if event == N_OVERDUE:
 		name = f"{sub} ({title})" if sub else title
 		return f"Overdue: {name}", f"Was due {due}" if due else "Past its due date"
 	return title, f"Updated by {actor}"
+
+
+def _notification_text_ar(
+	event: str, title: str, actor: str, sub: str, due: str, reason: str, extra: dict[str, Any]
+) -> tuple[str, str]:
+	"""Arabic twin of the English texts above (same events, same facts)."""
+	name = f"{sub} ({title})" if sub else title
+	if event == N_ASSIGNED:
+		return f"مهمة جديدة: {title}", f"من {actor}" + (f" · الموعد {due}" if due else "")
+	if event == N_UNASSIGNED:
+		new_name = str(extra.get("new_assignee_name") or "").strip()
+		body = f"أعاد {actor} إسنادها إلى {new_name}" if new_name else f"أعاد {actor} إسنادها"
+		return f"تم نقل المهمة: {title}", body
+	if event == N_SUBTASK_ASSIGNED:
+		return f"مهمة فرعية جديدة: {sub} ({title})", f"من {actor}" + (f" · الموعد {due}" if due else "")
+	if event == N_SUBTASK_DONE:
+		return f"تمت مهمة فرعية: {sub}", f"{actor} · {title}"
+	if event == N_SUBMITTED:
+		return f"جاهزة للمراجعة: {title}", f"أرسلها {actor} للمراجعة"
+	if event == N_APPROVED:
+		return f"تمت الموافقة على المهمة: {title}", f"وافق {actor}"
+	if event == N_SENT_BACK:
+		return f"أُعيدت المهمة: {title}", reason or f"أعادها {actor}"
+	if event == N_REOPENED:
+		return f"أُعيد فتح المهمة: {title}", reason or f"أعاد {actor} فتحها"
+	if event == N_MENTIONED:
+		return f"{actor} ذكرك: {title}", _truncate(extra.get("content"), MENTION_BODY_MAX)
+	if event == N_DUE_SOON:
+		return f"موعدها غدًا: {name}", f"الموعد {due}" if due else "موعدها غدًا"
+	if event == N_DUE_TODAY:
+		return f"موعدها اليوم: {name}", f"الموعد {due}" if due else "موعدها اليوم"
+	if event == N_OVERDUE:
+		return f"متأخرة: {name}", f"كان موعدها {due}" if due else "تجاوزت موعدها"
+	return title, f"حدّثها {actor}"
 
 
 # ── Reminders ──────────────────────────────────────────────────────────────
@@ -707,6 +773,38 @@ def plan_subtask_reminder(subtask: Any, task: Any, today: datetime.date) -> dict
 		"event": event,
 		"recipients": clean_recipients([assignee]),
 		"updates": {"reminder_sent_on": today},
+	}
+
+
+def plan_task_due_today(task: Any, today: datetime.date) -> dict[str, Any] | None:
+	"""The 09:00 "due today" reminder a card earns, or None. Fires once per card per day
+	(``due_today_on`` is its own bookkeeping, independent of ``last_reminder_on``)."""
+	if is_archived(task) or _val(task, "status") not in OPEN_STATUSES:
+		return None
+	if _as_date(_val(task, "due_date")) != today:
+		return None
+	if _as_date(_val(task, "due_today_on")) == today:
+		return None
+	return {
+		"event": N_DUE_TODAY,
+		"recipients": clean_recipients([_val(task, "assigned_to")]),
+		"updates": {"due_today_on": today},
+	}
+
+
+def plan_subtask_due_today(subtask: Any, task: Any, today: datetime.date) -> dict[str, Any] | None:
+	"""Same as :func:`plan_task_due_today` for an open, assigned subtask."""
+	if is_archived(task) or is_done(task) or _flag(_val(subtask, "is_done")):
+		return None
+	assignee = _val(subtask, "assigned_to")
+	if not assignee or _as_date(_val(subtask, "due_date")) != today:
+		return None
+	if _as_date(_val(subtask, "due_today_on")) == today:
+		return None
+	return {
+		"event": N_DUE_TODAY,
+		"recipients": clean_recipients([assignee]),
+		"updates": {"due_today_on": today},
 	}
 
 

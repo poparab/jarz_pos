@@ -41,6 +41,9 @@ Q_CREDIT_COLLECTIONS = "credit_collections"
 #: Branch Weekly Count (``api.branch_weekly_count``): staff counts waiting for a
 #: line manager of the branch.
 Q_BRANCH_COUNTS = "branch_counts"
+#: Recurring checklists (``api.checklists``): today's checkpoints still to do at
+#: the places I work, plus the ones set for me personally.
+Q_CHECKLIST_DUE = "checklist_due"
 
 
 #: One Error Log row per broken queue per this many seconds. The endpoint is
@@ -229,6 +232,34 @@ def _branch_counts_queue() -> dict[str, Any] | None:
 	return {"count": branch_weekly_count.count_pending_in_scope()}
 
 
+def _checklist_due_queue() -> dict[str, Any] | None:
+	from jarz_pos.services import checklists as cl
+
+	# Nobody who works nowhere and has no personal checkpoint today sees a tile.
+	# No generation here: this is polled every minute and the 15-minute cycle
+	# (plus every checklist load) already makes today's items.
+	user = frappe.session.user
+	now = frappe.utils.now_datetime()
+	today = cl.business_date(now)
+	locations = cl.my_locations(user, today)
+	# ONE query over existing items: how many are mine at all today (decides the
+	# tile) and how many of those are still open to tick.
+	row = frappe.db.sql(
+		"""
+		SELECT COALESCE(SUM(assigned_user = %(user)s), 0),
+		       COALESCE(SUM(status = 'Pending' AND closes_at > %(now)s), 0)
+		FROM `tabJarz Checklist Item`
+		WHERE period_start <= %(today)s AND period_end >= %(today)s
+		  AND (assigned_user = %(user)s OR location IN %(locations)s)
+		""",
+		{"user": user, "now": now, "today": today, "locations": tuple(locations) or ("",)},
+	)
+	person_all, pending = (int(row[0][0]), int(row[0][1])) if row else (0, 0)
+	if not locations and not person_all:
+		return None
+	return {"count": pending}
+
+
 _QUEUES: list[tuple] = [
 	(Q_EXPENSES, _expenses_queue),
 	(Q_EMPLOYEE_ADVANCES, _employee_advances_queue),
@@ -239,6 +270,7 @@ _QUEUES: list[tuple] = [
 	(Q_TASKS_REVIEW, _tasks_review_queue),
 	(Q_CREDIT_COLLECTIONS, _credit_collections_queue),
 	(Q_BRANCH_COUNTS, _branch_counts_queue),
+	(Q_CHECKLIST_DUE, _checklist_due_queue),
 ]
 
 

@@ -1,0 +1,271 @@
+{
+ "actions": [],
+ "autoname": "Prompt",
+ "creation": "2026-12-04 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "template",
+  "title",
+  "instructions",
+  "frequency",
+  "status",
+  "section_target",
+  "location",
+  "assigned_user",
+  "column_break_target",
+  "period_start",
+  "period_end",
+  "due_at",
+  "closes_at",
+  "section_response",
+  "response_type",
+  "reading_unit",
+  "reading_min",
+  "has_reading_min",
+  "reading_max",
+  "has_reading_max",
+  "photo_required",
+  "section_done",
+  "value",
+  "out_of_range",
+  "note",
+  "photo",
+  "column_break_done",
+  "done_by",
+  "done_by_name",
+  "done_at",
+  "late",
+  "section_bookkeeping",
+  "reminded_due_soon",
+  "alerted_overdue",
+  "alerted_missed"
+ ],
+ "fields": [
+  {
+   "fieldname": "template",
+   "fieldtype": "Link",
+   "label": "Template",
+   "options": "Jarz Checklist Template",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "title",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Title",
+   "length": 140
+  },
+  {
+   "fieldname": "instructions",
+   "fieldtype": "Small Text",
+   "label": "Instructions"
+  },
+  {
+   "fieldname": "frequency",
+   "fieldtype": "Select",
+   "label": "Frequency",
+   "options": "Daily\nWeekly\nMonthly\nOnce"
+  },
+  {
+   "default": "Pending",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Pending\nDone\nMissed",
+   "search_index": 1
+  },
+  {
+   "fieldname": "section_target",
+   "fieldtype": "Section Break",
+   "label": "Target"
+  },
+  {
+   "fieldname": "location",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Location",
+   "options": "Shift Location",
+   "search_index": 1
+  },
+  {
+   "fieldname": "assigned_user",
+   "fieldtype": "Link",
+   "label": "Assigned User",
+   "options": "User",
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_target",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "period_start",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "label": "Period Start",
+   "search_index": 1
+  },
+  {
+   "fieldname": "period_end",
+   "fieldtype": "Date",
+   "label": "Period End"
+  },
+  {
+   "fieldname": "due_at",
+   "fieldtype": "Datetime",
+   "label": "Due At"
+  },
+  {
+   "fieldname": "closes_at",
+   "fieldtype": "Datetime",
+   "label": "Closes At"
+  },
+  {
+   "fieldname": "section_response",
+   "fieldtype": "Section Break",
+   "label": "Response"
+  },
+  {
+   "fieldname": "response_type",
+   "fieldtype": "Select",
+   "label": "Response",
+   "options": "Check\nReading"
+  },
+  {
+   "fieldname": "reading_unit",
+   "fieldtype": "Data",
+   "label": "Reading Unit",
+   "length": 20
+  },
+  {
+   "fieldname": "reading_min",
+   "fieldtype": "Float",
+   "label": "Reading Min"
+  },
+  {
+   "fieldname": "has_reading_min",
+   "fieldtype": "Check",
+   "label": "Has Min"
+  },
+  {
+   "fieldname": "reading_max",
+   "fieldtype": "Float",
+   "label": "Reading Max"
+  },
+  {
+   "fieldname": "has_reading_max",
+   "fieldtype": "Check",
+   "label": "Has Max"
+  },
+  {
+   "fieldname": "photo_required",
+   "fieldtype": "Check",
+   "label": "Photo Required"
+  },
+  {
+   "fieldname": "section_done",
+   "fieldtype": "Section Break",
+   "label": "Completion"
+  },
+  {
+   "fieldname": "value",
+   "fieldtype": "Float",
+   "label": "Value"
+  },
+  {
+   "fieldname": "out_of_range",
+   "fieldtype": "Check",
+   "label": "Out of Range"
+  },
+  {
+   "fieldname": "note",
+   "fieldtype": "Small Text",
+   "label": "Note"
+  },
+  {
+   "fieldname": "photo",
+   "fieldtype": "Attach",
+   "label": "Photo"
+  },
+  {
+   "fieldname": "column_break_done",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "done_by",
+   "fieldtype": "Link",
+   "label": "Done By",
+   "options": "User"
+  },
+  {
+   "fieldname": "done_by_name",
+   "fieldtype": "Data",
+   "label": "Done By Name"
+  },
+  {
+   "fieldname": "done_at",
+   "fieldtype": "Datetime",
+   "label": "Done At"
+  },
+  {
+   "fieldname": "late",
+   "fieldtype": "Check",
+   "label": "Late"
+  },
+  {
+   "fieldname": "section_bookkeeping",
+   "fieldtype": "Section Break",
+   "label": "Reminder Bookkeeping"
+  },
+  {
+   "fieldname": "reminded_due_soon",
+   "fieldtype": "Check",
+   "label": "Reminded Due Soon",
+   "read_only": 1
+  },
+  {
+   "fieldname": "alerted_overdue",
+   "fieldtype": "Check",
+   "label": "Alerted Overdue",
+   "read_only": 1
+  },
+  {
+   "fieldname": "alerted_missed",
+   "fieldtype": "Check",
+   "label": "Alerted Missed",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-04 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz Checklist Item",
+ "naming_rule": "Set by user",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "show_title_field_in_link": 1,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "title",
+ "track_changes": 0
+}

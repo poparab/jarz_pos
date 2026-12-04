@@ -118,6 +118,17 @@ def _parse_branch(value: Any) -> str | None:
 	return text
 
 
+def _require_branch_allowed(viewer: tb.Viewer, branch: str | None) -> None:
+	"""A line manager may only tag a task with a branch they are a member of."""
+	if not branch:
+		return
+	from jarz_pos.utils.access_control import get_user_pos_profiles
+
+	error = tb.branch_error(viewer, branch, get_user_pos_profiles(viewer.user) or [])
+	if error:
+		_throw_denied(_(error))
+
+
 def _require_assignable(user: Any) -> str:
 	text = str(user or "").strip()
 	if not text:
@@ -803,7 +814,7 @@ def create_task(
 	viewer = _viewer()
 	_require_board(viewer)
 	if not viewer.can_create:
-		_throw_denied(_("Only managers can create tasks."))
+		_throw_denied(_("You cannot create tasks."))
 
 	clean_title = _clean_title(title)
 	if not clean_title:
@@ -812,6 +823,7 @@ def create_task(
 	clean_priority = _parse_priority(priority)
 	due = _parse_date(due_date, _("Due date"))
 	clean_branch = _parse_branch(branch)
+	_require_branch_allowed(viewer, clean_branch)
 
 	rows = []
 	for spec in _parse_list(subtasks, _("Subtasks")):
@@ -929,6 +941,7 @@ def update_task(
 	elif branch not in (None, ""):
 		new_branch = _parse_branch(branch)
 	if new_branch != old_branch:
+		_require_branch_allowed(viewer, new_branch)
 		history.append(
 			(tb.EV_BRANCH, f"Branch changed from {old_branch or 'none'} to {new_branch or 'none'}")
 		)

@@ -406,6 +406,10 @@ LABEL_STOCK_NOTIFICATION_TYPE = "label_stock_alert"
 #: Same quiet channel and sound managers already get for approvals: a task is
 #: a thing to act on, not an order alarm.
 TASK_NOTIFICATION_TYPE = "task_notification"
+#: Recurring checklists (services.checklist_cycle, api.checklists): a day's
+#: checkpoints are due soon / overdue / missed, or a reading was out of range.
+#: A chore or a decision, not an order alarm: the approvals channel.
+CHECKLIST_NOTIFICATION_TYPE = "checklist_notification"
 #: B2B credit collection reminders (services.settlement_reminders): a shop's
 #: settlement is due soon / due today / overdue, or the delivery going out now
 #: should collect the previous invoice(s). A thing to act on, not an order alarm.
@@ -430,6 +434,7 @@ APPROVAL_NOTIFICATION_TYPES = (
 	BRANCH_COUNT_REJECTED_NOTIFICATION_TYPE,
 	LABEL_STOCK_NOTIFICATION_TYPE,
 	TASK_NOTIFICATION_TYPE,
+	CHECKLIST_NOTIFICATION_TYPE,
 	SETTLEMENT_REMINDER_NOTIFICATION_TYPE,
 	CHAT_WAITING_NOTIFICATION_TYPE,
 	STOCK_HANDOVER_NOTIFICATION_TYPE,
@@ -3113,6 +3118,28 @@ def _json_safe_task_extra(extra: dict[str, Any] | None) -> dict[str, Any]:
 	return out
 
 
+def _split_by_language(users: Sequence[str]) -> dict[str, list[str]]:
+	"""``{"ar": [...], "en": [...]}`` by ``User.language``; empty groups omitted. Never raises."""
+	groups: dict[str, list[str]] = {}
+	try:
+		from jarz_pos.services.task_board import is_arabic
+
+		langs = {
+			row.name: row.language
+			for row in frappe.get_all(
+				"User",
+				filters={"name": ["in", list(users)]},
+				fields=["name", "language"],
+				limit_page_length=0,
+			)
+		}
+		for user in users:
+			groups.setdefault("ar" if is_arabic(langs.get(user)) else "en", []).append(user)
+	except Exception:
+		groups = {"en": list(users)}
+	return groups
+
+
 def enqueue_task_notification(
 	task: Any,
 	event: str,
@@ -3173,8 +3200,14 @@ def send_task_notification(
 	recipients: Sequence[str],
 	actor: str | None = None,
 	extra: dict[str, Any] | None = None,
+	_lang: str | None = None,
 ) -> dict[str, Any]:
 	"""Deliver one Task Board event to *recipients*. Never raises.
+
+	The text follows each recipient's ``User.language``: Arabic when it starts
+	with ``ar``, English otherwise. Recipients are split by that and each group
+	is delivered separately (``_lang`` is the internal marker of that second
+	level; callers never pass it).
 
 	*task* is a Jarz Task name (or anything with ``.name``). Sends the realtime
 	``jarz_task_updated`` event to each recipient, then a ``task_notification``
@@ -3199,6 +3232,18 @@ def send_task_notification(
 			result["status"] = "skipped_no_recipients"
 			return result
 
+		if _lang is None:
+			groups = _split_by_language(cleaned)
+			if len(groups) > 1:
+				for lang_key, members in groups.items():
+					sub = send_task_notification(task, event, members, actor, extra, _lang=lang_key)
+					result["ok"] = bool(result.get("ok")) and bool(sub.get("ok"))
+					result["status"] = sub.get("status")
+					for key in ("success_count", "failure_count"):
+						result[key] = result.get(key, 0) + sub.get(key, 0)
+				return result
+			_lang = next(iter(groups), "en")
+
 		info = frappe.db.get_value("Jarz Task", name, ["title"], as_dict=True)
 		if not info:
 			result["status"] = "skipped_task_missing"
@@ -3212,7 +3257,9 @@ def send_task_notification(
 			except Exception:
 				actor_name = actor_id
 
-		title, body = notification_text(event, _safe_str(info.get("title")), actor_name, extra or {})
+		title, body = notification_text(
+			event, _safe_str(info.get("title")), actor_name, extra or {}, lang=_lang
+		)
 		now = frappe.utils.now_datetime()
 		data = {
 			"type": TASK_NOTIFICATION_TYPE,
@@ -3270,6 +3317,164 @@ def send_task_notification(
 	except Exception:
 		try:
 			frappe.log_error(frappe.get_traceback(), "task_notification_failed", defer_insert=True)
+		except Exception:
+			pass
+		result["ok"] = False
+		result["status"] = "failed_exception"
+		return result
+
+
+# ── Recurring checklists ──────────────────────────────────────────────────────
+#
+# Same shape as the Task Board pair above: ``enqueue_checklist_notification``
+# is what the cycle and the API call (queued after commit, never raises), and
+# ``send_checklist_notification`` runs in the worker. The text is built by the
+# caller (``services.checklists`` / ``services.checklist_cycle``) because it is
+# a digest ("3 checkpoints at Dokki ...") rather than one event on one record.
+
+
+def enqueue_checklist_notification(
+	event: str,
+	location: str,
+	recipients: Sequence[str],
+	title: str,
+	body: str,
+	item: str | None = None,
+	key: str = "",
+) -> bool:
+	"""Queue a checklist push for after the current transaction commits. Never raises.
+
+	Returns True when a job was queued; nothing is queued with no recipients,
+	or during a test run.
+	"""
+	try:
+		cleaned = sorted(
+			{_safe_str(u).strip() for u in (recipients or []) if _safe_str(u).strip()} - {"Guest"}
+		)
+		if not cleaned or not (title or body):
+			return False
+		if outbound_alerts_suppressed(f"checklist_notification:{event}"):
+			return False
+		frappe.enqueue(
+			"jarz_pos.api.notifications.run_checklist_notification_job",
+			queue="short",
+			enqueue_after_commit=True,
+			checklist_event=_safe_str(event),
+			location=_safe_str(location),
+			recipients=cleaned,
+			title=_safe_str(title),
+			body=_safe_str(body),
+			item=_safe_str(item),
+			key=_safe_str(key),
+		)
+		return True
+	except Exception:
+		try:
+			frappe.log_error(
+				frappe.get_traceback(), "checklist_notification_enqueue_failed", defer_insert=True
+			)
+		except Exception:
+			pass
+		return False
+
+
+def run_checklist_notification_job(
+	checklist_event: str,
+	location: str,
+	recipients: Sequence[str],
+	title: str,
+	body: str,
+	item: str | None = None,
+	key: str = "",
+) -> dict[str, Any]:
+	"""Background-worker entry point (see enqueue_checklist_notification)."""
+	return send_checklist_notification(checklist_event, location, recipients, title, body, item, key)
+
+
+def send_checklist_notification(
+	event: str,
+	location: str,
+	recipients: Sequence[str],
+	title: str,
+	body: str,
+	item: str | None = None,
+	key: str = "",
+) -> dict[str, Any]:
+	"""Deliver one checklist push (FCM + web push) to *recipients*. Never raises."""
+	result: dict[str, Any] = {"ok": True, "status": "skipped", "recipients": 0}
+	try:
+		cleaned = sorted(
+			{_safe_str(u).strip() for u in (recipients or []) if _safe_str(u).strip()} - {"Guest"}
+		)
+		result["recipients"] = len(cleaned)
+		if not cleaned:
+			result["status"] = "skipped_no_recipients"
+			return result
+		if outbound_alerts_suppressed(f"checklist_notification:{event}"):
+			result["status"] = "suppressed_test_run"
+			return result
+
+		now = frappe.utils.now_datetime()
+		data = {
+			"type": CHECKLIST_NOTIFICATION_TYPE,
+			"event": _safe_str(event),
+			"location": _safe_str(location),
+			"item": _safe_str(item),
+			# Per target (location / person / item) AND event AND moment, so a
+			# person digest and an out-of-range alert never replace each other
+			# in the phone's tray.
+			"notification_id": "checklist-"
+			+ "-".join(
+				part
+				for part in (
+					_safe_str(key) or _safe_str(location),
+					_safe_str(item),
+					_safe_str(event),
+					str(int(now.timestamp())),
+				)
+				if part
+			),
+			"title": _safe_str(title),
+			"body": _safe_str(body),
+			"timestamp": now.isoformat(),
+		}
+		tokens, token_platforms = _get_token_targets_for_users(cleaned)
+		vapid_subs = _get_vapid_subscriptions_for_users(cleaned)
+		if tokens:
+			fcm_result = _send_fcm_notifications(tokens, data, platforms=token_platforms)
+		else:
+			fcm_result = _new_fcm_send_result(tokens, "skipped_no_tokens")
+			fcm_result["ok"] = True
+		if vapid_subs:
+			vapid_result = _send_vapid_notifications(vapid_subs, data)
+		else:
+			vapid_result = {
+				"ok": True,
+				"status": "skipped_no_subscriptions",
+				"success_count": 0,
+				"failure_count": 0,
+			}
+		if not tokens and not vapid_subs:
+			_log_notification_gap(
+				"Checklist notification reached no device",
+				(
+					f"Checklist event '{event}' at {location} resolved {len(cleaned)} recipient(s) "
+					f"but none has an enabled push token or web-push subscription. Recipients: {', '.join(cleaned)}."
+				),
+				throttle_key="checklist_notification:notokens",
+			)
+		result.update(
+			{
+				"ok": bool(fcm_result.get("ok")) or bool(vapid_result.get("ok")),
+				"status": fcm_result.get("status"),
+				"success_count": fcm_result.get("success_count", 0) + vapid_result.get("success_count", 0),
+				"failure_count": fcm_result.get("failure_count", 0) + vapid_result.get("failure_count", 0),
+			}
+		)
+		return result
+	except Exception:
+		try:
+			frappe.log_error(frappe.get_traceback(), "checklist_notification_failed", defer_insert=True)
 		except Exception:
 			pass
 		result["ok"] = False

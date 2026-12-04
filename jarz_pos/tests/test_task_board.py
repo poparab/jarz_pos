@@ -6,7 +6,7 @@ dict, so the whole matrix is pinned here without touching the database:
 * visibility -- full access, creator, assignee, subtask assignee, managers
   seeing line-manager work, and the one thing managers must NOT see: a task one
   manager handed another;
-* who may create (line managers may not);
+* who may create (every board user, since 2026-12-04);
 * status transitions -- who may make each move, the reason a send-back or a
   reopen requires, the open-subtask block on submit, and the assignee==creator
   shortcut straight to Done;
@@ -132,18 +132,21 @@ class TestPeople(unittest.TestCase):
 		self.assertFalse(V("Guest").is_board_user)
 		self.assertFalse(V("").is_board_user)
 
-	def test_only_managers_and_full_access_may_create(self):
+	def test_every_board_user_may_create(self):
 		self.assertTrue(V(MGR1).can_create)
 		self.assertTrue(V(MGR2).can_create)
 		self.assertTrue(V(ADMIN).can_create)
 		self.assertTrue(V(OWNER).can_create)
-		self.assertFalse(V(LM1).can_create)
-		self.assertFalse(V(LM2).can_create)
+		self.assertTrue(V(LM1).can_create)
+		self.assertTrue(V(LM2).can_create)
 		self.assertFalse(V(CASHIER).can_create)
+		self.assertFalse(V("Guest").can_create)
 
-	def test_overview_follows_create(self):
+	def test_overview_stays_with_managers_and_full_access(self):
 		self.assertTrue(V(MGR1).can_view_overview)
+		self.assertTrue(V(OWNER).can_view_overview)
 		self.assertFalse(V(LM1).can_view_overview)
+		self.assertFalse(V(CASHIER).can_view_overview)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -800,6 +803,8 @@ class TestReminderBuckets(unittest.TestCase):
 		with (
 			patch.object(self.r, "_card_pass", side_effect=card),
 			patch.object(self.r, "_subtask_pass", side_effect=subtask),
+			patch.object(self.r, "_due_today_cards"),
+			patch.object(self.r, "_due_today_subtasks"),
 			patch.object(self.r, "_safe_log"),
 			patch.object(self.r, "nowdate", return_value="2026-09-23"),
 			patch.object(self.r.frappe, "db", SimpleNamespace(exists=lambda *a, **k: True), create=True),
@@ -810,6 +815,81 @@ class TestReminderBuckets(unittest.TestCase):
 			[("card", "due_soon"), ("card", "overdue"), ("subtask", "due_soon"), ("subtask", "overdue")],
 		)
 		self.assertEqual(summary["errors"], 1)
+
+
+class TestBranchRule(unittest.TestCase):
+	def test_line_manager_only_their_own_branches(self):
+		self.assertIsNone(tb.branch_error(V(LM1), "Dokki", ["Dokki", "Nasr"]))
+		self.assertEqual(
+			tb.branch_error(V(LM1), "Zayed", ["Dokki"]), "You can only choose one of your own branches."
+		)
+		self.assertIsNotNone(tb.branch_error(V(LM2), "Dokki", []))
+
+	def test_no_branch_is_always_fine(self):
+		self.assertIsNone(tb.branch_error(V(LM1), None, []))
+		self.assertIsNone(tb.branch_error(V(LM1), "", []))
+
+	def test_managers_and_full_access_may_use_any_branch(self):
+		for viewer in (V(MGR1), V(MGR2), V(ADMIN), V(OWNER)):
+			self.assertIsNone(tb.branch_error(viewer, "Zayed", []), viewer.user)
+
+
+class TestDueToday(unittest.TestCase):
+	def test_card_due_today_fires_once(self):
+		plan = tb.plan_task_due_today(task(due_date=TODAY), TODAY)
+		self.assertEqual(plan["event"], tb.N_DUE_TODAY)
+		self.assertEqual(plan["recipients"], [LM1])
+		self.assertEqual(plan["updates"], {"due_today_on": TODAY})
+		self.assertIsNone(tb.plan_task_due_today(task(due_date=TODAY, due_today_on=TODAY), TODAY))
+
+	def test_due_today_ignores_other_days_and_closed_cards(self):
+		self.assertIsNone(tb.plan_task_due_today(task(due_date=TOMORROW), TODAY))
+		self.assertIsNone(tb.plan_task_due_today(task(due_date=YESTERDAY), TODAY))
+		self.assertIsNone(tb.plan_task_due_today(task(due_date=TODAY, status=tb.STATUS_IN_REVIEW), TODAY))
+		self.assertIsNone(tb.plan_task_due_today(task(due_date=TODAY, archived=1), TODAY))
+
+	def test_due_today_does_not_disturb_the_existing_buckets(self):
+		self.assertIsNone(tb.plan_task_reminder(task(due_date=TODAY), TODAY))
+
+	def test_subtask_due_today(self):
+		row = {"assigned_to": LM2, "due_date": TODAY, "is_done": 0}
+		plan = tb.plan_subtask_due_today(row, task(), TODAY)
+		self.assertEqual(plan["recipients"], [LM2])
+		self.assertEqual(plan["updates"], {"due_today_on": TODAY})
+		self.assertIsNone(tb.plan_subtask_due_today({**row, "due_today_on": TODAY}, task(), TODAY))
+		self.assertIsNone(tb.plan_subtask_due_today({**row, "is_done": 1}, task(), TODAY))
+		self.assertIsNone(tb.plan_subtask_due_today({**row, "assigned_to": None}, task(), TODAY))
+
+	def test_texts_in_english_and_arabic(self):
+		en = tb.notification_text(tb.N_DUE_TODAY, "Count", "", {"due_date": "2026-09-23"})
+		self.assertEqual(en, ("Due today: Count", "Due 2026-09-23"))
+		ar = tb.notification_text(tb.N_ASSIGNED, "Count", "Mona", {}, lang="ar")
+		self.assertEqual(ar[0], "مهمة جديدة: Count")
+		self.assertEqual(tb.notification_text(tb.N_ASSIGNED, "Count", "Mona", {}, lang="ar-EG")[0], ar[0])
+		self.assertEqual(
+			tb.notification_text(tb.N_ASSIGNED, "Count", "Mona", {}, lang="en")[0], "New task: Count"
+		)
+		for ev in (
+			tb.N_UNASSIGNED,
+			tb.N_SUBTASK_ASSIGNED,
+			tb.N_SUBTASK_DONE,
+			tb.N_SUBMITTED,
+			tb.N_APPROVED,
+			tb.N_SENT_BACK,
+			tb.N_REOPENED,
+			tb.N_MENTIONED,
+			tb.N_DUE_SOON,
+			tb.N_DUE_TODAY,
+			tb.N_OVERDUE,
+		):
+			title, _body = tb.notification_text(ev, "Count", "Mona", {"subtask_title": "S"}, lang="ar")
+			self.assertTrue(any("\u0600" <= c <= "\u06ff" for c in title), ev)
+
+	def test_is_arabic(self):
+		self.assertTrue(tb.is_arabic("ar"))
+		self.assertTrue(tb.is_arabic("AR-eg"))
+		self.assertFalse(tb.is_arabic("en"))
+		self.assertFalse(tb.is_arabic(None))
 
 
 class TestOverviewQuery(unittest.TestCase):

@@ -617,6 +617,61 @@ def _assignment_on(employee: str, on_date: Any) -> frappe._dict | None:
 	return frappe._dict(rows[0]) if rows else None
 
 
+def scheduled_location_on(employee: str | None, on_date: Any) -> str | None:
+	"""The Shift Location *employee* is rostered at on ``on_date``, or None.
+
+	None for no Active submitted assignment, no location on it, no HRMS, and for
+	a day marked off (a Jarz Roster Day Off wins over the standing assignment,
+	exactly as the roster month shows it). Public so other features (the
+	recurring checklists) ask the roster instead of re-deriving it.
+	"""
+	if not employee:
+		return None
+	day = getdate(on_date)
+	if frappe.db.exists(DAY_OFF_DOCTYPE, {"employee": employee, "off_date": day}):
+		return None
+	assignment = _assignment_on(employee, day)
+	return (assignment.get("shift_location") or None) if assignment else None
+
+
+def users_rostered_at(location: str | None, on_date: Any) -> list[str]:
+	"""Enabled user ids of the employees rostered at *location* on ``on_date`` (days off excluded)."""
+	if not location or not hrms_available():
+		return []
+	day = getdate(on_date)
+	employees = frappe.get_all(
+		"Shift Assignment",
+		filters=dict(
+			ACTIVE_ASSIGNMENT_FILTERS,
+			shift_location=location,
+			start_date=("<=", day),
+		),
+		or_filters=[["end_date", ">=", day], ["end_date", "is", "not set"]],
+		pluck="employee",
+		limit_page_length=0,
+	)
+	employees = sorted({e for e in employees or [] if e})
+	if not employees:
+		return []
+	off = set(
+		frappe.get_all(
+			DAY_OFF_DOCTYPE, filters={"employee": ["in", employees], "off_date": day}, pluck="employee"
+		)
+		or []
+	)
+	users = frappe.get_all(
+		"Employee",
+		filters={"name": ["in", [e for e in employees if e not in off]], "user_id": ("is", "set")},
+		pluck="user_id",
+		limit_page_length=0,
+	)
+	users = sorted({u for u in users or [] if u})
+	if not users:
+		return []
+	enabled = frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="name")
+	return sorted(set(enabled or []))
+
+
 def _break_assignment(assignment_name: str, on_date: Any) -> None:
 	"""Carve one day out of an assignment range.
 

@@ -1,0 +1,222 @@
+{
+ "actions": [],
+ "autoname": "CHT-.#####",
+ "creation": "2026-12-04 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "title",
+  "instructions",
+  "active",
+  "section_schedule",
+  "frequency",
+  "weekdays",
+  "weekday",
+  "column_break_schedule",
+  "month_day",
+  "once_date",
+  "due_time",
+  "section_targets",
+  "target_type",
+  "locations",
+  "users",
+  "section_response",
+  "response_type",
+  "reading_unit",
+  "column_break_response",
+  "reading_min",
+  "has_reading_min",
+  "reading_max",
+  "has_reading_max",
+  "photo_required",
+  "section_meta",
+  "created_by_user"
+ ],
+ "fields": [
+  {
+   "fieldname": "title",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Title",
+   "length": 140,
+   "reqd": 1
+  },
+  {
+   "fieldname": "instructions",
+   "fieldtype": "Small Text",
+   "label": "Instructions"
+  },
+  {
+   "default": "1",
+   "fieldname": "active",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Active"
+  },
+  {
+   "fieldname": "section_schedule",
+   "fieldtype": "Section Break",
+   "label": "Schedule"
+  },
+  {
+   "default": "Daily",
+   "fieldname": "frequency",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Frequency",
+   "options": "Daily\nWeekly\nMonthly\nOnce",
+   "reqd": 1
+  },
+  {
+   "description": "Daily only: comma list of Sat,Sun,Mon,Tue,Wed,Thu,Fri. Empty = every day.",
+   "fieldname": "weekdays",
+   "fieldtype": "Data",
+   "label": "Weekdays"
+  },
+  {
+   "description": "Weekly only: the day the checkpoint appears.",
+   "fieldname": "weekday",
+   "fieldtype": "Select",
+   "label": "Weekday",
+   "options": "\nSat\nSun\nMon\nTue\nWed\nThu\nFri"
+  },
+  {
+   "fieldname": "column_break_schedule",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Monthly only: 1 to 28.",
+   "fieldname": "month_day",
+   "fieldtype": "Int",
+   "label": "Day of Month"
+  },
+  {
+   "description": "Once only.",
+   "fieldname": "once_date",
+   "fieldtype": "Date",
+   "label": "Date"
+  },
+  {
+   "description": "Optional. Empty = end of the business day (04:00 next morning). Below 04:00 means after midnight.",
+   "fieldname": "due_time",
+   "fieldtype": "Time",
+   "label": "Due Time"
+  },
+  {
+   "fieldname": "section_targets",
+   "fieldtype": "Section Break",
+   "label": "Who"
+  },
+  {
+   "default": "Location",
+   "fieldname": "target_type",
+   "fieldtype": "Select",
+   "label": "Target",
+   "options": "Location\nPerson",
+   "reqd": 1
+  },
+  {
+   "fieldname": "locations",
+   "fieldtype": "Table",
+   "label": "Locations",
+   "options": "Jarz Checklist Template Location"
+  },
+  {
+   "fieldname": "users",
+   "fieldtype": "Table",
+   "label": "People",
+   "options": "Jarz Checklist Template User"
+  },
+  {
+   "fieldname": "section_response",
+   "fieldtype": "Section Break",
+   "label": "Response"
+  },
+  {
+   "default": "Check",
+   "fieldname": "response_type",
+   "fieldtype": "Select",
+   "label": "Response",
+   "options": "Check\nReading",
+   "reqd": 1
+  },
+  {
+   "fieldname": "reading_unit",
+   "fieldtype": "Data",
+   "label": "Reading Unit",
+   "length": 20
+  },
+  {
+   "fieldname": "column_break_response",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "reading_min",
+   "fieldtype": "Float",
+   "label": "Reading Min"
+  },
+  {
+   "description": "Frappe stores a blank Float as 0, so 'a minimum is set' is its own flag.",
+   "fieldname": "has_reading_min",
+   "fieldtype": "Check",
+   "label": "Has Min"
+  },
+  {
+   "fieldname": "reading_max",
+   "fieldtype": "Float",
+   "label": "Reading Max"
+  },
+  {
+   "fieldname": "has_reading_max",
+   "fieldtype": "Check",
+   "label": "Has Max"
+  },
+  {
+   "fieldname": "photo_required",
+   "fieldtype": "Check",
+   "label": "Photo Required"
+  },
+  {
+   "fieldname": "section_meta",
+   "fieldtype": "Section Break",
+   "label": "Meta"
+  },
+  {
+   "fieldname": "created_by_user",
+   "fieldtype": "Link",
+   "label": "Created By",
+   "options": "User",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-04 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz Checklist Template",
+ "naming_rule": "Expression (old style)",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "show_title_field_in_link": 1,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "title",
+ "track_changes": 1
+}
