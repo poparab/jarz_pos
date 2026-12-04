@@ -52,8 +52,13 @@ def interpret(
 	kind: str | None = None,
 	pos_profile: str | None = None,
 	follow_up_of: str | None = None,
+	thread: str | None = None,
+	images: Any = None,
 ) -> dict[str, Any]:
 	"""Turn a voice note / photo / text into drafts (base64 media, JSON body).
+
+	``thread`` continues one of your conversations (none = a new one); ``images`` is a list of
+	``{"data": base64, "mime"}`` (up to 4 photos with ``image_data``): text, voice and photos are ONE message.
 
 	The first action fills the v1 fields; further actions of the same note are in ``more``.
 	``follow_up_of`` (an open draft of yours) revises THAT request: the answer to its ``ask_back`` or a voice edit.
@@ -68,6 +73,8 @@ def interpret(
 		kind=kind,
 		pos_profile=pos_profile,
 		follow_up_of=follow_up_of,
+		thread=thread,
+		images=images,
 	)
 
 
@@ -75,6 +82,22 @@ def interpret(
 def get_request(request: str) -> dict[str, Any]:
 	"""One of your requests in the shape ``interpret`` returns (the WhatsApp deep link opens it)."""
 	return svc.get_request(frappe.session.user, request)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def threads(limit: int = 30, start: int = 0, search: str = "") -> dict[str, Any]:
+	"""Your conversations with the assistant, last activity first (own requests only)."""
+	from jarz_pos.services import assistant_threads
+
+	return assistant_threads.list_threads(frappe.session.user, limit=limit, start=start, search=search)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_thread(thread: str) -> dict[str, Any]:
+	"""The last 40 requests of one of your conversations, oldest first, each as ``get_request`` shows it."""
+	from jarz_pos.services import assistant_threads
+
+	return assistant_threads.get_thread(frappe.session.user, thread)
 
 
 @frappe.whitelist(methods=["GET", "POST"])

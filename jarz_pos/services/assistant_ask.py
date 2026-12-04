@@ -581,7 +581,7 @@ def _db_items_by_codes(codes: list[str]) -> dict[str, dict[str, Any]]:
 	rows = frappe.get_all(
 		"Item",
 		filters={"name": ["in", list(codes)], "disabled": 0},
-		fields=["name", "item_name", "stock_uom"],
+		fields=["name", "item_name", "stock_uom", "item_group"],
 		limit_page_length=0,
 	)
 	return {r["name"]: r for r in rows}
@@ -1438,7 +1438,7 @@ def tool_get_low_stock(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	flagged: list[dict[str, Any]] = []
 	for code, wh in pairs:
 		item = names.get(code)
-		if not item:
+		if not item or _made_to_order(item):
 			continue
 		on_hand = qty.get((code, wh), 0.0)
 		avg_daily = usage.get((code, wh), 0.0) / days
@@ -2483,7 +2483,14 @@ def _create(client: Any, **kwargs: Any) -> Any:
 	return client.messages.create(**kwargs)
 
 
-def answer(user: str, question: str, *, lang: str = "ar", context_note: str | None = None) -> dict[str, Any]:
+def answer(
+	user: str,
+	question: str,
+	*,
+	lang: str = "ar",
+	context_note: str | None = None,
+	history: str | None = None,
+) -> dict[str, Any]:
 	"""Read-only Q&A with tools; never writes. See the module docstring for the return keys."""
 	question = _digits(question).strip()[:MAX_QUESTION_CHARS]
 	if not question:
@@ -2501,7 +2508,7 @@ def answer(user: str, question: str, *, lang: str = "ar", context_note: str | No
 		model = settings.get("draft_model") or DEFAULT_MODEL
 		if not key:
 			return _empty("خدمة الأسئلة مش متفعلة دلوقتي.", model)
-		return _run_loop(key, model, access, names, question, lang, context_note)
+		return _run_loop(key, model, access, names, question, lang, context_note, history)
 
 
 def _system_prompt(access: Access, names: list[str], lang: str) -> str:
@@ -2520,6 +2527,7 @@ def _run_loop(
 	question: str,
 	lang: str,
 	context_note: str | None,
+	history: str | None = None,
 ) -> dict[str, Any]:
 	import anthropic
 
@@ -2529,6 +2537,9 @@ def _run_loop(
 	user_text = question
 	if context_note:
 		user_text = f"{question}\n\n[context: {str(context_note)[:600]}]"
+	if history:
+		# Version 8: the earlier requests of this conversation, before the new question (per-call text only)
+		user_text = f"[earlier in this conversation]\n{str(history)[:2500]}\n\n[new question]\n{user_text}"
 	messages: list[dict[str, Any]] = [{"role": "user", "content": user_text}]
 	system = _system_prompt(access, names, lang)
 	used: list[dict[str, str]] = []
@@ -2715,11 +2726,24 @@ def _due_section(today: str) -> dict[str, Any] | None:
 	}
 
 
+# Item groups made to order, never to stock: an empty shelf there is normal, not a shortage. Small (147 ml)
+# jars are B2B samples produced when an order comes in (owner, 2026-12-04).
+MADE_TO_ORDER_ITEM_GROUPS = frozenset({"Small"})
+
+
+def _made_to_order(item: dict[str, Any]) -> bool:
+	return str(item.get("item_group") or "") in MADE_TO_ORDER_ITEM_GROUPS
+
+
 def _shortage_section() -> dict[str, Any] | None:
 	from jarz_pos.api import production
 
 	res = production.get_production_suggestions(include_capacity=0) or {}
-	critical = [i for i in res.get("items") or [] if i.get("status") == "critical" and not i.get("stock_is_negative")]
+	critical = [
+		i
+		for i in res.get("items") or []
+		if i.get("status") == "critical" and not i.get("stock_is_negative") and not _made_to_order(i)
+	]
 	critical.sort(key=lambda i: _num(i.get("days_of_cover")))
 	rows = [
 		{

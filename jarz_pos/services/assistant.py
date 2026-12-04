@@ -1225,21 +1225,44 @@ def revision_text(revision: dict[str, Any]) -> str:
 	return "\n".join(parts)
 
 
+MULTI_INPUT_GUIDANCE = (
+	"The inputs are ONE message. Typically the voice note says WHAT to do and the typed text / photos hold the "
+	"MATERIAL (a list, numbers, an invoice). Use every item of a typed or photographed list: as draft lines for "
+	"purchase/production/count/request kinds, as subtasks for a task (one subtask per list item, keep quantities in "
+	"the subtask title), or as expense lines. If voice and text conflict, the voice wins and add a warning."
+)
+
+MAX_PHOTOS = 4
+MAX_PHOTO_TOTAL_BYTES = 20 * 1024 * 1024
+
+
 def user_prompt_text(
 	text: str | None,
 	kind: str | None,
 	transcript: str | None,
 	has_image: bool,
 	revision: dict[str, Any] | None = None,
+	history: str | None = None,
 ) -> str:
-	"""The user turn text: the typed words and/or the transcript, fenced as data."""
+	"""The user turn text: the typed words and/or the transcript, fenced as data.
+
+	``has_image`` is a bool or the NUMBER of photos (Version 8: up to 4). ``history`` (the earlier requests of
+	the conversation) goes first and only into this per-call text, never into the cached system / catalog blocks.
+	"""
+	photos = int(has_image or 0)
 	parts = []
+	if history:
+		parts.append(history)
 	if revision:
 		parts.append(revision_text(revision))
 	if kind:
 		parts.append(f"Forced kind: {kind}")
-	if has_image:
+	if photos == 1:
 		parts.append("A photo is attached (read it fully).")
+	elif photos > 1:
+		parts.append(f"{photos} photos are attached (read them all, in order).")
+	if sum(1 for present in (transcript, text, photos) if present) > 1:
+		parts.append(MULTI_INPUT_GUIDANCE)
 	if transcript:
 		parts.append(f"Voice note transcript:\n<user_input>{transcript}</user_input>")
 	if text:
@@ -3204,13 +3227,22 @@ def parse_model_json(text: str) -> dict[str, Any]:
 
 
 def call_claude(
-	api_key: str, model: str, context_text: str, user_text: str, image: dict[str, Any] | None
+	api_key: str,
+	model: str,
+	context_text: str,
+	user_text: str,
+	image: dict[str, Any] | list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
-	"""One structured-output call. Returns the parsed object plus latency and token counts."""
+	"""One structured-output call. Returns the parsed object plus latency and token counts.
+
+	``image`` is one image block or a LIST of them (Version 8: up to 4); all go before the text in the user
+	turn, so the cached system / catalog blocks are untouched.
+	"""
 	import anthropic
 
 	client = anthropic.Anthropic(api_key=api_key, timeout=90.0, max_retries=2)
-	content: str | list[dict[str, Any]] = [image, {"type": "text", "text": user_text}] if image else user_text
+	blocks = [image] if isinstance(image, dict) else [b for b in (image or []) if b]
+	content: str | list[dict[str, Any]] = [*blocks, {"type": "text", "text": user_text}] if blocks else user_text
 	started = time.monotonic()
 	resp = client.messages.create(
 		model=model,
@@ -3222,7 +3254,7 @@ def call_claude(
 		messages=[{"role": "user", "content": content}],
 		extra_body={
 			"output_config": {
-				"effort": "medium" if image else "low",
+				"effort": "medium" if blocks else "low",
 				"format": {"type": "json_schema", "schema": ASSISTANT_SCHEMA},
 			}
 		},
@@ -4347,11 +4379,16 @@ def weekly_preview(payload: dict[str, Any]) -> dict[str, Any]:
 		return {"error": str(exc)[:300] or type(exc).__name__}
 
 
-def ask_for(user: str) -> Callable[[str], dict[str, Any]]:
-	"""``ask(question)`` -> ``assistant_ask.answer(user, question)`` (imported lazily: B2 owns that module)."""
+def ask_for(user: str, history: str | None = None) -> Callable[[str], dict[str, Any]]:
+	"""``ask(question)`` -> ``assistant_ask.answer(user, question)`` (imported lazily: B2 owns that module).
+
+	``history`` (Version 8) is the conversation block the question is asked in.
+	"""
 
 	def ask(question: str) -> dict[str, Any]:
 		module = importlib.import_module("jarz_pos.services.assistant_ask")
+		if history:
+			return module.answer(user, question, lang="ar", history=history)
 		return module.answer(user, question, lang="ar")
 
 	return ask
@@ -5008,36 +5045,54 @@ def interpret(
 	pos_profile: str | None = None,
 	follow_up_of: str | None = None,
 	source: str | None = None,
+	thread: str | None = None,
+	images: Any = None,
 ) -> dict[str, Any]:
 	"""Turn one input into a draft. Creates the Request row first, fills it as it goes.
 
 	``follow_up_of`` (an open Draft / Failed request of this user) revises THAT request instead of making a
 	new one: the answer to an ``ask_back`` question, or a spoken edit ("خليها 25 مش 30").
+	``thread`` (Version 8) continues one of the caller's own conversations; without it (and without
+	``follow_up_of``) the first request created becomes a new conversation.
+	``images`` (Version 8) is a list (or JSON string of a list) of ``{"data": base64, "mime"}``, up to 4 photos
+	with ``image_data``; text, voice and photos are ONE message.
 	"""
+	from jarz_pos.services import assistant_threads as threads_mod
 	from jarz_pos.services import chat_media
 	from jarz_pos.services.chat_settings import get_chat_settings
 
 	text = (text or "").strip()[:MAX_TEXT_CHARS] or None
-	if not (text or audio_data or image_data):
+	photo_data = _photo_inputs(image_data, images)
+	if not (text or audio_data or photo_data):
 		frappe.throw(_("Send a voice note, a photo or some text"))
 	if kind and kind not in ACTION_KINDS + QUESTION_KINDS:
 		frappe.throw(_("Unknown kind"))
 	prior = None
+	conversation: str | None = None
 	if follow_up_of:
 		prior = _load_request(follow_up_of, user, lock=False)
 		if prior.status not in ("Draft", "Failed") or prior.kind not in ACTION_KINDS:
 			frappe.throw(_("Only an open draft can be revised"))
-		if image_data:
+		if photo_data:
 			frappe.throw(_("A correction is spoken or typed"))
 		kind = None
 		pos_profile = pos_profile or prior.pos_profile
+		conversation = getattr(prior, "thread", None) or prior.name
+	elif thread:
+		conversation = threads_mod.require_conversation(user, thread)
 	audio = _decode(audio_data, MAX_AUDIO_BYTES, "voice note") if audio_data else None
-	image = _decode(image_data, MAX_IMAGE_BYTES, "photo") if image_data else None
-	image_type = None
-	if image:
-		image_type = chat_media.sniff_mime(image)
-		if not image_type:
+	photos: list[tuple[bytes, str]] = []
+	total_bytes = 0
+	for raw_photo in photo_data:
+		picture = _decode(raw_photo, MAX_IMAGE_BYTES, "photo")
+		total_bytes += len(picture)
+		if total_bytes > MAX_PHOTO_TOTAL_BYTES:
+			frappe.throw(_("The photos are too big"))
+		picture_type = chat_media.sniff_mime(picture)
+		if not picture_type:
 			frappe.throw(_("The photo must be a JPEG, PNG, GIF or WebP image"))
+		photos.append((picture, picture_type))
+	image, image_type = photos[0] if photos else (None, None)
 
 	settings = get_chat_settings()
 	api_key = settings.get("anthropic_api_key")
@@ -5073,12 +5128,22 @@ def interpret(
 				"pos_profile": pos_profile if pos_profile in ctx["profiles"] else None,
 				"input_text": text,
 				"model": model,
+				"thread": conversation,
 			}
 		)
 		doc.insert(ignore_permissions=True)
 		frappe.db.commit()
 		fail = _fail
+	if not conversation:
+		# a new conversation: the first request created by this call names it
+		conversation = doc.name
+		doc.thread = conversation
 	ctx["request_profile"] = doc.pos_profile or pos_profile
+	# Version 8: what was said earlier in this conversation (own requests only), for the model's user turn
+	# The request being made is already in the table (inserted + committed above): never its own context.
+	history_block = threads_mod.conversation_block(user, conversation, doc.name)
+	if history_block and ctx.get("ask"):
+		ctx["ask"] = ask_for(user, history=history_block)
 	started = time.monotonic()
 
 	try:
@@ -5086,10 +5151,14 @@ def interpret(
 			url = _attach(doc.name, audio, f"{doc.name}{'-edit' if prior else ''}.{_audio_ext(audio_mime)}")
 			if not prior:
 				doc.audio_file = url
-		if image:
-			doc.image_file = _attach(
-				doc.name, image, f"{doc.name}.{(image_type or 'image/jpeg').split('/')[1]}"
+		for number, (picture, picture_type) in enumerate(photos, start=1):
+			url = _attach(
+				doc.name,
+				picture,
+				f"{doc.name}{'' if number == 1 else f'-{number}'}.{picture_type.split('/')[1]}",
 			)
+			if number == 1:
+				doc.image_file = url
 		if not prior:
 			doc.save(ignore_permissions=True)
 	except Exception as exc:
@@ -5130,8 +5199,15 @@ def interpret(
 			api_key,
 			model,
 			build_context_text(ctx),
-			user_prompt_text(text, kind, transcript, bool(image), revision),
-			chat_media.image_block(image, image_type) if image else None,
+			user_prompt_text(
+				text,
+				kind,
+				transcript,
+				len(photos),
+				revision,
+				history=threads_mod.history_for_model(history_block) if history_block else None,
+			),
+			[chat_media.image_block(pic, typ) for pic, typ in photos] or None,
 		)
 		outs = postprocess_all(result["data"], ctx, kind)
 	except Exception as exc:
@@ -5188,6 +5264,7 @@ def interpret(
 				"model": model,
 				"transcription_model": getattr(doc, "transcription_model", None),
 				"batch": doc.name,
+				"thread": conversation,
 			}
 		)
 		more.insert(ignore_permissions=True)
@@ -5207,6 +5284,8 @@ def interpret_for_user(
 	audio_mime: str | None = None,
 	source: str = "whatsapp",
 	follow_up_of: str | None = None,
+	thread: str | None = None,
+	images: Any = None,
 ) -> dict[str, Any]:
 	"""Exactly what the ``interpret`` endpoint runs, as ``user`` (the session user is set and restored).
 
@@ -5225,6 +5304,8 @@ def interpret_for_user(
 			audio_mime=audio_mime,
 			source=source,
 			follow_up_of=follow_up_of,
+			**({"thread": thread} if thread else {}),
+			**({"images": images} if images else {}),
 		)
 	finally:
 		if switched:
@@ -5254,6 +5335,60 @@ def _action_view(doc: Any, out: dict[str, Any]) -> dict[str, Any]:
 		"ask_back": out.get("ask_back"),
 		"tools": out.get("tools"),
 		"batch": doc.batch or doc.name,
+		**_conversation_fields(doc),
+	}
+
+
+def _photo_inputs(image_data: Any, images: Any) -> list[str]:
+	"""The base64 photos of one call (``image_data`` first, then ``images``), at most 4. Pure."""
+	found: list[str] = []
+	if image_data:
+		found.append(image_data)
+	if isinstance(images, str):
+		try:
+			images = json.loads(images) if images.strip() else None
+		except ValueError:
+			frappe.throw(_("The photos are not valid"))
+	if images:
+		if not isinstance(images, (list, tuple)):
+			frappe.throw(_("The photos are not valid"))
+		for entry in images:
+			data = entry.get("data") if isinstance(entry, dict) else entry
+			if not isinstance(data, str) or not data:
+				frappe.throw(_("The photos are not valid"))
+			found.append(data)
+	if len(found) > MAX_PHOTOS:
+		frappe.throw(_("Up to 4 photos"))
+	return found
+
+
+def _image_count(doc: Any) -> int:
+	"""How many photos are attached to the request (the first is ``image_file``)."""
+	if not getattr(doc, "image_file", None):
+		return 0
+	try:
+		rows = frappe.db.sql(
+			"SELECT COUNT(*) FROM `tabFile` WHERE `attached_to_doctype` = %s AND `attached_to_name` = %s "
+			"AND `file_name` REGEXP %s",
+			(REQUEST, doc.name, "^" + re.escape(str(doc.name)) + r"(-[0-9]+)?\.(jpeg|jpg|png|gif|webp)$"),
+		)
+		return max(1, int(rows[0][0]))
+	except Exception:
+		return 1
+
+
+def _conversation_fields(doc: Any) -> dict[str, Any]:
+	"""Version 8: what the app needs to place a request in its conversation and to show its input."""
+	created = getattr(doc, "creation", None)
+	if hasattr(created, "strftime"):
+		created = created.strftime("%Y-%m-%d %H:%M:%S")
+	count = _image_count(doc)
+	return {
+		"thread": getattr(doc, "thread", None) or getattr(doc, "name", None),
+		"created_at": str(created)[:19] if created else None,
+		"input_text": getattr(doc, "input_text", None) or None,
+		"has_image": count > 0,
+		"image_count": count,
 	}
 
 
@@ -5281,6 +5416,7 @@ def request_view(doc: Any) -> dict[str, Any]:
 		"batch": getattr(doc, "batch", None) or doc.name,
 		"status": doc.status,
 		"more": [],
+		**_conversation_fields(doc),
 	}
 	if doc.status == "Confirmed":
 		out["result_doctype"] = getattr(doc, "result_doctype", None)

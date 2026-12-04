@@ -9,6 +9,7 @@
   "user",
   "kind",
   "batch",
+  "thread",
   "status",
   "pos_profile",
   "input_text",
@@ -55,6 +56,16 @@
    "fieldname": "batch",
    "fieldtype": "Data",
    "label": "Batch",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "description": "The conversation this request belongs to: the name of the first request of it. Empty on old rows (such a row is its own conversation).",
+   "fieldname": "thread",
+   "fieldtype": "Data",
+   "in_standard_filter": 1,
+   "label": "Conversation",
+   "length": 20,
    "read_only": 1,
    "search_index": 1
   },
@@ -169,7 +180,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-03 23:30:00.000000",
+ "modified": "2026-12-04 19:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Assistant Request",
