@@ -10,4 +10,6 @@ from frappe.model.document import Document
 
 class JarzChatConversation(Document):
 	def validate(self):
-		self.channel_key = f"{self.channel}:{self.external_id}"
+		from jarz_pos.services.chat_common import channel_key
+
+		self.channel_key = channel_key(self.channel, self.external_id, self.get("business_number"))

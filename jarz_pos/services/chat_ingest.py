@@ -416,6 +416,7 @@ def _parse_whatsapp(entry: dict[str, Any], events: list[dict[str, Any]]) -> None
 	for change in entry.get("changes") or []:
 		field = change.get("field")
 		value = change.get("value") or {}
+		first_new = len(events)
 		if field == "messages":
 			contacts = [c for c in value.get("contacts") or [] if isinstance(c, dict)]
 			names = {}
@@ -525,6 +526,14 @@ def _parse_whatsapp(entry: dict[str, Any], events: list[dict[str, Any]]) -> None
 			_parse_wa_history(value, events)
 		elif field == "smb_app_state_sync":
 			_parse_wa_contacts(value, events)
+		# Which business number the change arrived on (resolved to an account in process_webhook).
+		meta_block = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
+		pid = str(meta_block.get("phone_number_id") or "").strip()
+		if pid:
+			display = str(meta_block.get("display_phone_number") or "").strip() or None
+			for ev in events[first_new:]:
+				ev.setdefault("wa_phone_id", pid)
+				ev.setdefault("wa_display", display)
 
 
 def _wa_history_event(msg: dict[str, Any], thread_id: str | None, **extra: Any) -> dict[str, Any] | None:
@@ -1190,15 +1199,37 @@ def _last_order(customer: str | None) -> str | None:
 		return None
 
 
-def _find_conversation(channel: str, external_id: str, fresh: bool = False) -> Any:
+def _account_of(event: dict[str, Any]) -> tuple[str | None, str | None]:
+	"""``(business_number, phone_number_id)`` of an event on an extra WhatsApp number; ``(None, None)`` = main."""
+	number = event.get("business_number")
+	if number and event.get("channel") == cc.WHATSAPP:
+		return str(number), event.get("wa_phone_id")
+	return None, None
+
+
+def _event_key(event: dict[str, Any]) -> str:
+	number, pid = _account_of(event)
+	return cc.channel_key(event["channel"], event["external_id"], number, pid)
+
+
+def _find_conversation(
+	channel: str,
+	external_id: str,
+	fresh: bool = False,
+	business_number: str | None = None,
+	phone_id: str | None = None,
+) -> Any:
 	"""The conversation row for ``channel:external_id``, or ``None``.
+
+	``business_number`` (a ``Jarz WhatsApp Number``) selects a chat on an extra WhatsApp number;
+	empty = the main number.
 
 	``fresh`` uses a locking read. Under REPEATABLE READ a plain SELECT keeps
 	reading this transaction's old snapshot, so a chat another worker created and
 	committed after our first read stays invisible; a locking read always sees the
 	latest committed row.
 	"""
-	key = f"{channel}:{external_id}"
+	key = cc.channel_key(channel, external_id, business_number, phone_id)
 	name = frappe.db.get_value(cc.CONVERSATION, {"channel_key": key}, "name", for_update=fresh)
 	if not name:
 		return None
@@ -1259,12 +1290,20 @@ def _create_conversation(event: dict[str, Any], when: _dt.datetime) -> Any:
 		phone = normalize_phone(event.get("phone") or "") or None
 		customer = _match_customer(phone)
 		contact_name = contact_name or _cached_contact_name(external_id) or ""
+	number, pid = _account_of(event)
+	business: dict[str, Any] = {}
+	if number:
+		from jarz_pos.services import chat_wa_accounts
+
+		row = chat_wa_accounts.get_number(number) or {}
+		business = {"business_number": number, "business_pos_profile": row.get("pos_profile") or None}
 	doc = frappe.get_doc(
 		{
 			"doctype": cc.CONVERSATION,
 			"channel": channel,
 			"external_id": external_id,
-			"channel_key": f"{channel}:{external_id}",
+			"channel_key": cc.channel_key(channel, external_id, number, pid),
+			**business,
 			"contact_name": contact_name[:140] or None,
 			"phone": phone,
 			"customer": customer,
@@ -1285,8 +1324,8 @@ def _create_conversation(event: dict[str, Any], when: _dt.datetime) -> Any:
 		# A parallel worker created it between our read and insert. Our snapshot
 		# predates its commit, so only a locking read can see it (2026-11-23:
 		# CHAT-08206 and CHAT-08059 each lost their second message this way).
-		return _find_conversation(channel, external_id, fresh=True)
-	return _find_conversation(channel, external_id)
+		return _find_conversation(channel, external_id, fresh=True, business_number=number, phone_id=pid)
+	return _find_conversation(channel, external_id, business_number=number, phone_id=pid)
 
 
 def _message_exists(external_message_id: str | None) -> bool:
@@ -1352,9 +1391,7 @@ def _apply_read_upto(event: dict[str, Any], tz: str | None) -> tuple[str, list[s
 	lower = _RECEIPT_FROM.get(target)
 	if not lower or not event.get("channel") or not event.get("external_id"):
 		return None
-	conv = frappe.db.get_value(
-		cc.CONVERSATION, {"channel_key": f"{event['channel']}:{event['external_id']}"}, "name"
-	)
+	conv = frappe.db.get_value(cc.CONVERSATION, {"channel_key": _event_key(event)}, "name")
 	if not conv:
 		return None
 	cutoffs = []
@@ -1445,6 +1482,8 @@ def _status_only_reply_event(event: dict[str, Any]) -> dict[str, Any] | None:
 		timestamp=event.get("timestamp") or 0.0,
 		status=event.get("status"),
 		status_only=True,
+		business_number=event.get("business_number"),
+		wa_phone_id=event.get("wa_phone_id"),
 	)
 
 
@@ -1478,7 +1517,8 @@ def _record_status_only_reply(
 		return None
 	if cc.is_not_a_reply(reply["external_message_id"]):
 		return None  # our own reaction: not a reply, never marks the chat Answered
-	conv = _find_conversation(cc.WHATSAPP, reply["external_id"])
+	number, pid = _account_of(reply)
+	conv = _find_conversation(cc.WHATSAPP, reply["external_id"], business_number=number, phone_id=pid)
 	if conv is None:
 		return None
 	when = epoch_to_site(reply["timestamp"], tz) if reply.get("timestamp") else cc.now()
@@ -1627,8 +1667,15 @@ def _apply_contact(event: dict[str, Any]) -> str | None:
 		frappe.cache().set(_contact_key(phone), name, ex=CONTACT_NAME_TTL_SECONDS)
 	except Exception:
 		pass
+	# The cached name is shared by phone (a name from any branch phone's address book is fine
+	# anywhere); the chat touched is the one on the number the sync came from. Only an empty or
+	# phone-only name is ever replaced, so a branch never overwrites a name already set.
+	number, pid = _account_of(event)
 	conv = frappe.db.get_value(
-		cc.CONVERSATION, {"channel_key": f"{cc.WHATSAPP}:{phone}"}, ["name", "contact_name"], as_dict=True
+		cc.CONVERSATION,
+		{"channel_key": cc.channel_key(cc.WHATSAPP, phone, number, pid)},
+		["name", "contact_name"],
+		as_dict=True,
 	)
 	if not conv:
 		return None
@@ -1762,7 +1809,8 @@ def _persist_message(
 		return None
 	if event.get("history"):
 		when = epoch_to_site(event.get("timestamp") or 0, tz) if event.get("timestamp") else cc.now()
-		conv = _find_conversation(event["channel"], event["external_id"])
+		number, pid = _account_of(event)
+		conv = _find_conversation(event["channel"], event["external_id"], business_number=number, phone_id=pid)
 		if conv is None:
 			conv = _create_conversation(event, when)
 			if conv is None:
@@ -1771,7 +1819,8 @@ def _persist_message(
 	when = epoch_to_site(event.get("timestamp") or 0, tz) if event.get("timestamp") else cc.now()
 	inbound = event.get("direction") == "Inbound"
 
-	conv = _find_conversation(event["channel"], event["external_id"])
+	number, pid = _account_of(event)
+	conv = _find_conversation(event["channel"], event["external_id"], business_number=number, phone_id=pid)
 	if conv is None:
 		if not inbound and event["channel"] in (cc.MESSENGER, cc.INSTAGRAM):
 			# An echo of a DM to someone with no thread here (typically our own
@@ -1784,7 +1833,7 @@ def _persist_message(
 				f"chat: could not create or find conversation {event['channel']}:"
 				f"{mask_id(event.get('external_id'))}"
 			)
-		if inbound and event["channel"] == cc.WHATSAPP:
+		if inbound and event["channel"] == cc.WHATSAPP and not number:
 			# Often an answer to a follow-up template: put it in the chat first.
 			from jarz_pos.services import customer_followups as followups
 
@@ -1906,13 +1955,14 @@ def _persist_message(
 	return {
 		"conversation": conv.name,
 		"message": msg.name,
-		"draft": bool(settings.get("auto_draft")) and should_draft(event) and not stop,
+		# A branch number's chats are monitoring logs for managers: no AI draft, no push alert.
+		"draft": bool(settings.get("auto_draft")) and should_draft(event) and not stop and not number,
 		"message_type": mtype,
 		"media": bool(event.get("media_id") or media_url)
 		and mtype in ("image", "audio", "video", "document", "sticker"),
 		"media_url": media_url if media_url and not stored_url else None,
 		"superseded": bool(superseded),
-		"push": inbound and mtype != "reaction" and not stop,
+		"push": inbound and mtype != "reaction" and not stop and not number,
 		"stop_reply": bool(stop),
 	}
 
@@ -1951,11 +2001,24 @@ def process_webhook(payload: Any = None) -> dict[str, Any]:
 		actions: list[dict[str, Any]] = []
 		status_conversations: set[str] = set()
 		status_messages: dict[str, list[str]] = {}  # conversation -> changed messages, newest first
+		# Register unknown business numbers first and commit, outside every per-event savepoint.
+		registered = False
+		for event in events:
+			try:
+				before = event.get("business_number")
+				_resolve_event_account(event)
+				registered = registered or bool(event.get("business_number") and not before)
+			except Exception:
+				result["errors"] += 1
+				cc.safe_log_error("chat: business number lookup failed", frappe.get_traceback())
+		if registered:
+			frappe.db.commit()
 		for index, event in enumerate(events):
 			savepoint = f"chat_evt_{index}"
 			try:
 				frappe.db.savepoint(savepoint)
 				kind = event.get("kind")
+				_resolve_event_account(event)
 				if kind == "status":
 					changed = _apply_status_row(event)
 					if changed:
@@ -1996,7 +2059,7 @@ def process_webhook(payload: Any = None) -> dict[str, Any]:
 					# 2593109: the owner chose "Don't share chats" on the phone.
 					_note_history_progress(f"error {event.get('error')}")
 					cc.safe_log_error("chat: WhatsApp history sync refused", str(event.get("error") or ""))
-				elif kind == "message" and _staff_assistant_claims(event):
+				elif kind == "message" and not event.get("business_number") and _staff_assistant_claims(event):
 					continue  # a staff phone talking to the AI assistant: not a customer chat
 				else:
 					action = _persist_message(event, settings, tz)
@@ -2024,6 +2087,24 @@ def process_webhook(payload: Any = None) -> dict[str, Any]:
 			pass
 		cc.safe_log_error("chat: process_webhook failed")
 	return result
+
+
+def _resolve_event_account(event: dict[str, Any]) -> None:
+	"""Turn the webhook's ``phone_number_id`` into ``event["business_number"]``.
+
+	The main number (or no id) leaves it ``None``, so those events behave exactly as before.
+	An id nobody has seen is registered (``Jarz WhatsApp Number``, auto created). That happens in
+	:func:`process_webhook` BEFORE any per-event savepoint and is committed, so a later rollback
+	of one event can never leave the request cache naming a number that no longer exists; the
+	call inside the event loop is then a cache hit. Raises when the lookup fails, so the event
+	goes to the error path instead of landing in the main number's chats.
+	"""
+	pid = event.get("wa_phone_id")
+	if not pid or event.get("channel") != cc.WHATSAPP:
+		return
+	from jarz_pos.services import chat_wa_accounts
+
+	event["business_number"] = chat_wa_accounts.resolve_number(pid, event.get("wa_display"))
 
 
 def _staff_assistant_claims(event: dict[str, Any]) -> bool:
@@ -2186,6 +2267,18 @@ def _enqueue_draft(message_name: str) -> None:
 		cc.safe_log_error("chat: draft enqueue after media failed", f"message={message_name}")
 
 
+def _media_token(conversation: str | None) -> str | None:
+	"""The access token of the business number a chat lives on; ``None`` = the main number's."""
+	if not conversation or not cc.has_business_columns():
+		return None
+	number = frappe.db.get_value(cc.CONVERSATION, conversation, "business_number")
+	if not number:
+		return None
+	from jarz_pos.services import chat_wa_accounts
+
+	return chat_wa_accounts.wa_account_for_number(number, require_enabled=False)[1]
+
+
 def _fetch_media(message_name: str, url: str | None = None) -> str | None:
 	"""Fetch a message's attachment into a private File. Never raises.
 
@@ -2209,12 +2302,15 @@ def _fetch_media(message_name: str, url: str | None = None) -> str | None:
 
 		mime = row.media_mime
 		if row.media_id:
-			info = meta.wa_media_info(row.media_id)
+			token = _media_token(row.conversation)
+			info = meta.wa_media_info(row.media_id, token) if token else meta.wa_media_info(row.media_id)
 			size = info.get("file_size")
 			if size and str(size).isdigit() and int(size) > meta.MAX_MEDIA_BYTES:
 				raise meta.MetaApiError("Media is larger than 16 MB", "too_large")
 			mime = mime or info.get("mime_type")
-			content, ctype = meta.download(info.get("url"), get_chat_settings().get("whatsapp_access_token"))
+			content, ctype = meta.download(
+				info.get("url"), token or get_chat_settings().get("whatsapp_access_token")
+			)
 		else:
 			source = url or row.media_url
 			if not source:

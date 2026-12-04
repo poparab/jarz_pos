@@ -147,15 +147,21 @@ def wa_address(to: Any) -> dict[str, str]:
 	return {"recipient": value}
 
 
-def wa_send_text(to: str, text: str) -> str:
-	"""Send a free-form text inside the 24h window. Returns the wamid."""
-	phone_id = _settings().get("whatsapp_phone_number_id")
-	if not phone_id:
-		raise MetaApiError("WhatsApp phone number id is not configured", "config")
+def _acct(phone_id: str | None, token: str | None) -> tuple[str, str]:
+	"""The ``(phone_number_id, token)`` a WhatsApp call uses: the given extra number, else the main one."""
+	return (str(phone_id) if phone_id else _wa_phone_id()), (token or _wa_token())
+
+
+def wa_send_text(to: str, text: str, phone_id: str | None = None, token: str | None = None) -> str:
+	"""Send a free-form text inside the 24h window. Returns the wamid.
+
+	``phone_id`` / ``token`` pick an extra business number; both empty = the main number.
+	"""
+	phone_id, token = _acct(phone_id, token)
 	data = _request(
 		"POST",
 		f"{phone_id}/messages",
-		_wa_token(),
+		token,
 		json_body={
 			"messaging_product": "whatsapp",
 			"recipient_type": "individual",
@@ -178,12 +184,15 @@ def _wa_phone_id() -> str:
 	return str(phone_id)
 
 
-def wa_upload_media(content: bytes, filename: str, mime: str) -> str:
+def wa_upload_media(
+	content: bytes, filename: str, mime: str, phone_id: str | None = None, token: str | None = None
+) -> str:
 	"""Upload a file to WhatsApp (``POST /<phone_number_id>/media``). Returns the media id."""
+	phone_id, token = _acct(phone_id, token)
 	data = _request(
 		"POST",
-		f"{_wa_phone_id()}/media",
-		_wa_token(),
+		f"{phone_id}/media",
+		token,
 		form={"messaging_product": "whatsapp", "type": mime},
 		files={"file": (filename, content, mime)},
 	)
@@ -204,13 +213,20 @@ def wa_media_payload(media_type: str, media_id: str, caption: str | None, filena
 
 
 def wa_send_media(
-	to: str, media_type: str, media_id: str, caption: str | None = None, filename: str | None = None
+	to: str,
+	media_type: str,
+	media_id: str,
+	caption: str | None = None,
+	filename: str | None = None,
+	phone_id: str | None = None,
+	token: str | None = None,
 ) -> str:
 	"""Send an uploaded image / video / audio / document inside the 24h window. Returns the wamid."""
+	phone_id, token = _acct(phone_id, token)
 	data = _request(
 		"POST",
-		f"{_wa_phone_id()}/messages",
-		_wa_token(),
+		f"{phone_id}/messages",
+		token,
 		json_body={
 			"messaging_product": "whatsapp",
 			"recipient_type": "individual",
@@ -226,15 +242,18 @@ def wa_send_media(
 	return str(wamid)
 
 
-def wa_send_reaction(to: str, wamid: str, emoji: str) -> str | None:
+def wa_send_reaction(
+	to: str, wamid: str, emoji: str, phone_id: str | None = None, token: str | None = None
+) -> str | None:
 	"""React to the customer's message ``wamid``; an empty ``emoji`` removes our reaction.
 
 	Returns the reaction's own message id (WhatsApp sends status updates for it), or ``None``.
 	"""
+	phone_id, token = _acct(phone_id, token)
 	data = _request(
 		"POST",
-		f"{_wa_phone_id()}/messages",
-		_wa_token(),
+		f"{phone_id}/messages",
+		token,
 		json_body={
 			"messaging_product": "whatsapp",
 			"recipient_type": "individual",
@@ -248,15 +267,20 @@ def wa_send_reaction(to: str, wamid: str, emoji: str) -> str | None:
 	return str(own) if own else None
 
 
-def wa_send_template(to: str, name: str, language: str, components: list[dict[str, Any]]) -> str:
+def wa_send_template(
+	to: str,
+	name: str,
+	language: str,
+	components: list[dict[str, Any]],
+	phone_id: str | None = None,
+	token: str | None = None,
+) -> str:
 	"""Send an approved template (opens a conversation outside the 24h window). Returns the wamid."""
-	phone_id = _settings().get("whatsapp_phone_number_id")
-	if not phone_id:
-		raise MetaApiError("WhatsApp phone number id is not configured", "config")
+	phone_id, token = _acct(phone_id, token)
 	data = _request(
 		"POST",
 		f"{phone_id}/messages",
-		_wa_token(),
+		token,
 		json_body={
 			"messaging_product": "whatsapp",
 			"recipient_type": "individual",
@@ -272,16 +296,17 @@ def wa_send_template(to: str, name: str, language: str, components: list[dict[st
 	return str(wamid)
 
 
-def wa_mark_read(wamid: str) -> bool:
+def wa_mark_read(wamid: str, phone_id: str | None = None, token: str | None = None) -> bool:
 	"""Blue ticks for one inbound message. Best effort: returns False on failure."""
-	phone_id = _settings().get("whatsapp_phone_number_id")
+	phone_id = phone_id or _settings().get("whatsapp_phone_number_id")
+	token = token or _wa_token()
 	if not phone_id or not wamid:
 		return False
 	try:
 		_request(
 			"POST",
 			f"{phone_id}/messages",
-			_wa_token(),
+			token,
 			json_body={"messaging_product": "whatsapp", "status": "read", "message_id": wamid},
 		)
 		return True
@@ -289,25 +314,45 @@ def wa_mark_read(wamid: str) -> bool:
 		return False
 
 
-def wa_media_info(media_id: str) -> dict[str, Any]:
+def wa_media_info(media_id: str, token: str | None = None) -> dict[str, Any]:
 	"""``{url, mime_type, file_size, sha256}`` for a WhatsApp media id."""
-	return _request("GET", str(media_id), _wa_token())
+	return _request("GET", str(media_id), token or _wa_token())
 
 
-def wa_request_app_sync(sync_type: str) -> dict[str, Any]:
+def wa_subscribe_app(waba_id: str, token: str | None = None) -> dict[str, Any]:
+	"""Subscribe this app to a WhatsApp Business Account's webhooks (``POST /<waba>/subscribed_apps``).
+
+	A new coexistence number can sit in its own WABA, which sends nothing until subscribed.
+	"""
+	return _request("POST", f"{waba_id}/subscribed_apps", token or _wa_token(), json_body={})
+
+
+def wa_phone_info(phone_id: str, token: str | None = None) -> dict[str, Any]:
+	"""``display_phone_number``, ``verified_name``, ``is_on_biz_app``, ``platform_type`` of a number."""
+	return _request(
+		"GET",
+		str(phone_id),
+		token or _wa_token(),
+		params={"fields": "display_phone_number,verified_name,is_on_biz_app,platform_type"},
+	)
+
+
+def wa_request_app_sync(
+	sync_type: str, phone_id: str | None = None, token: str | None = None
+) -> dict[str, Any]:
 	"""Ask Meta to send the WhatsApp Business app's past chats or contacts.
 
 	``sync_type`` is ``history`` or ``smb_app_state_sync``. Coexistence numbers
 	only, once each, within 24 h of onboarding (errors 2593107 / 2593108); the
 	data then arrives on the webhook.
 	"""
-	phone_id = _settings().get("whatsapp_phone_number_id")
+	phone_id = phone_id or _settings().get("whatsapp_phone_number_id")
 	if not phone_id:
 		raise MetaApiError("WhatsApp phone number id is not configured in Jarz Chat Settings", "config")
 	return _request(
 		"POST",
 		f"{phone_id}/smb_app_data",
-		_wa_token(),
+		token or _wa_token(),
 		json_body={"messaging_product": "whatsapp", "sync_type": sync_type},
 	)
 

@@ -56,11 +56,116 @@ def _range(from_date: Any, to_date: Any) -> tuple[_dt.date, _dt.date]:
 	return start, end
 
 
-def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
+def by_number_rows(
+	counts: Iterable[dict[str, Any]],
+	msgs: Iterable[dict[str, Any]],
+	unanswered: Iterable[dict[str, Any]],
+	labels: dict[str, str],
+) -> list[dict[str, Any]]:
+	"""Per WhatsApp number metrics, main first. Pure.
+
+	``counts`` rows: ``number, conversations, inbound, outbound_app, outbound_phone``;
+	``msgs`` rows carry ``number`` and are ordered by (conversation, timestamp);
+	``unanswered`` rows: ``number, unanswered``. ``number`` is ``main`` or a Jarz WhatsApp Number name.
+	"""
+	acc: dict[str, dict[str, Any]] = {"main": {}}
+	for r in counts:
+		acc.setdefault(str(r.get("number") or "main"), {}).update(r)
+	unans = {str(r.get("number") or "main"): int(r.get("unanswered") or 0) for r in unanswered}
+	grouped: dict[str, list[dict[str, Any]]] = {}
+	for m in msgs:
+		grouped.setdefault(str(m.get("number") or "main"), []).append(m)
+	for key in set(unans) | set(grouped):
+		acc.setdefault(key, {})
+	out = []
+	for key in sorted(acc, key=lambda k: (k != "main", k)):
+		r = acc[key]
+		resp = first_response_minutes(grouped.get(key, []))
+		out.append(
+			{
+				"business_number": key,
+				"label": "Main number" if key == "main" else labels.get(key, key),
+				"conversations": int(r.get("conversations") or 0),
+				"inbound": int(r.get("inbound") or 0),
+				"outbound_app": int(r.get("outbound_app") or 0),
+				"outbound_phone": int(r.get("outbound_phone") or 0),
+				"unanswered": unans.get(key, 0),
+				"median_first_response_minutes": round(median(resp), 1) if resp else None,
+			}
+		)
+	return out
+
+
+def _by_number(params: dict[str, Any]) -> list[dict[str, Any]]:
+	"""The ``by_number`` block, over the same period as the totals. ``[]`` before the migration."""
+	if not cc.has_business_columns():
+		return []
+	try:
+		counts = frappe.db.sql(
+			"""
+			select ifnull(c.business_number, 'main') as number,
+				count(distinct m.conversation) as conversations,
+				sum(case when m.direction = 'Inbound' then 1 else 0 end) as inbound,
+				sum(case when m.direction = 'Outbound' and m.sent_via = 'App' then 1 else 0 end) as outbound_app,
+				sum(case when m.direction = 'Outbound' and m.sent_via = 'Phone' then 1 else 0 end) as outbound_phone
+			from `tabJarz Chat Message` m
+			join `tabJarz Chat Conversation` c on c.name = m.conversation
+			where m.timestamp between %(low)s and %(high)s and c.channel = 'WhatsApp'
+			group by ifnull(c.business_number, 'main')
+			""",
+			params,
+			as_dict=True,
+		)
+		msgs = frappe.db.sql(
+			"""
+			select m.conversation, m.direction, m.message_type, m.timestamp,
+				ifnull(c.business_number, 'main') as number
+			from `tabJarz Chat Message` m
+			join `tabJarz Chat Conversation` c on c.name = m.conversation
+			where m.timestamp between %(low)s and %(high)s and c.channel = 'WhatsApp'
+			order by m.conversation, m.timestamp, m.creation
+			""",
+			params,
+			as_dict=True,
+		)
+		unanswered = frappe.db.sql(
+			"""
+			select ifnull(business_number, 'main') as number, count(*) as unanswered
+			from `tabJarz Chat Conversation`
+			where status = 'Open' and waiting_since is not null and channel = 'WhatsApp'
+			group by ifnull(business_number, 'main')
+			""",
+			as_dict=True,
+		)
+		from jarz_pos.services import chat_wa_accounts as wa
+
+		labels = {k: v["label"] for k, v in wa.label_map().items()}
+		return by_number_rows(counts, msgs, unanswered, labels)
+	except Exception:
+		cc.safe_log_error("chat: by_number metrics failed")
+		return []
+
+
+def get_metrics(
+	from_date: Any = None, to_date: Any = None, hidden: list[str] | None = None
+) -> dict[str, Any]:
+	"""Inbox metrics. ``hidden`` lists the business numbers the caller may not see: their chats
+	are left out of every figure (managers pass nothing and see all)."""
 	start, end = _range(from_date, to_date)
 	low = _dt.datetime.combine(start, _dt.time.min)
 	high = _dt.datetime.combine(end, _dt.time(23, 59, 59))
-	params = {"low": low, "high": high}
+	params: dict[str, Any] = {"low": low, "high": high}
+	hidden = list(hidden or [])
+	branch_cols = cc.has_business_columns()
+
+	def not_hidden(column: str) -> str:
+		# The top-level figures are the MAIN inbox's, for everyone: branch chats are in by_number.
+		if not branch_cols:
+			return ""
+		return (
+			f" and {column} not in (select name from `tabJarz Chat Conversation` "
+			"where business_number is not null)"
+		)
 
 	counts = frappe.db.sql(
 		"""
@@ -69,7 +174,8 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 			sum(case when direction = 'Outbound' then 1 else 0 end) as outbound
 		from `tabJarz Chat Message`
 		where timestamp between %(low)s and %(high)s
-		""",
+		"""
+		+ not_hidden("conversation"),
 		params,
 		as_dict=True,
 	)
@@ -80,6 +186,9 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 		select conversation, direction, message_type, timestamp
 		from `tabJarz Chat Message`
 		where timestamp between %(low)s and %(high)s
+		"""
+		+ not_hidden("conversation")
+		+ """
 		order by conversation, timestamp, creation
 		""",
 		params,
@@ -97,7 +206,8 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 			sum(case when waiting_since <= %(alert_before)s then 1 else 0 end) as over_alert
 		from `tabJarz Chat Conversation`
 		where status = 'Open' and waiting_since is not null
-		""",
+		"""
+		+ (" and business_number is null" if branch_cols else ""),
 		{"alert_before": alert_before},
 		as_dict=True,
 	)
@@ -109,6 +219,9 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 			count(*) as n, coalesce(sum(cost_usd), 0) as cost
 		from `tabJarz Chat Draft`
 		where creation between %(low)s and %(high)s
+		"""
+		+ not_hidden("conversation")
+		+ """
 		group by status, ifnull(is_planted, 0), ifnull(planted_caught, 0)
 		""",
 		params,
@@ -149,6 +262,9 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 		from `tabJarz Chat Message`
 		where direction = 'Outbound' and sent_via = 'App' and ifnull(sent_by, '') != ''
 			and timestamp between %(low)s and %(high)s
+		"""
+		+ not_hidden("conversation")
+		+ """
 		group by sent_by
 		""",
 		params,
@@ -163,6 +279,9 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 		from `tabJarz Chat Draft`
 		where ifnull(is_planted, 0) = 0 and ifnull(reviewed_by, '') != ''
 			and creation between %(low)s and %(high)s
+		"""
+		+ not_hidden("conversation")
+		+ """
 		group by reviewed_by
 		""",
 		params,
@@ -197,4 +316,5 @@ def get_metrics(from_date: Any = None, to_date: Any = None) -> dict[str, Any]:
 		"planted": planted,
 		"cost_usd": round(cost, 4),
 		"by_moderator": by_moderator,
+		"by_number": [r for r in _by_number(params) if r["business_number"] not in set(hidden)],
 	}

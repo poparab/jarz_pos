@@ -105,15 +105,29 @@ def explain_sync_error(code: Any, message: str) -> str:
 # ── WhatsApp ────────────────────────────────────────────────────────────
 
 
-def request_whatsapp_history() -> dict[str, Any]:
-	"""Ask Meta for the business app's contacts, then its past chats. Never raises."""
+def request_whatsapp_history(business_number: str | None = None) -> dict[str, Any]:
+	"""Ask Meta for the business app's contacts, then its past chats. Never raises.
+
+	``business_number`` names a ``Jarz WhatsApp Number``; empty or ``main`` = the main number.
+	The request time and outcome are stored on that number's row.
+	"""
 	from jarz_pos.services import chat_meta_client as meta
+	from jarz_pos.services import chat_wa_accounts as wa
 
 	out: dict[str, Any] = {}
+	phone_id = token = None
+	if business_number and business_number != wa.MAIN:
+		try:
+			phone_id, token = wa.wa_account_for_number(business_number, require_enabled=False)
+		except meta.MetaApiError as exc:
+			return {"error": exc.message}
 	# Contacts first, so names are cached before the chats that use them arrive.
 	for sync_type in ("smb_app_state_sync", "history"):
 		try:
-			data = meta.wa_request_app_sync(sync_type)
+			if phone_id:
+				data = meta.wa_request_app_sync(sync_type, phone_id=phone_id, token=token)
+			else:
+				data = meta.wa_request_app_sync(sync_type)
 			out[sync_type] = {"ok": True, "request_id": data.get("request_id")}
 		except meta.MetaApiError as exc:
 			out[sync_type] = {
@@ -121,7 +135,26 @@ def request_whatsapp_history() -> dict[str, Any]:
 				"code": exc.code,
 				"error": explain_sync_error(exc.code, exc.message),
 			}
+	if phone_id:
+		_stamp_number(business_number, out)
 	return out
+
+
+def _stamp_number(name: str, out: dict[str, Any]) -> None:
+	"""Record when history was requested for a business number and how it went. Never raises."""
+	try:
+		parts = [
+			f"{k}: " + ("ok" if v.get("ok") else f"failed {v.get('code') or ''} {v.get('error') or ''}".strip())
+			for k, v in out.items()
+		]
+		frappe.db.set_value(
+			"Jarz WhatsApp Number",
+			name,
+			{"history_requested_at": cc.now(), "history_status": "; ".join(parts)[:500]},
+			update_modified=False,
+		)
+	except Exception:
+		pass
 
 
 # ── Messenger / Instagram ───────────────────────────────────────────────

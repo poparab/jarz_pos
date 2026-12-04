@@ -388,12 +388,21 @@ permission_query_conditions = {
 	# board's own visibility rule (services.task_board.is_visible).
 	"Jarz Task": "jarz_pos.permissions.tasks.get_permission_query_conditions",
 	"Jarz Task Entry": "jarz_pos.permissions.tasks.get_entry_permission_query_conditions",
+	# Branch WhatsApp numbers' chats are managers-only (services.chat_wa_accounts.hidden_numbers).
+	"Jarz Chat Conversation": "jarz_pos.permissions.chat.conversation_conditions",
+	"Jarz Chat Message": "jarz_pos.permissions.chat.message_conditions",
+	"Jarz Chat Draft": "jarz_pos.permissions.chat.draft_conditions",
+	"Jarz Chat Note": "jarz_pos.permissions.chat.note_conditions",
 }
 
 has_permission = {
 	"Address": "jarz_pos.permissions.address.has_permission",
 	"Jarz Task": "jarz_pos.permissions.tasks.has_permission",
 	"Jarz Task Entry": "jarz_pos.permissions.tasks.has_permission",
+	"Jarz Chat Conversation": "jarz_pos.permissions.chat.conversation_has_permission",
+	"Jarz Chat Message": "jarz_pos.permissions.chat.child_has_permission",
+	"Jarz Chat Draft": "jarz_pos.permissions.chat.child_has_permission",
+	"Jarz Chat Note": "jarz_pos.permissions.chat.child_has_permission",
 }
 
 # DocType Class

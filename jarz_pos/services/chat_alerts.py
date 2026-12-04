@@ -42,6 +42,8 @@ def alert_text(contact_name: Any, preview: Any, minutes: int, channel: Any = Non
 def _due_conversations(now: _dt.datetime, after: int, repeat: int) -> list[dict[str, Any]]:
 	waited_before = now - _dt.timedelta(minutes=after)
 	repeat_before = now - _dt.timedelta(minutes=repeat)
+	# Branch-number chats are managers' monitoring logs: no waiting alerts for them.
+	branch_clause = "and business_number is null" if cc.has_business_columns() else ""
 	return frappe.db.sql(
 		"""
 		select name, channel, contact_name, last_message_preview, waiting_since,
@@ -52,9 +54,10 @@ def _due_conversations(now: _dt.datetime, after: int, repeat: int) -> list[dict[
 			and waiting_since <= %(waited_before)s
 			and (alert_sent_at is null or alert_sent_at <= %(repeat_before)s)
 			and ifnull(alert_count, 0) < %(max_alerts)s
+			{branch_clause}
 		order by waiting_since asc
 		limit %(limit)s
-		""",
+		""".replace("{branch_clause}", branch_clause),
 		{
 			"waited_before": waited_before,
 			"repeat_before": repeat_before,
@@ -136,11 +139,16 @@ def push_new_message(conversation: str, message: str) -> int:
 		if not cache.set(key, 1, ex=PUSH_THROTTLE_SECONDS, nx=True):
 			return 0
 		conv = frappe.db.get_value(
-			cc.CONVERSATION, conversation, ["channel", "contact_name", "assigned_to"], as_dict=True
+			cc.CONVERSATION,
+			conversation,
+			["channel", "contact_name", "assigned_to", *(["business_number"] if cc.has_business_columns() else [])],
+			as_dict=True,
 		)
 		msg = frappe.db.get_value(cc.MESSAGE, message, ["body", "message_type"], as_dict=True)
 		if not conv or not msg:
 			return 0
+		if getattr(conv, "business_number", None):
+			return 0  # branch-number chats are managers' monitoring logs: no push alerts
 		title, body = message_text(conv.contact_name, cc.preview(msg.body, msg.message_type), conv.channel)
 		return _push(conversation, title, body, conv.assigned_to)
 	except Exception:

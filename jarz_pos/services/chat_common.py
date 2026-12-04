@@ -55,7 +55,42 @@ SUMMARY_FIELDS = (
 	"contact_category",
 	"contact_category_source",
 	"contact_category_reason",
+	"business_number",
+	"business_pos_profile",
 )
+
+def channel_key(channel, external_id, business_number=None, phone_number_id=None) -> str:
+	"""The unique key of a conversation: ``channel:external_id``.
+
+	A WhatsApp chat on an extra business number is ``WhatsApp@<phone_number_id>:<wa_id>``, so the
+	same customer writing to two numbers gets two chats. The main number keeps ``WhatsApp:<wa_id>``.
+	"""
+	if business_number and channel == WHATSAPP:
+		if phone_number_id is None:
+			phone_number_id = frappe.db.get_value("Jarz WhatsApp Number", business_number, "phone_number_id")
+		if phone_number_id:
+			return f"{channel}@{phone_number_id}:{external_id}"
+	return f"{channel}:{external_id}"
+
+
+#: Columns added by whatsapp-branch-numbers; a site that has the code but has not migrated lacks them.
+BUSINESS_COLUMNS = ("business_number", "business_pos_profile")
+
+
+def has_business_columns() -> bool:
+	"""Whether the conversation table carries the business-number columns. Never raises."""
+	try:
+		return bool(frappe.db.has_column(CONVERSATION, "business_number"))
+	except Exception:
+		return True
+
+
+def with_business(fields: list[str]) -> list[str]:
+	"""*fields* plus ``business_number`` when this site has the column (for direct reads)."""
+	if "business_number" in fields or not has_business_columns():
+		return list(fields)
+	return [*fields, "business_number"]
+
 
 #: Columns added by chat-link-and-categories. A site that has the code but has not
 #: migrated yet (the deploy window, or the CI logic gate) lacks them.
@@ -72,9 +107,12 @@ def has_category_columns() -> bool:
 
 def summary_fields() -> list[str]:
 	"""SUMMARY_FIELDS that exist on this site, so a read never names a column migrate has not added."""
-	if has_category_columns():
-		return list(SUMMARY_FIELDS)
-	return [f for f in SUMMARY_FIELDS if f not in CATEGORY_COLUMNS]
+	out = list(SUMMARY_FIELDS)
+	if not has_category_columns():
+		out = [f for f in out if f not in CATEGORY_COLUMNS]
+	if not has_business_columns():
+		out = [f for f in out if f not in BUSINESS_COLUMNS]
+	return out
 
 
 MESSAGE_FIELDS = (
@@ -349,6 +387,21 @@ def serialize_summary(
 		"contact_category": get("contact_category") or None,
 		"contact_category_source": get("contact_category_source") or None,
 		"contact_category_reason": get("contact_category_reason") or None,
+		**business_summary(get("business_number"), get("business_pos_profile")),
+	}
+
+
+def business_summary(business_number: Any, business_pos_profile: Any = None) -> dict[str, Any]:
+	"""``business_number`` / ``business_number_label`` / ``business_branch`` (all ``None`` on the main number)."""
+	if not business_number:
+		return {"business_number": None, "business_number_label": None, "business_branch": None}
+	from jarz_pos.services import chat_wa_accounts as wa
+
+	row = wa.get_number(str(business_number)) or {}
+	return {
+		"business_number": str(business_number),
+		"business_number_label": row.get("label") or None,
+		"business_branch": business_pos_profile or row.get("pos_profile") or None,
 	}
 
 
@@ -647,16 +700,24 @@ def publish_chat_update(
 	the committed row. Never raises.
 	"""
 	try:
+		summary = summary if summary is not None else load_summary(conversation)
 		payload = {
 			"conversation": conversation,
 			"kind": kind,
-			"summary": summary if summary is not None else load_summary(conversation),
+			"summary": summary,
 			"message": message,
 			"draft": draft,
 		}
 		if notes is not None and not callable(notes):
 			payload["notes"] = notes
-		for user in chat_recipients():
+		recipients = chat_recipients()
+		number = (summary or {}).get("business_number")
+		if number:
+			# A branch number's chats are for managers only (see chat_wa_accounts).
+			from jarz_pos.services import chat_wa_accounts
+
+			recipients = chat_wa_accounts.filter_recipients(recipients, number)
+		for user in recipients:
 			try:
 				# ``notes`` may be a per-recipient builder (each user's own can_delete).
 				body = {**payload, "notes": notes(user)} if callable(notes) else payload

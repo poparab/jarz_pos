@@ -58,13 +58,33 @@ def _conversation_or_throw(name: Any) -> Any:
 	row = frappe.db.get_value(cc.CONVERSATION, name, cc.summary_fields(), as_dict=True) if name else None
 	if not row:
 		frappe.throw(_("Conversation {0} not found.").format(name or "?"), frappe.DoesNotExistError)
+	from jarz_pos.services import chat_wa_accounts
+
+	chat_wa_accounts.assert_can_access(row)
 	return row
+
+
+def _guard_conversation(name: Any) -> None:
+	"""Refuse a user who may not see this conversation's number (branch chats are manager-only)."""
+	from jarz_pos.services import chat_wa_accounts
+
+	if name:
+		chat_wa_accounts.assert_can_access(str(name))
+
+
+def _guard_message(message: Any) -> None:
+	_guard_conversation(frappe.db.get_value(cc.MESSAGE, str(message or "").strip(), "conversation"))
+
+
+def _guard_row_conversation(doctype: str, name: Any) -> None:
+	_guard_conversation(frappe.db.get_value(doctype, str(name or "").strip(), "conversation"))
 
 
 def _draft_or_throw(name: Any) -> Any:
 	row = cc.load_draft_row(str(name or "").strip()) if name else None
 	if not row:
 		frappe.throw(_("Draft {0} not found.").format(name or "?"), frappe.DoesNotExistError)
+	_guard_row_conversation(cc.DRAFT, name)
 	return row
 
 
@@ -114,8 +134,12 @@ def get_conversations(
 	before: str | None = None,
 	exclude_closed: int | str | None = 0,
 	category: str | None = None,
+	business_number: str | None = None,
 ) -> dict[str, Any]:
 	"""Inbox list, newest activity first. ``before`` is a ``last_message_at`` cursor.
+
+	``business_number``: empty = every number, ``main`` = only the main WhatsApp number's chats,
+	otherwise the name of a ``Jarz WhatsApp Number``.
 
 	``category`` filters by who is writing: ``Supplier``, ``Content Creator``,
 	``Other``, or ``Customer`` (which also includes chats not classified yet).
@@ -142,6 +166,18 @@ def get_conversations(
 		filters.append([cc.CONVERSATION, "assigned_to", "=", frappe.session.user])
 	if before:
 		filters.append([cc.CONVERSATION, "last_message_at", "<", before])
+	from jarz_pos.services import chat_wa_accounts
+
+	hidden = chat_wa_accounts.hidden_numbers() if cc.has_business_columns() else []
+	if hidden:
+		# Managers-only chats: "not in" is null-safe, so main-number chats always pass.
+		filters.append([cc.CONVERSATION, "business_number", "not in", hidden])
+	number = str(business_number or "").strip()
+	if number and cc.has_business_columns():
+		if number == "main":
+			filters.append([cc.CONVERSATION, "business_number", "is", "not set"])
+		else:
+			filters.append([cc.CONVERSATION, "business_number", "=", number])
 	category = str(category or "").strip()
 	if category:
 		if category not in cc.CONTACT_CATEGORIES:
@@ -192,7 +228,7 @@ def get_conversations(
 	return {
 		"conversations": [cc.serialize_summary(r, r.name in pending, at, note_counts.get(r.name, 0)) for r in rows],
 		"has_more": has_more,
-		"open_count": frappe.db.count(cc.CONVERSATION, {"status": "Open"}),
+		"open_count": frappe.db.count(cc.CONVERSATION, _visible_filters({"status": "Open"})),
 		"category_counts": _category_counts(),
 	}
 
@@ -209,17 +245,36 @@ def _customer_suggestion(conv: Any) -> dict[str, Any] | None:
 		return None
 
 
+def _visible_filters(filters: dict[str, Any]) -> dict[str, Any]:
+	"""*filters* limited to MAIN-number chats, for everyone.
+
+	Inbox figures (open count, drawer badge, category counts) are the main inbox's: a branch
+	number's chats are counted only in ``get_chat_metrics().by_number``.
+	"""
+	if cc.has_business_columns():
+		return {**filters, "business_number": ["is", "not set"]}
+	return filters
+
+
+def _hidden_clause(params: dict[str, Any]) -> str:
+	"""Raw-SQL twin of :func:`_visible_filters`."""
+	return " and business_number is null" if cc.has_business_columns() else ""
+
+
 def _category_counts() -> dict[str, int]:
 	"""Supplier and Content Creator chats that are not Closed. Never raises."""
 	counts = {"Supplier": 0, "Content Creator": 0}
 	try:
+		params: dict[str, Any] = {}
 		rows = frappe.db.sql(
 			"""
 			select contact_category, count(*)
 			from `tabJarz Chat Conversation`
 			where status != 'Closed' and contact_category in ('Supplier', 'Content Creator')
-			group by contact_category
 			"""
+			+ _hidden_clause(params)
+			+ " group by contact_category",
+			params,
 		)
 		for name, number in rows or []:
 			counts[name] = int(number or 0)
@@ -255,7 +310,8 @@ def get_conversation(name: str, limit: int | str | None = 50, before: str | None
 
 	if int(conv.unread_count or 0) > 0 and not before:
 		frappe.db.set_value(cc.CONVERSATION, conv.name, "unread_count", 0, update_modified=False)
-		if conv.channel == cc.WHATSAPP:
+		# A branch number's chats are only monitored: never send the customer read receipts.
+		if conv.channel == cc.WHATSAPP and not conv.get("business_number"):
 			wamid = next(
 				(
 					r.external_message_id
@@ -340,24 +396,54 @@ def get_order_prefill(conversation: str, with_order: int | str | None = None) ->
 
 @frappe.whitelist(methods=["GET", "POST"])
 def get_chat_metrics(from_date: str | None = None, to_date: str | None = None) -> dict[str, Any]:
-	"""Inbox metrics for a date range (default: the last 7 days)."""
+	"""Inbox metrics for a date range (default: the last 7 days). ``by_number`` splits it per WhatsApp number."""
 	_gate()
 	from jarz_pos.services.chat_metrics import get_metrics
 
-	return get_metrics(from_date, to_date)
+	from jarz_pos.services import chat_wa_accounts
+
+	return get_metrics(from_date, to_date, hidden=chat_wa_accounts.hidden_numbers())
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_business_numbers() -> list[dict[str, Any]]:
+	"""The WhatsApp numbers the inbox runs on: the main number first, then every extra one."""
+	_gate()
+	from jarz_pos.services import chat_wa_accounts
+
+	rows = chat_wa_accounts.list_numbers()
+	hidden = set(chat_wa_accounts.hidden_numbers())
+	return [r for r in rows if r["name"] not in hidden]
+
+
+@frappe.whitelist(methods=["POST"])
+def activate_business_number(name: str) -> dict[str, Any]:
+	"""Connect an extra number (System Manager only): subscribe its WABA, read its phone info and
+	request the coexistence history sync. Run it within 24 h of onboarding and accept "Share chat
+	history" on the branch phone. Never raises for a Meta failure: see ``errors``."""
+	_gate((ROLES.SYSTEM_MANAGER,))
+	from jarz_pos.services import chat_wa_accounts
+
+	name = str(name or "").strip()
+	if not name or not frappe.db.exists(chat_wa_accounts.NUMBER_DOCTYPE, name):
+		frappe.throw(_("WhatsApp number {0} not found.").format(name or "?"), frappe.DoesNotExistError)
+	return chat_wa_accounts.activate_number(name)
 
 
 @frappe.whitelist(methods=["GET", "POST"])
 def get_unread_total() -> dict[str, Any]:
 	"""Drawer badge: open conversations and total unread messages."""
 	_gate()
-	open_count = frappe.db.count(cc.CONVERSATION, {"status": "Open"})
+	open_count = frappe.db.count(cc.CONVERSATION, _visible_filters({"status": "Open"}))
+	params: dict[str, Any] = {}
 	rows = frappe.db.sql(
 		"""
 		select coalesce(sum(unread_count), 0)
 		from `tabJarz Chat Conversation`
 		where status != 'Closed'
 		"""
+		+ _hidden_clause(params),
+		params,
 	)
 	return {"open_count": int(open_count or 0), "unread_total": int((rows[0][0] if rows else 0) or 0)}
 
@@ -402,6 +488,7 @@ def send_media() -> dict[str, Any]:
 def react_to_message(message: str, emoji: str | None = "") -> dict[str, Any]:
 	"""Put our emoji on a customer's message (``emoji=""`` removes it)."""
 	_gate()
+	_guard_message(message)
 	from jarz_pos.services import chat_media_send as ms
 
 	return ms.react(str(message or "").strip(), emoji, frappe.session.user)
@@ -411,6 +498,7 @@ def react_to_message(message: str, emoji: str | None = "") -> dict[str, Any]:
 def delete_message(message: str) -> dict[str, Any]:
 	"""Delete our public comment reply for everyone (Facebook / Instagram comments only)."""
 	_gate()
+	_guard_message(message)
 	from jarz_pos.services import chat_revise as rv
 
 	return rv.delete_message(str(message or "").strip(), frappe.session.user)
@@ -420,6 +508,7 @@ def delete_message(message: str) -> dict[str, Any]:
 def edit_message(message: str, text: str) -> dict[str, Any]:
 	"""Edit our public Facebook comment reply (Instagram comments and DMs cannot be edited)."""
 	_gate()
+	_guard_message(message)
 	from jarz_pos.services import chat_revise as rv
 
 	return rv.edit_message(str(message or "").strip(), text, frappe.session.user)
@@ -599,6 +688,7 @@ def set_chat_note_handled(note: str, handled: int | str | bool = 1) -> dict[str,
 	"""Mark a note handled (or open again). Any chat user may: it is the moderator's ack."""
 	_gate()
 	value = str(handled).strip().lower() not in ("0", "false", "no", "")
+	_guard_row_conversation(chat_notes.NOTE, note)
 	row = chat_notes.set_resolved(note, value)
 	return {"note": row, "notes": chat_notes.list_notes(row["conversation"])}
 
@@ -607,6 +697,7 @@ def set_chat_note_handled(note: str, handled: int | str | bool = 1) -> dict[str,
 def delete_chat_note(note: str) -> dict[str, Any]:
 	"""Delete a note: its author or a manager."""
 	_gate()
+	_guard_row_conversation(chat_notes.NOTE, note)
 	res = chat_notes.remove_note(note)
 	return {"ok": True, "notes": chat_notes.list_notes(res["conversation"])}
 
@@ -628,6 +719,7 @@ def approve_fact_conflict(
 	_gate()
 	from jarz_pos.services import chat_fact_approval as fa
 
+	_guard_row_conversation(cc.DRAFT, draft)
 	result = fa.approve(str(draft or "").strip(), index, topic, fact_en, fact_ar, category)
 	conv = frappe.db.get_value(cc.DRAFT, result["draft"], "conversation")
 	if conv:
@@ -688,6 +780,12 @@ def get_fact_overrides(
 		[cc.DRAFT, "creation", ">=", f"{first} 00:00:00"],
 		[cc.DRAFT, "creation", "<", f"{frappe.utils.add_days(last, 1)} 00:00:00"],
 	]
+	if cc.has_business_columns():
+		from jarz_pos.services import chat_wa_accounts
+
+		hidden_chats = chat_wa_accounts.hidden_conversation_names()
+		if hidden_chats:
+			filters.append([cc.DRAFT, "conversation", "not in", hidden_chats])
 	rows = frappe.get_all(
 		cc.DRAFT,
 		filters=filters,
@@ -943,7 +1041,7 @@ def set_contact_category(conversation: str, category: str | None = "") -> dict[s
 
 
 @frappe.whitelist(methods=["POST"])
-def import_chat_history(source: str = "status") -> dict[str, Any]:
+def import_chat_history(source: str = "status", business_number: str | None = None) -> dict[str, Any]:
 	"""Bring past chats into the inbox (System Manager only).
 
 	``whatsapp``: ask Meta for the business app's contacts and up to 6 months of
@@ -951,13 +1049,22 @@ def import_chat_history(source: str = "status") -> dict[str, Any]:
 	tap "Share chats" on the phone). ``messenger`` / ``instagram``: queue a job
 	that imports the last 20 messages of every Page thread. ``status``: the
 	latest progress of each. Imported messages never push, draft or reopen a chat.
+
+	``business_number`` (whatsapp only): a ``Jarz WhatsApp Number`` to sync; empty or ``main`` = the main number.
 	"""
 	_gate((ROLES.SYSTEM_MANAGER,))
 	from jarz_pos.services import chat_history
 
 	source = str(source or "status").strip().lower()
 	if source == "whatsapp":
-		return {"requested": chat_history.request_whatsapp_history(), "status": chat_history.history_status()}
+		number = str(business_number or "").strip()
+		if number and number != "main":
+			if not frappe.db.exists("Jarz WhatsApp Number", number):
+				frappe.throw(_("WhatsApp number {0} not found.").format(number), frappe.DoesNotExistError)
+			requested = chat_history.request_whatsapp_history(number)
+		else:
+			requested = chat_history.request_whatsapp_history()
+		return {"requested": requested, "status": chat_history.history_status()}
 	channel = {"messenger": cc.MESSENGER, "instagram": cc.INSTAGRAM}.get(source)
 	if channel:
 		frappe.enqueue(

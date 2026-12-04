@@ -188,6 +188,11 @@ def _call_meta(conv: Any, route: str, tag: str | None, text: str) -> str:
 	from jarz_pos.services import chat_meta_client as meta
 
 	if route == ROUTE_WA:
+		from jarz_pos.services import chat_wa_accounts
+
+		phone_id, token = chat_wa_accounts.wa_account_for_conversation(conv)
+		if phone_id:
+			return meta.wa_send_text(conv.external_id, text, phone_id=phone_id, token=token)
 		return meta.wa_send_text(conv.external_id, text)
 	if route == ROUTE_DM:
 		if conv.channel == cc.INSTAGRAM:
@@ -282,11 +287,16 @@ def send_text(conversation: str, text: str, user: str, draft: str | None = None)
 			"window_expires_at",
 			"last_inbound_at",
 			"private_reply_sent",
+			*(["business_number"] if cc.has_business_columns() else []),
 		],
 		as_dict=True,
 	)
 	if not conv:
 		frappe.throw(_("Conversation {0} not found.").format(conversation), frappe.DoesNotExistError)
+	if conv.channel == cc.WHATSAPP:
+		from jarz_pos.services import chat_wa_accounts
+
+		chat_wa_accounts.assert_conversation_sendable(conv)
 
 	clean = validate_text(conv.channel, text)
 	at = cc.now()

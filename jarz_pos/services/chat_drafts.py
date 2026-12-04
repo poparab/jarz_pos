@@ -3170,12 +3170,17 @@ def generate_draft(
 		cc.CONVERSATION,
 		conversation,
 		["name", "contact_name", "customer", "channel", "customer_summary"]
-		+ (["contact_category_source"] if cc.has_category_columns() else []),
+		+ (["contact_category_source"] if cc.has_category_columns() else [])
+		+ (["business_pos_profile", "business_number"] if cc.has_business_columns() else []),
 		as_dict=True,
 	)
 	if not conv:
 		frappe.throw(f"Conversation {conversation} not found", frappe.DoesNotExistError)
 	for_message = for_message or _latest_inbound(conversation)
+	# A chat on a branch's own WhatsApp number drafts against that branch's menu and slots.
+	from jarz_pos.services.chat_wa_accounts import conversation_pos_profile
+
+	settings = {**settings, "default_pos_profile": conversation_pos_profile(conv, settings)}
 
 	notes_text = ""
 	api_key = settings.get("anthropic_api_key")

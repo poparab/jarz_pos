@@ -6,6 +6,8 @@
  "field_order": [
   "channel",
   "external_id",
+  "business_number",
+  "business_pos_profile",
   "channel_key",
   "contact_name",
   "phone",
@@ -50,6 +52,23 @@
    "label": "External ID",
    "reqd": 1,
    "description": "wa_id (digits) / PSID / IGSID / root comment id of a comment thread."
+  },
+  {
+   "fieldname": "business_number",
+   "fieldtype": "Link",
+   "label": "Business Number",
+   "options": "Jarz WhatsApp Number",
+   "in_standard_filter": 1,
+   "read_only": 1,
+   "search_index": 1,
+   "description": "Which WhatsApp Business number this chat is on. Empty = the main number."
+  },
+  {
+   "fieldname": "business_pos_profile",
+   "fieldtype": "Link",
+   "label": "Business Branch",
+   "options": "POS Profile",
+   "read_only": 1
   },
   {
    "fieldname": "channel_key",
@@ -228,7 +247,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-16 12:00:00.000000",
+ "modified": "2026-12-04 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Chat Conversation",

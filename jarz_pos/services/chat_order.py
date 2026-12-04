@@ -563,12 +563,18 @@ def order_from_chat(conversation: str, record: bool = True) -> dict[str, Any]:
 	api_key = settings.get("anthropic_api_key")
 	if not api_key:
 		return {"order": None, "order_error": "The AI is not configured (Jarz Chat Settings)"}
-	profile = settings.get("default_pos_profile")
+	conv = frappe.db.get_value(
+		cc.CONVERSATION,
+		conversation,
+		["name", "contact_name", "customer", "phone"]
+		+ (["business_pos_profile", "business_number"] if cc.has_business_columns() else []),
+		as_dict=True,
+	)
+	from jarz_pos.services.chat_wa_accounts import conversation_pos_profile
+
+	profile = conversation_pos_profile(conv, settings) if conv else settings.get("default_pos_profile")
 	if not profile:
 		return {"order": None, "order_error": "No POS profile is set in Jarz Chat Settings"}
-	conv = frappe.db.get_value(
-		cc.CONVERSATION, conversation, ["name", "contact_name", "customer", "phone"], as_dict=True
-	)
 	customer = conv.customer if conv else None
 	customer_row = (
 		frappe.db.get_value("Customer", customer, ["customer_name", "mobile_no"], as_dict=True)

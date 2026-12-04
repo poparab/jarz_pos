@@ -1,0 +1,147 @@
+{
+ "actions": [],
+ "autoname": "WAN-.#####",
+ "creation": "2026-12-04 12:00:00.000000",
+ "description": "One extra WhatsApp Business number (one per branch, Meta coexistence) that the Jarz Inbox receives and sends through. The main number stays in Jarz Chat Settings.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "label",
+  "phone_number_id",
+  "display_phone_number",
+  "waba_id",
+  "column_break_1",
+  "pos_profile",
+  "enabled",
+  "auto_created",
+  "section_access",
+  "access_token",
+  "section_history",
+  "history_requested_at",
+  "history_status",
+  "notes"
+ ],
+ "fields": [
+  {
+   "fieldname": "label",
+   "fieldtype": "Data",
+   "label": "Label",
+   "description": "Shown in the inbox, e.g. Dokki branch.",
+   "in_list_view": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "phone_number_id",
+   "fieldtype": "Data",
+   "label": "Phone Number ID",
+   "description": "Meta's phone number id (digits), as in the webhook metadata.",
+   "in_list_view": 1,
+   "reqd": 1,
+   "unique": 1,
+   "set_only_once": 1
+  },
+  {
+   "fieldname": "display_phone_number",
+   "fieldtype": "Data",
+   "label": "Display Phone Number",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "waba_id",
+   "fieldtype": "Data",
+   "label": "WhatsApp Business Account ID"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "pos_profile",
+   "fieldtype": "Link",
+   "label": "Branch (POS Profile)",
+   "options": "POS Profile",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "description": "Drafts, order prefill and availability for this number's chats use this branch."
+  },
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enabled",
+   "default": "1",
+   "in_list_view": 1,
+   "description": "Off: inbound messages are still recorded, but sending from this number is refused."
+  },
+  {
+   "fieldname": "auto_created",
+   "fieldtype": "Check",
+   "label": "Auto Created",
+   "read_only": 1,
+   "description": "Created automatically when the first webhook from this number arrived."
+  },
+  {
+   "fieldname": "section_access",
+   "fieldtype": "Section Break",
+   "label": "Access"
+  },
+  {
+   "fieldname": "access_token",
+   "fieldtype": "Password",
+   "label": "Access Token",
+   "description": "Optional. Empty uses the WhatsApp access token of Jarz Chat Settings."
+  },
+  {
+   "fieldname": "section_history",
+   "fieldtype": "Section Break",
+   "label": "History"
+  },
+  {
+   "fieldname": "history_requested_at",
+   "fieldtype": "Datetime",
+   "label": "History Requested At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "history_status",
+   "fieldtype": "Small Text",
+   "label": "History Status",
+   "read_only": 1
+  },
+  {
+   "fieldname": "notes",
+   "fieldtype": "Small Text",
+   "label": "Notes"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-04 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz WhatsApp Number",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "JARZ Manager"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "label",
+ "track_changes": 0
+}

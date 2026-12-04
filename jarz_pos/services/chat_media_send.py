@@ -280,13 +280,19 @@ def _call_meta(
 	from jarz_pos.services import chat_meta_client as meta
 
 	if conv.channel == cc.WHATSAPP:
-		media_id = meta.wa_upload_media(content, filename, mime)
+		from jarz_pos.services import chat_wa_accounts
+
+		phone_id, token = chat_wa_accounts.wa_account_for_conversation(conv)
+		# The main number is called exactly as before; an extra number adds its id and token.
+		acct = {"phone_id": phone_id, "token": token} if phone_id else {}
+		media_id = meta.wa_upload_media(content, filename, mime, **acct)
 		return meta.wa_send_media(
 			conv.external_id,
 			media_type,
 			media_id,
 			caption if media_type != "audio" else None,
 			filename if media_type == "document" else None,
+			**acct,
 		)
 	if conv.channel == cc.MESSENGER:
 		return meta.messenger_send_attachment(
@@ -312,11 +318,16 @@ def send_media(
 			"window_expires_at",
 			"last_inbound_at",
 			"private_reply_sent",
+			*(["business_number"] if cc.has_business_columns() else []),
 		],
 		as_dict=True,
 	)
 	if not conv:
 		frappe.throw(_("Conversation {0} not found.").format(conversation), frappe.DoesNotExistError)
+	if conv.channel == cc.WHATSAPP:
+		from jarz_pos.services import chat_wa_accounts
+
+		chat_wa_accounts.assert_conversation_sendable(conv)
 
 	media_type, norm = validate_media(conv.channel, filename, mime, len(content or b""))
 	clean_name = safe_filename(filename, norm)
@@ -434,7 +445,15 @@ def react(message_name: str, emoji: Any, user: str) -> dict[str, Any]:
 	conv = frappe.db.get_value(
 		cc.CONVERSATION,
 		row.conversation,
-		["name", "channel", "external_id", "window_expires_at", "last_inbound_at", "private_reply_sent"],
+		[
+			"name",
+			"channel",
+			"external_id",
+			"window_expires_at",
+			"last_inbound_at",
+			"private_reply_sent",
+			*(["business_number"] if cc.has_business_columns() else []),
+		],
 		as_dict=True,
 	)
 	if not conv:
@@ -460,7 +479,11 @@ def react(message_name: str, emoji: Any, user: str) -> dict[str, Any]:
 
 	try:
 		if conv.channel == cc.WHATSAPP:
-			own_id = meta.wa_send_reaction(conv.external_id, row.external_message_id, chosen)
+			from jarz_pos.services import chat_wa_accounts
+
+			phone_id, token = chat_wa_accounts.wa_account_for_conversation(conv)
+			acct = {"phone_id": phone_id, "token": token} if phone_id else {}
+			own_id = meta.wa_send_reaction(conv.external_id, row.external_message_id, chosen, **acct)
 			# Its "sent" status must not read as a Business Suite reply (that marked the chat
 			# Answered); a placeholder that raced ahead of this line is removed.
 			cc.remember_not_a_reply(own_id)
