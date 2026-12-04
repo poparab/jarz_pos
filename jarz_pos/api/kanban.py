@@ -1143,6 +1143,23 @@ def _get_invoice_note_counts(invoice_names: list[str]) -> dict[str, int]:
 	return note_counts
 
 
+def _get_invoice_call_map(invoice_names: list[str]) -> dict[str, dict]:
+	"""Batch-resolve call-tracking summary per invoice (Jarz Order Call).
+
+	Empty dict when the doctype is not installed yet or the read fails, so the
+	board never depends on call tracking.
+	"""
+	try:
+		if not frappe.db.table_exists("Jarz Order Call"):
+			return {}
+		from jarz_pos.api.order_calls import call_summary_map_for_user
+
+		return call_summary_map_for_user(invoice_names)
+	except Exception as e:
+		frappe.log_error(f"Invoice Call Map Error: {e!s}\n\n{traceback.format_exc()}", "Kanban API")
+		return {}
+
+
 def _get_invoice_latest_notes(invoice_names: list[str]) -> dict[str, str]:
 	"""Batch-resolve the most recent note text per invoice.
 
@@ -2191,6 +2208,7 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 		payment_receipts_by_invoice = _get_active_payment_receipt_map([inv.name for inv in invoices])
 		invoice_note_counts = _get_invoice_note_counts([inv.name for inv in invoices])
 		invoice_latest_notes = _get_invoice_latest_notes([inv.name for inv in invoices])
+		invoice_call_map = _get_invoice_call_map([inv.name for inv in invoices])
 		actual_payment_methods = _get_actual_payment_method_map(
 			[
 				{
@@ -2384,6 +2402,10 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 				"pos_profile": sanitize_printable_text(inv.get("custom_kanban_profile")),
 				"note_count": int(invoice_note_counts.get(inv.name, 0)),
 				"latest_note": invoice_latest_notes.get(inv.name),
+				"call_count": int(invoice_call_map.get(inv.name, {}).get("call_count", 0)),
+				"answered_call_count": int(invoice_call_map.get(inv.name, {}).get("answered_call_count", 0)),
+				"last_call_at": invoice_call_map.get(inv.name, {}).get("last_call_at"),
+				"last_call_answered": bool(invoice_call_map.get(inv.name, {}).get("last_call_answered", False)),
 				"outstanding_amount": float(inv.get("outstanding_amount") or 0.0),
 				"docstatus_value": int(getattr(inv, "docstatus", 0) or 0),
 				"is_return": int(getattr(inv, "is_return", 0) or 0),

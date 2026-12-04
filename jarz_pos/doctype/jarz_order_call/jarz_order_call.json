@@ -1,0 +1,195 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-04 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "sales_invoice",
+  "pos_profile",
+  "customer",
+  "phone",
+  "phone_key",
+  "direction",
+  "column_break_call",
+  "started_at",
+  "duration_seconds",
+  "answered",
+  "source",
+  "device_call_id",
+  "device_id",
+  "call_uid",
+  "dedupe_key",
+  "section_context",
+  "logged_by",
+  "invoice_state",
+  "dispatched_at",
+  "before_dispatch"
+ ],
+ "fields": [
+  {
+   "fieldname": "sales_invoice",
+   "fieldtype": "Link",
+   "label": "Sales Invoice",
+   "read_only": 1,
+   "options": "Sales Invoice",
+   "search_index": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "pos_profile",
+   "fieldtype": "Link",
+   "label": "Branch (POS Profile)",
+   "read_only": 1,
+   "options": "POS Profile",
+   "search_index": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "customer",
+   "fieldtype": "Link",
+   "label": "Customer",
+   "read_only": 1,
+   "options": "Customer"
+  },
+  {
+   "fieldname": "phone",
+   "fieldtype": "Data",
+   "label": "Phone",
+   "read_only": 1
+  },
+  {
+   "fieldname": "phone_key",
+   "fieldtype": "Data",
+   "label": "Phone Key",
+   "read_only": 1,
+   "search_index": 1,
+   "description": "Last 10 digits of the number, digits only."
+  },
+  {
+   "fieldname": "direction",
+   "fieldtype": "Select",
+   "label": "Direction",
+   "read_only": 1,
+   "options": "Outgoing\nIncoming",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "column_break_call",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "started_at",
+   "fieldtype": "Datetime",
+   "label": "Started At",
+   "read_only": 1,
+   "search_index": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "duration_seconds",
+   "fieldtype": "Int",
+   "label": "Duration (seconds)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "answered",
+   "fieldtype": "Check",
+   "label": "Answered",
+   "read_only": 1
+  },
+  {
+   "fieldname": "source",
+   "fieldtype": "Select",
+   "label": "Source",
+   "read_only": 1,
+   "options": "Call Log\nTap Only"
+  },
+  {
+   "fieldname": "device_call_id",
+   "fieldtype": "Data",
+   "label": "Device Call ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "device_id",
+   "fieldtype": "Data",
+   "label": "Device ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "call_uid",
+   "fieldtype": "Data",
+   "label": "Call UID",
+   "read_only": 1,
+   "search_index": 1,
+   "description": "device_id|device_call_id: one physical call, however many invoices it matched."
+  },
+  {
+   "fieldname": "dedupe_key",
+   "fieldtype": "Data",
+   "label": "Dedupe Key",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "section_context",
+   "fieldtype": "Section Break",
+   "label": "Context"
+  },
+  {
+   "fieldname": "logged_by",
+   "fieldtype": "Link",
+   "label": "Logged By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "invoice_state",
+   "fieldtype": "Data",
+   "label": "Invoice State At Log",
+   "read_only": 1
+  },
+  {
+   "fieldname": "dispatched_at",
+   "fieldtype": "Datetime",
+   "label": "Dispatched At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "before_dispatch",
+   "fieldtype": "Check",
+   "label": "Before Dispatch",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-05 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz Order Call",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "JARZ Manager"
+  }
+ ],
+ "sort_field": "started_at",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}
