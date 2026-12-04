@@ -363,6 +363,14 @@ class TestOrderCalls(unittest.TestCase):
 					self.assertEqual(oc.log_order_calls([rows[0]])["rejected"][0]["reason"], oc.CALL_LOG_REFUSED)
 				with patch("frappe.get_roles", return_value=["Sales User", "Jarz POS Staff"]):
 					self.assertEqual(oc.log_order_calls([rows[0]])["logged"], 1)
+				# Real branch accounts hold "POS User" (and often Moderator).
+				branch_row = self._call(self.inv[0], at=at, cid="s2", device="testdev")
+				with patch("frappe.get_roles", return_value=["POS User", "Moderator", "Sales User"]):
+					self.assertEqual(oc.log_order_calls([branch_row])["logged"], 1)
+				# A POS Manager runs the app on their own phone: never read.
+				with patch("frappe.get_roles", return_value=["POS User", "POS Manager"]):
+					refused = oc.log_order_calls([self._call(self.inv[0], at=at, cid="s3", device="testdev")])
+					self.assertEqual([r["reason"] for r in refused["rejected"]], [oc.CALL_LOG_REFUSED])
 		finally:
 			self._staff_patch.start()
 

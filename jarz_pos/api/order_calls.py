@@ -182,11 +182,17 @@ def _manager_scope() -> tuple[bool, set[str] | None]:
 
 
 STAFF_ROLE = "Jarz POS Staff"
+#: Branch accounts on staging/production hold "POS User" (verified 2026-12-04:
+#: no user holds Jarz POS Staff there), so either role marks a branch phone.
+STAFF_ROLES_LOWER = {STAFF_ROLE.lower(), "pos user"}
+#: Never read a call log for these: they run the app on their own phones.
+_NEVER_TRACKED_LOWER = {"pos manager", "system manager"}
 CALL_LOG_REFUSED = "Call log upload is only for branch staff accounts"
 
 
 def _call_log_upload_allowed() -> bool:
-	"""Only branch staff phones are tracked: not the manager tier, and holding Jarz POS Staff.
+	"""Only branch staff phones are tracked: not the manager tier (nor POS/System
+	Manager), and holding Jarz POS Staff or POS User.
 
 	Managers use the app on personal phones, so their call log must never be read
 	into the system; their "Tap Only" rows are still accepted.
@@ -194,7 +200,9 @@ def _call_log_upload_allowed() -> bool:
 	if _manager_scope()[0]:
 		return False
 	roles = {str(r).strip().lower() for r in (frappe.get_roles(frappe.session.user) or [])}
-	return STAFF_ROLE.lower() in roles
+	if roles & _NEVER_TRACKED_LOWER:
+		return False
+	return bool(roles & STAFF_ROLES_LOWER)
 
 
 def _require_manager_scope() -> set[str] | None:
