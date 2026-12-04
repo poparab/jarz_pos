@@ -474,6 +474,403 @@ def get_branch_replenishment(
 	)
 
 
+# ── Send history ────────────────────────────────────────────────────────
+# What left the factory for each branch, recently: handovers (any status) plus
+# direct Material Transfers that no handover owns.  Pure shaping helpers sit at
+# module level so they are unit-testable without a site.
+
+DEFAULT_HISTORY_DAYS, MIN_HISTORY_DAYS, MAX_HISTORY_DAYS = 14, 1, 90
+DEFAULT_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT = 200, 1, 300
+
+HANDOVER_STATUS_MAP = {
+	"pending": "pending",
+	"confirmed": "received",
+	"rejected": "rejected",
+	"cancelled": "cancelled",
+}
+
+
+def _clamp_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+	try:
+		number = int(float(value))
+	except (TypeError, ValueError):
+		number = default
+	return max(minimum, min(maximum, number))
+
+
+def map_handover_status(status: Any) -> str:
+	"""Pending/Confirmed/Rejected/Cancelled -> pending/received/rejected/cancelled."""
+	key = str(status or "").strip().lower()
+	return HANDOVER_STATUS_MAP.get(key, key or "pending")
+
+
+def parse_carton_plan(raw: Any) -> dict[str, int]:
+	"""``{"cartons", "large", "b2b"}`` from the carton_plan JSON; zeros when missing or invalid."""
+	import json
+
+	out = {"cartons": 0, "large": 0, "b2b": 0}
+	if not raw:
+		return out
+	try:
+		data = json.loads(raw) if isinstance(raw, str) else raw
+	except (TypeError, ValueError):
+		return out
+	if not isinstance(data, Mapping):
+		return out
+	for key, source in (("cartons", "total_cartons"), ("large", "large"), ("b2b", "b2b")):
+		try:
+			out[key] = int(float(data.get(source) or 0))
+		except (TypeError, ValueError):
+			out[key] = 0
+	return out
+
+
+def _iso(value: Any) -> str | None:
+	if value is None or value == "":
+		return None
+	if hasattr(value, "replace") and hasattr(value, "isoformat"):
+		try:
+			return value.replace(microsecond=0).isoformat()
+		except TypeError:
+			return value.isoformat()
+	return str(value)
+
+
+def _posting_datetime(posting_date: Any, posting_time: Any) -> str | None:
+	"""``posting_date`` + ``posting_time`` (a timedelta, time or string) as ISO."""
+	from datetime import datetime, time, timedelta
+
+	if not posting_date:
+		return None
+	day = getdate(posting_date)
+	moment = time(0, 0, 0)
+	if isinstance(posting_time, timedelta):
+		seconds = int(posting_time.total_seconds()) % 86400
+		moment = time(seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+	elif isinstance(posting_time, time):
+		moment = posting_time.replace(microsecond=0)
+	elif posting_time:
+		try:
+			parts = [int(float(p)) for p in str(posting_time).split(".")[0].split(":")]
+			parts += [0] * (3 - len(parts))
+			moment = time(parts[0], parts[1], parts[2])
+		except (TypeError, ValueError):
+			pass
+	return datetime.combine(day, moment).isoformat()
+
+
+def _qty(value: Any) -> float:
+	try:
+		return float(value or 0)
+	except (TypeError, ValueError):
+		return 0.0
+
+
+def shape_handover_send(
+	row: Mapping[str, Any],
+	lines: Sequence[Mapping[str, Any]],
+	branch_labels: Mapping[str, str],
+	user_names: Mapping[str, str],
+) -> dict[str, Any]:
+	"""One send row from a Jarz Stock Handover and its item lines."""
+	status = map_handover_status(row.get("status"))
+	received = status == "received"
+	changed = bool(row.get("was_changed"))
+	items = []
+	total_sent = 0.0
+	total_received = 0.0
+	for line in lines:
+		final = _qty(line.get("qty"))
+		# Old rows have no declared_qty (0/None): the agreed qty is what was sent.
+		sent = _qty(line.get("declared_qty")) or final
+		if sent != final:
+			changed = True
+		total_sent += sent
+		total_received += final
+		items.append(
+			{
+				"item_code": line.get("item_code"),
+				"item_name": line.get("item_name") or line.get("item_code"),
+				"sent_qty": sent,
+				"received_qty": final if received else None,
+			}
+		)
+	items.sort(key=lambda i: str(i["item_name"] or "").lower())
+
+	closed_at = closed_by = None
+	if status == "received":
+		closed_at, closed_by = row.get("confirmed_at"), row.get("confirmed_by")
+	elif status == "rejected":
+		closed_at, closed_by = row.get("rejected_at"), row.get("rejected_by")
+	elif status == "cancelled":
+		closed_at, closed_by = row.get("cancelled_at"), row.get("cancelled_by")
+
+	to_wh = row.get("to_warehouse") or row.get("intended_to_warehouse")
+	sent_by = row.get("declared_by")
+	plan_counts = parse_carton_plan(row.get("carton_plan"))
+	return {
+		"name": row.get("name"),
+		"kind": "handover",
+		"status": status,
+		"to_warehouse": to_wh,
+		"branch_label": branch_labels.get(to_wh) or to_wh,
+		"sent_at": _iso(row.get("declared_at")),
+		"sent_by": sent_by,
+		"sent_by_name": user_names.get(sent_by) or sent_by,
+		"closed_at": _iso(closed_at),
+		"closed_by": closed_by or None,
+		"closed_by_name": (user_names.get(closed_by) or closed_by) if closed_by else None,
+		"reject_reason": (row.get("reject_reason") or None) if status == "rejected" else None,
+		"was_changed": changed,
+		"total_sent": total_sent,
+		"total_received": total_received if received else None,
+		**plan_counts,
+		"items": items,
+	}
+
+
+def shape_direct_send(
+	entry: Mapping[str, Any],
+	source: str,
+	lines: Sequence[Mapping[str, Any]],
+	branch_labels: Mapping[str, str],
+	user_names: Mapping[str, str],
+) -> dict[str, Any] | None:
+	"""One send row from a direct Material Transfer, or ``None`` if it is not a send out of ``source``."""
+	out_lines = [ln for ln in lines if ln.get("s_warehouse") == source]
+	if not out_lines:
+		return None
+	# Header-less entries only count when every line leaves the source.
+	if entry.get("from_warehouse") != source and len(out_lines) != len(lines):
+		return None
+	target = entry.get("to_warehouse")
+	if not target:
+		target = next((ln.get("t_warehouse") for ln in out_lines if ln.get("t_warehouse")), None)
+	if not target or target == source:
+		return None
+	items = [
+		{
+			"item_code": ln.get("item_code"),
+			"item_name": ln.get("item_name") or ln.get("item_code"),
+			"sent_qty": _qty(ln.get("qty")),
+			"received_qty": None,
+		}
+		for ln in out_lines
+	]
+	items.sort(key=lambda i: str(i["item_name"] or "").lower())
+	owner = entry.get("owner")
+	return {
+		"name": entry.get("name"),
+		"kind": "direct",
+		"status": "direct",
+		"to_warehouse": target,
+		"branch_label": branch_labels.get(target) or target,
+		"sent_at": _posting_datetime(entry.get("posting_date"), entry.get("posting_time"))
+		or _iso(entry.get("creation")),
+		"sent_by": owner,
+		"sent_by_name": user_names.get(owner) or owner,
+		"closed_at": None,
+		"closed_by": None,
+		"closed_by_name": None,
+		"reject_reason": None,
+		"was_changed": False,
+		"total_sent": sum(i["sent_qty"] for i in items),
+		"total_received": None,
+		"cartons": 0,
+		"large": 0,
+		"b2b": 0,
+		"items": items,
+	}
+
+
+def _resolve_history_handovers(source: str, since: Any) -> tuple[list[dict], dict[str, list[dict]]]:
+	try:
+		rows = frappe.get_all(
+			"Jarz Stock Handover",
+			filters={"from_warehouse": source, "declared_at": [">=", since]},
+			fields=[
+				"name", "status", "kind", "from_warehouse", "to_warehouse",
+				"intended_to_warehouse", "declared_by", "declared_at", "confirmed_by",
+				"confirmed_at", "rejected_by", "rejected_at", "reject_reason",
+				"cancelled_by", "cancelled_at", "was_changed", "carton_plan",
+				"stock_entry", "transit_entry",
+			],
+			order_by="declared_at desc",
+			limit_page_length=0,
+		)
+	except Exception:
+		_log_failure("JARZ Send history - handover read failed", _traceback())
+		return [], {}
+	rows = [dict(r) for r in rows or []]
+	by_parent: dict[str, list[dict]] = {}
+	if rows:
+		try:
+			lines = frappe.get_all(
+				"Jarz Stock Handover Item",
+				filters={"parent": ["in", [r["name"] for r in rows]]},
+				fields=["parent", "item_code", "item_name", "qty", "declared_qty"],
+				parent_doctype="Jarz Stock Handover",
+				limit_page_length=0,
+			)
+		except Exception:
+			_log_failure("JARZ Send history - handover item read failed", _traceback())
+			lines = []
+		for line in lines or []:
+			by_parent.setdefault(line.get("parent"), []).append(dict(line))
+	return rows, by_parent
+
+
+def _resolve_history_direct(
+	source: str, since: Any, owned: set[str]
+) -> tuple[list[dict], dict[str, list[dict]]]:
+	try:
+		parent_rows = frappe.get_all(
+			"Stock Entry Detail",
+			filters={"s_warehouse": source, "docstatus": 1, "creation": [">=", since]},
+			fields=["parent"],
+			parent_doctype="Stock Entry",
+			limit_page_length=0,
+		)
+		line_parents = sorted({r.get("parent") for r in parent_rows or [] if r.get("parent")})
+		or_filters: list[Any] = [["from_warehouse", "=", source]]
+		if line_parents:
+			or_filters.append(["name", "in", line_parents])
+		entries = frappe.get_all(
+			"Stock Entry",
+			filters={
+				"docstatus": 1,
+				"stock_entry_type": "Material Transfer",
+				"creation": [">=", since],
+			},
+			or_filters=or_filters,
+			fields=[
+				"name", "owner", "creation", "posting_date", "posting_time",
+				"from_warehouse", "to_warehouse",
+			],
+			limit_page_length=0,
+		)
+	except Exception:
+		_log_failure("JARZ Send history - stock entry read failed", _traceback())
+		return [], {}
+	entries = [dict(e) for e in entries or [] if e.get("name") not in owned]
+	if entries:
+		# A handover declared before the window but confirmed inside it owns an
+		# entry the window's handover read never saw: look its owner up directly.
+		names = [e["name"] for e in entries]
+		try:
+			owners = frappe.get_all(
+				"Jarz Stock Handover",
+				or_filters=[["stock_entry", "in", names], ["transit_entry", "in", names]],
+				fields=["stock_entry", "transit_entry"],
+				limit_page_length=0,
+			)
+		except Exception:
+			_log_failure("JARZ Send history - handover owner read failed", _traceback())
+			owners = []
+		for row in owners or []:
+			owned.update(v for v in (row.get("stock_entry"), row.get("transit_entry")) if v)
+		entries = [e for e in entries if e["name"] not in owned]
+	by_parent: dict[str, list[dict]] = {}
+	if entries:
+		try:
+			lines = frappe.get_all(
+				"Stock Entry Detail",
+				filters={"parent": ["in", [e["name"] for e in entries]]},
+				fields=["parent", "item_code", "item_name", "qty", "s_warehouse", "t_warehouse"],
+				parent_doctype="Stock Entry",
+				limit_page_length=0,
+			)
+		except Exception:
+			_log_failure("JARZ Send history - stock entry line read failed", _traceback())
+			lines = []
+		for line in lines or []:
+			by_parent.setdefault(line.get("parent"), []).append(dict(line))
+	return entries, by_parent
+
+
+def _resolve_user_names(users: Sequence[str]) -> dict[str, str]:
+	users = sorted({u for u in users if u})
+	if not users:
+		return {}
+	try:
+		rows = frappe.get_all(
+			"User",
+			filters={"name": ["in", users]},
+			fields=["name", "full_name"],
+			limit_page_length=0,
+		)
+	except Exception:
+		_log_failure("JARZ Send history - user name read failed", _traceback())
+		return {}
+	return {r.get("name"): r.get("full_name") for r in rows or [] if r.get("full_name")}
+
+
+@frappe.whitelist()
+def get_send_history(
+	company: str | None = None,
+	source_warehouse: str | None = None,
+	days: Any = DEFAULT_HISTORY_DAYS,
+	limit: Any = DEFAULT_HISTORY_LIMIT,
+) -> dict[str, Any]:
+	"""What left the factory for each branch in the last ``days`` days, newest first.
+
+	Read-only.  Handovers of any status, plus direct Material Transfers that no
+	handover owns (its ``stock_entry`` / ``transit_entry``).  ``days`` is clamped
+	to 1..90 and ``limit`` to 1..300.
+	"""
+	_ensure_transfer_access()
+
+	days = _clamp_int(days, DEFAULT_HISTORY_DAYS, MIN_HISTORY_DAYS, MAX_HISTORY_DAYS)
+	limit = _clamp_int(limit, DEFAULT_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT)
+
+	company = _resolve_company(company)
+	warehouse_rows = _resolve_warehouse_rows(company)
+	source = _resolve_source_warehouse(source_warehouse, warehouse_rows, company)
+	if not source:
+		return {"source_warehouse": None, "days": days, "sends": []}
+
+	since = add_days(now_datetime(), -days)
+	handovers, handover_lines = _resolve_history_handovers(source, since)
+	owned: set[str] = set()
+	for row in handovers:
+		for key in ("stock_entry", "transit_entry"):
+			if row.get(key):
+				owned.add(row[key])
+	entries, entry_lines = _resolve_history_direct(source, since, owned)
+
+	users: list[str] = []
+	for row in handovers:
+		users += [
+			row.get("declared_by"), row.get("confirmed_by"),
+			row.get("rejected_by"), row.get("cancelled_by"),
+		]
+	users += [e.get("owner") for e in entries]
+	user_names = _resolve_user_names(users)
+	labels = _resolve_branch_labels()
+	# Direct transfers count only when they went to a selling branch: the
+	# factory also moves stock to its own stores, and that is not a send.
+	branch_warehouses = {
+		entry["warehouse"]
+		for entry in plan.select_selling_warehouses(
+			warehouse_rows,
+			source_warehouse=source,
+			also_excluded=is_non_sellable_warehouse,
+			branch_labels=labels,
+		)
+	}
+
+	sends = [
+		shape_handover_send(r, handover_lines.get(r["name"], []), labels, user_names)
+		for r in handovers
+	]
+	for entry in entries:
+		shaped = shape_direct_send(entry, source, entry_lines.get(entry["name"], []), labels, user_names)
+		if shaped and shaped["to_warehouse"] in branch_warehouses:
+			sends.append(shaped)
+	sends.sort(key=lambda s: s.get("sent_at") or "", reverse=True)
+	return {"source_warehouse": source, "days": days, "sends": sends[:limit]}
+
+
 #: How far back an invoice still waiting for its Delivery Note is counted as
 #: holding jars.  Older ones are stuck paperwork, not a jar on the shelf.
 RESERVED_LOOKBACK_DAYS = 30
