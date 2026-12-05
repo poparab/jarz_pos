@@ -1134,8 +1134,10 @@ class TestReconcilePaymentConfirmation(unittest.TestCase):
 		invoice = _FakeInvoice(name="INV-RETURNED")
 		module, _ = self._module(invoice, 0.0)
 		# A returned order: the receivable was knocked off by a journal entry,
-		# so there is no real customer Payment Entry.
+		# so there is no real customer Payment Entry. No credit note covers it
+		# either (the Courier Outstanding shape), so nothing says it is owed nothing.
 		module._get_real_customer_payment_entry = MagicMock(return_value=None)
+		module._returned_credit_total = MagicMock(return_value=0.0)
 		module.retire_pending_payment_receipts = MagicMock(return_value=[])
 		module.ensure_pending_payment_receipt = MagicMock(return_value=_pending_receipt(None))
 		module.update_submitted_sales_invoice_fields = MagicMock()
@@ -1265,6 +1267,87 @@ class TestReconcilePaymentConfirmation(unittest.TestCase):
 		self.assertIsNone(module.reconcile_payment_confirmation("INV-DONE"))
 		module.update_submitted_sales_invoice_fields.assert_not_called()
 		module.retire_pending_payment_receipts.assert_not_called()
+
+	def test_a_credit_note_is_never_owed_a_transfer(self):
+		# ACC-SINV-2026-18983 copied "Awaiting Payment" off the order it returned
+		# and the sweep filed it a -280 receipt that nothing could ever satisfy.
+		invoice = _FakeInvoice(name="INV-CN")
+		module, stub_frappe = _import_delivery_handling(invoice)
+		stub_frappe.db.get_value = MagicMock(
+			return_value={
+				"name": "INV-CN",
+				"company": "Test Company",
+				"docstatus": 1,
+				"outstanding_amount": 0.0,
+				"grand_total": -280.0,
+				"custom_payment_confirmation_status": "Awaiting Payment",
+				"custom_payment_method": "Instapay",
+				"custom_kanban_profile": "Nasr city",
+				"pos_profile": "Nasr city",
+				"is_return": 1,
+			}
+		)
+		stub_frappe.db.set_value = MagicMock()
+		module.retire_pending_payment_receipts = MagicMock(return_value=["PPR-CN"])
+		module.ensure_pending_payment_receipt = MagicMock()
+
+		result = module.reconcile_payment_confirmation("INV-CN")
+
+		self.assertEqual(result["action"], "cleared_credit_note")
+		self.assertEqual(result["retired_receipts"], ["PPR-CN"])
+		stub_frappe.db.set_value.assert_called_once()
+		self.assertEqual(stub_frappe.db.set_value.call_args.args[1:4], ("INV-CN", "custom_payment_confirmation_status", ""))
+		module.ensure_pending_payment_receipt.assert_not_called()
+
+	def test_a_fully_returned_order_stops_asking_for_a_transfer(self):
+		invoice = _FakeInvoice(name="INV-FULL-RETURN")
+		module, stub_frappe = self._module(invoice, 0.0)
+		stub_frappe.db.set_value = MagicMock()
+		module._get_real_customer_payment_entry = MagicMock(return_value=None)
+		module._returned_credit_total = MagicMock(return_value=480.0)
+		module.retire_pending_payment_receipts = MagicMock(return_value=["PPR-1"])
+		module.ensure_pending_payment_receipt = MagicMock()
+		module.update_submitted_sales_invoice_fields = MagicMock()
+
+		result = module.reconcile_payment_confirmation("INV-FULL-RETURN")
+
+		self.assertEqual(result["action"], "cleared_fully_returned")
+		stub_frappe.db.set_value.assert_called_once()
+		module.retire_pending_payment_receipts.assert_called_once_with("INV-FULL-RETURN")
+		module.ensure_pending_payment_receipt.assert_not_called()
+		# Clearing the request is not a collection.
+		module.update_submitted_sales_invoice_fields.assert_not_called()
+
+	def test_zero_outstanding_without_a_covering_return_is_still_left_awaiting(self):
+		# Courier Outstanding also zeroes the receivable while the cash is in the
+		# courier's pocket; only credit notes covering the order clear the flag.
+		invoice = _FakeInvoice(name="INV-PARTIAL")
+		module, stub_frappe = self._module(invoice, 0.0)
+		stub_frappe.db.set_value = MagicMock()
+		module._get_real_customer_payment_entry = MagicMock(return_value=None)
+		module._returned_credit_total = MagicMock(return_value=200.0)
+		module.retire_pending_payment_receipts = MagicMock(return_value=[])
+		module.ensure_pending_payment_receipt = MagicMock(return_value=_pending_receipt(None))
+		module._log_reconcile_note = MagicMock()
+
+		self.assertIsNone(module.reconcile_payment_confirmation("INV-PARTIAL"))
+		stub_frappe.db.set_value.assert_not_called()
+		module.retire_pending_payment_receipts.assert_not_called()
+
+	def test_pending_receipts_on_cancelled_invoices_are_retired(self):
+		# Order 20681: reissued as -1 and collected in cash, while the cancelled
+		# original's receipt kept asking for a 480 transfer.
+		module, stub_frappe = _import_delivery_handling(_FakeInvoice(name="INV-X"))
+		stub_frappe.db.sql_list = MagicMock(return_value=["INV-CANCELLED"])
+		module.retire_pending_payment_receipts = MagicMock(return_value=["PPR-OLD"])
+
+		result = module.retire_receipts_on_cancelled_invoices()
+
+		self.assertEqual(
+			result,
+			[{"invoice": "INV-CANCELLED", "action": "receipt_retired_cancelled", "retired_receipts": ["PPR-OLD"]}],
+		)
+		module.retire_pending_payment_receipts.assert_called_once_with("INV-CANCELLED")
 
 
 class TestReceiptCollectionClassifier(unittest.TestCase):

@@ -141,6 +141,12 @@ def reconcile_awaiting_online_payments():
 					healed += 1
 			except Exception:
 				frappe.logger().error(f"reconcile_awaiting_online_payments: failed on {name}")
+		try:
+			from jarz_pos.services.delivery_handling import retire_receipts_on_cancelled_invoices
+
+			healed += len(retire_receipts_on_cancelled_invoices())
+		except Exception:
+			frappe.logger().error("reconcile_awaiting_online_payments: cancelled-invoice receipts failed")
 		if healed:
 			frappe.db.commit()
 			frappe.logger().info(

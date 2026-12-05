@@ -2738,6 +2738,60 @@ def _log_reconcile_note(invoice_name: str, message: str) -> None:
 		pass
 
 
+def _returned_credit_total(invoice_name: str) -> float:
+	"""What submitted credit notes against *invoice_name* have taken back, as a positive figure."""
+	total = frappe.db.sql(
+		"""select coalesce(sum(-grand_total), 0) from `tabSales Invoice`
+		where return_against = %s and is_return = 1 and docstatus = 1""",
+		(invoice_name,),
+	)
+	return float((total and total[0][0]) or 0)
+
+
+def _clear_awaiting_flag_owing_nothing(invoice_name: str, action: str) -> dict:
+	"""Stop asking for a transfer on an invoice that can no longer be owed one.
+
+	Only the flag moves (back to empty, which is what a never-online order carries)
+	and the still-pending receipts are retired. No money moves, and a Confirmed
+	receipt is spared by the helper itself.
+	"""
+	frappe.db.set_value(
+		"Sales Invoice",
+		invoice_name,
+		"custom_payment_confirmation_status",
+		"",
+		update_modified=False,
+	)
+	retired = retire_pending_payment_receipts(invoice_name)
+	return {"invoice": invoice_name, "action": action, "retired_receipts": retired}
+
+
+def retire_receipts_on_cancelled_invoices() -> list[dict]:
+	"""Retire pending receipts whose invoice was cancelled.
+
+	A cancel-and-reissue (amendment) moves the order to a new invoice, and the
+	pending ``POS Payment Receipt`` stayed on the cancelled one for ever: order
+	20681's receipt ``POS-RCPT-2026-00340`` still asked for a 480 EGP transfer
+	a month after the reissued invoice was collected in cash. Never raises.
+	"""
+	results: list[dict] = []
+	try:
+		names = frappe.db.sql_list(
+			"""select distinct r.sales_invoice from `tabPOS Payment Receipt` r
+			join `tabSales Invoice` si on si.name = r.sales_invoice
+			where si.docstatus = 2 and r.status in (%s, %s)""",
+			("Unconfirmed", "Rejected"),
+		)
+	except Exception:
+		_log_reconcile_note("cancelled-invoice receipts", frappe.get_traceback())
+		return results
+	for name in names:
+		retired = retire_pending_payment_receipts(name)
+		if retired:
+			results.append({"invoice": name, "action": "receipt_retired_cancelled", "retired_receipts": retired})
+	return results
+
+
 def reconcile_payment_confirmation(invoice_name: str) -> dict | None:
 	"""Bring one ``Awaiting Payment`` invoice back in step with its own ledger.
 
@@ -2797,6 +2851,7 @@ def reconcile_payment_confirmation(invoice_name: str) -> dict | None:
 				"custom_payment_method",
 				"custom_kanban_profile",
 				"pos_profile",
+				"is_return",
 			],
 			as_dict=True,
 		)
@@ -2805,12 +2860,32 @@ def reconcile_payment_confirmation(invoice_name: str) -> dict | None:
 		if str(row.get("custom_payment_confirmation_status") or "").strip() != "Awaiting Payment":
 			return None
 
+		# A credit note copies the flag off the order it returns, and this sweep
+		# then filed it a NEGATIVE receipt (-280 on ACC-SINV-2026-18983, -300 on
+		# ACC-SINV-2026-19701) that no transfer can ever satisfy. A credit note
+		# is never owed a transfer.
+		if int(row.get("is_return") or 0):
+			return _clear_awaiting_flag_owing_nothing(row["name"], "cleared_credit_note")
+
 		outstanding = float(row.get("outstanding_amount") or 0)
 
 		# ``_get_real_customer_payment_entry`` excludes anything landing in
 		# Courier Outstanding, which is exactly the distinction that matters
 		# here, so it -- not the outstanding -- decides whether money arrived.
 		pe = _get_real_customer_payment_entry(row["name"], row.get("company")) or {}
+
+		# Fully returned and nothing collected: the return knocked the
+		# receivable off, so no transfer is owed. Before this the sweep kept a
+		# receipt pending on it for ever (17862 since 2026-10-20, 21983 since
+		# 2026-11-17), and staff read the receipts list as money still missing.
+		# Gated on the credit notes covering the whole order, not on the zero
+		# outstanding alone -- a Courier Outstanding move also zeroes it.
+		if (
+			outstanding <= 0.01
+			and not pe
+			and _returned_credit_total(row["name"]) >= float(row.get("grand_total") or 0) - 0.01
+		):
+			return _clear_awaiting_flag_owing_nothing(row["name"], "cleared_fully_returned")
 
 		if outstanding > 0.01 or not pe:
 			pending = ensure_pending_payment_receipt(

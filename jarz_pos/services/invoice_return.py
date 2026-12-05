@@ -2217,6 +2217,18 @@ def run_invoice_return(
 				except Exception:
 					pass
 
+			# An InstaPay/Wallet order awaiting a transfer: the credit note copied
+			# the "Awaiting Payment" flag, and a full return leaves nothing owed.
+			# Clear both now, retiring the pending receipt, instead of leaving them
+			# on the receipts list until the hourly sweep. Never raises.
+			try:
+				from jarz_pos.services.delivery_handling import reconcile_payment_confirmation
+
+				reconcile_payment_confirmation(cn.name)
+				reconcile_payment_confirmation(inv.name)
+			except Exception:
+				logger.warning(f"awaiting-payment reconcile failed after return on {inv.name}")
+
 			result = {
 				"success": True,
 				"request_id": request_id,
