@@ -170,8 +170,20 @@ def mark_courier_outstanding(
 	party_type: str | None = None,
 	party: str | None = None,
 	partner_fee=None,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	_guard_invoice_action(invoice_name, action_label="recording courier outstanding")
+	# This route used to skip the dispatch gates (stock shortage, pin, sub-territory,
+	# pending shipping request). It is the client's direct "assign courier" call, so
+	# it applies them like every other Out-for-Delivery entry point.
+	_enforce_dispatch_gates_for(
+		invoice_name,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	# ``partner_fee`` rides in as the shipping override: for a partner rider it is the
 	# ONLY accepted source of the delivery cost (the service refuses to guess from our
 	# own area rates), and for an ordinary courier it stays None and changes nothing.
@@ -183,7 +195,31 @@ def mark_courier_outstanding(
 # ---------------------------------------------------------------------------
 
 
-def _guard_dispatch(invoice_name: str, *, shortage_approved=False, shortage_reason: str | None = None):
+def _enforce_dispatch_gates_for(
+	invoice_name: str,
+	*,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
+):
+	"""The dispatch gates alone (no "already dispatched" refusal), for routes that may re-run."""
+	inv = frappe.get_doc("Sales Invoice", invoice_name)
+	_delivery_services.enforce_dispatch_gates(
+		inv,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
+	return inv
+
+
+def _guard_dispatch(
+	invoice_name: str,
+	*,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
+):
 	"""The pre-dispatch rules every Out-for-Delivery entry point shares.
 
 	Refuses a second dispatch of an order that already left (the repeat took the
@@ -194,7 +230,10 @@ def _guard_dispatch(invoice_name: str, *, shortage_approved=False, shortage_reas
 	inv = frappe.get_doc("Sales Invoice", invoice_name)
 	_delivery_services.assert_not_already_dispatched(inv)
 	_delivery_services.enforce_dispatch_gates(
-		inv, shortage_approved=shortage_approved, shortage_reason=shortage_reason
+		inv,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
 	)
 	return inv
 
@@ -208,6 +247,7 @@ def deliver_online_unconfirmed(
 	partner_fee=None,
 	shortage_approved=False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Move an unpaid online-intent (InstaPay/Mobile Wallet) order Out for Delivery
 	while it stays honestly Unpaid (no receivable move, no Payment Entry).
@@ -217,7 +257,12 @@ def deliver_online_unconfirmed(
 	screen.
 	"""
 	_guard_invoice_action(invoice_name, action_label="dispatching an order")
-	_guard_dispatch(invoice_name, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+	_guard_dispatch(
+		invoice_name,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	return _deliver_online_unconfirmed(invoice_name, pos_profile, party_type, party, partner_fee=partner_fee)
 
 
@@ -230,6 +275,7 @@ def deliver_credit_on_account(
 	partner_fee=None,
 	shortage_approved=False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Move an order taken ON ACCOUNT Out for Delivery while it stays Unpaid.
 
@@ -241,7 +287,12 @@ def deliver_credit_on_account(
 	accrued (and settleable for) his freight.
 	"""
 	_guard_invoice_action(invoice_name, action_label="dispatching an order")
-	_guard_dispatch(invoice_name, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+	_guard_dispatch(
+		invoice_name,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	return _deliver_credit_on_account(invoice_name, pos_profile, party_type, party, partner_fee=partner_fee)
 
 
@@ -485,10 +536,16 @@ def handle_out_for_delivery_paid(
 	party: str | None = None,
 	shortage_approved=False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	# 'courier' kept only for backward compatibility; underlying service ignores legacy Courier DocType
 	_guard_invoice_action(invoice_name, action_label="dispatching an order")
-	_guard_dispatch(invoice_name, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+	_guard_dispatch(
+		invoice_name,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	return _handle_out_for_delivery_paid(invoice_name, courier, settlement, pos_profile, party_type, party)
 
 
@@ -503,10 +560,16 @@ def handle_out_for_delivery_transition(
 	party: str | None = None,
 	shortage_approved=False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	# 'courier' kept only for backward compatibility; underlying service ignores legacy Courier DocType
 	_guard_invoice_action(invoice_name, action_label="dispatching an order")
-	_guard_dispatch(invoice_name, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+	_guard_dispatch(
+		invoice_name,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	return _handle_out_for_delivery_transition(
 		invoice_name, courier, mode, pos_profile, idempotency_token, party_type, party
 	)
@@ -1108,6 +1171,7 @@ def confirm_settlement(
 	partner_fee=None,
 	shortage_approved=False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Confirm a previously previewed settlement atomically.
 
@@ -1131,7 +1195,12 @@ def confirm_settlement(
 	# not a substitute: it is minted by generate_settlement_preview, which was
 	# equally unguarded, so a caller could simply mint their own.
 	_guard_invoice_action(invoice, action_label="confirm a settlement")
-	_guard_dispatch(invoice, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+	_guard_dispatch(
+		invoice,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 
 	data, raw_token = _peek_settle_preview_token(preview_token)
 	if not data:

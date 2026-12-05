@@ -427,6 +427,12 @@ BRANCH_COUNT_REJECTED_NOTIFICATION_TYPE = "branch_count_rejected"
 #: changed, confirmed, rejected or cancelled a stock movement, or one is still
 #: waiting for an answer. A thing to act on, not an order alarm.
 STOCK_HANDOVER_NOTIFICATION_TYPE = "stock_handover"
+#: Shift-close gates (``services.shift_close_gates``): a dispatch that went out
+#: against an empty bin, a shift closed over open items, and the two reminders.
+OFD_NEGATIVE_STOCK_NOTIFICATION_TYPE = "ofd_negative_stock"
+SHIFT_FORCE_CLOSED_NOTIFICATION_TYPE = "shift_force_closed_open_items"
+NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE = "negative_stock_reminder"
+SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE = "shift_close_reminder"
 #: Push types that belong on the approvals channel.
 APPROVAL_NOTIFICATION_TYPES = (
 	EXPENSE_APPROVAL_NOTIFICATION_TYPE,
@@ -438,6 +444,10 @@ APPROVAL_NOTIFICATION_TYPES = (
 	SETTLEMENT_REMINDER_NOTIFICATION_TYPE,
 	CHAT_WAITING_NOTIFICATION_TYPE,
 	STOCK_HANDOVER_NOTIFICATION_TYPE,
+	OFD_NEGATIVE_STOCK_NOTIFICATION_TYPE,
+	SHIFT_FORCE_CLOSED_NOTIFICATION_TYPE,
+	NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE,
+	SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE,
 )
 
 
@@ -3620,6 +3630,55 @@ def _branch_count_approver_recipients(pos_profile: str, exclude: str | None = No
 	return [u for u in candidates if u in member_of or u in global_users]
 
 
+def send_push_to_users(
+	recipients: Sequence[str],
+	*,
+	msg_type: str,
+	title: str,
+	body: str,
+	notification_id: str,
+	context: str,
+	extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+	"""FCM plus web push of one ops message to *recipients*. Never raises.
+
+	``notification_id`` is the tray tag: pass one per EVENT so two alerts for
+	different orders or branches never replace each other in the tray.
+	``context`` feeds the test-run guard and the delivery-gap throttle key.
+	"""
+	result: dict[str, Any] = {"ok": True, "status": "skipped", "recipients": 0}
+	try:
+		users = sorted({u for u in (recipients or []) if u})
+		result["recipients"] = len(users)
+		if not users:
+			result["status"] = "skipped_no_recipients"
+			return result
+		if outbound_alerts_suppressed(context):
+			result["status"] = "suppressed_test_run"
+			return result
+		data: dict[str, Any] = {
+			"type": msg_type,
+			"notification_id": notification_id,
+			"title": title,
+			"body": body,
+			"timestamp": frappe.utils.now_datetime().isoformat(),
+		}
+		for key, value in (extra or {}).items():
+			if key not in data and value is not None:
+				data[key] = str(value)
+		sent = _send_branch_count_push(users, data, f"{context} reached no device", f"{context}:notokens")
+		result.update(sent)
+		return result
+	except Exception:
+		try:
+			frappe.log_error(frappe.get_traceback(), f"{context}_push_failed", defer_insert=True)
+		except Exception:
+			pass
+		result["ok"] = False
+		result["status"] = "failed_exception"
+		return result
+
+
 def _send_branch_count_push(
 	recipients: Sequence[str], data: dict[str, str], gap_title: str, throttle_key: str
 ) -> dict[str, Any]:
@@ -3644,7 +3703,7 @@ def _send_branch_count_push(
 		_log_notification_gap(
 			gap_title,
 			(
-				f"{data.get('count_name')} resolved {len(recipients)} recipient(s) but none has "
+				f"{data.get('count_name') or data.get('notification_id')} resolved {len(recipients)} recipient(s) but none has "
 				f"an enabled push token or web-push subscription. Recipients: {', '.join(recipients)}."
 			),
 			throttle_key=throttle_key,

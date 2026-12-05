@@ -350,6 +350,10 @@ class TestShiftAPI(unittest.TestCase):
 			patch("jarz_pos.api.shift._get_account_balance", return_value=25876.66),
 			patch("jarz_pos.api.shift._get_shift_account_movements", return_value=[]),
 			patch("jarz_pos.api.shift._throw_if_shift_has_unsettled_courier_transactions"),
+			patch(
+				"jarz_pos.api.shift.shift_close_gates.collect_close_blockers",
+				return_value={"enabled": True, "blocked": False, "total": 0, "categories": []},
+			),
 		):
 			result = end_shift(
 				"POS-OPE-2026-00001",
@@ -395,6 +399,10 @@ class TestShiftAPI(unittest.TestCase):
 			patch("jarz_pos.api.shift._get_account_balance", return_value=25876.66),
 			patch("jarz_pos.api.shift._get_shift_account_movements", return_value=[]),
 			patch("jarz_pos.api.shift._throw_if_shift_has_unsettled_courier_transactions"),
+			patch(
+				"jarz_pos.api.shift.shift_close_gates.collect_close_blockers",
+				return_value={"enabled": True, "blocked": False, "total": 0, "categories": []},
+			),
 		):
 			result = end_shift(
 				"POS-OPE-2026-00001",

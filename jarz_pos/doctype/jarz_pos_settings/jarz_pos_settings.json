@@ -120,7 +120,10 @@
   "attendance_late_grace_minutes",
   "enable_staff_checkin_reminders",
   "weekly_count_section",
-  "weekly_count_approvers"
+  "weekly_count_approvers",
+  "shift_close_gates_section",
+  "disable_shift_close_gates",
+  "owner_alert_recipients"
  ],
  "fields": [
   {
@@ -887,12 +890,31 @@
    "fieldtype": "Table",
    "label": "Weekly Count Approvers",
    "options": "Jarz Weekly Count Approver"
+  },
+  {
+   "fieldname": "shift_close_gates_section",
+   "fieldtype": "Section Break",
+   "label": "Shift Close Gates"
+  },
+  {
+   "description": "EMERGENCY SWITCH. Unticked (the default), a branch cannot close its shift while it has open items: negative stock, pending stock movements, pending drawer expenses, unconfirmed payment receipts or online payments still awaiting payment. Tick it only if the gate is wrongly stopping every branch from closing.",
+   "fieldname": "disable_shift_close_gates",
+   "fieldtype": "Check",
+   "label": "Disable Shift Close Gates",
+   "default": "0"
+  },
+  {
+   "description": "Who the owner-level alerts go to: a dispatch that went out against negative stock, and a shift a manager closed over open items. Leave empty to alert every System Manager (except Administrator).",
+   "fieldname": "owner_alert_recipients",
+   "fieldtype": "Table",
+   "label": "Owner Alert Recipients",
+   "options": "Jarz Weekly Count Approver"
   }
  ],
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-05 05:10:00.000000",
+ "modified": "2026-12-05 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

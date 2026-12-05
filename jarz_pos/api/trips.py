@@ -9,7 +9,7 @@ from frappe import _
 from frappe.utils import flt
 
 from jarz_pos.constants import WS_EVENTS
-from jarz_pos.services import ofd_pin_gate
+from jarz_pos.services import ofd_pin_gate, shift_close_gates
 from jarz_pos.services.delivery_handling import (
 	_create_shipping_expense_to_creditors_je,
 	_get_delivery_expense_amount,
@@ -18,6 +18,7 @@ from jarz_pos.services.delivery_handling import (
 	get_creditors_account,
 	get_ofd_shortage_preview,
 	mark_courier_outstanding,
+	notify_approved_shortage,
 	update_submitted_sales_invoice_fields,
 )
 from jarz_pos.utils.courier_visibility import (
@@ -367,6 +368,7 @@ def send_trip_for_delivery(
 	trip_name: str,
 	shortage_approved: bool | int = False,
 	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Bulk OFD transition for all invoices in a trip.
 
@@ -409,7 +411,13 @@ def send_trip_for_delivery(
 	if blocking_errors:
 		frappe.throw("<br>".join(blocking_errors), title=_("Cannot send trip for delivery"))
 
-	if preview.get("requires_reason") and (not shortage_approved or not shortage_reason):
+	shortage_ok, stored_cause, cause_error = shift_close_gates.evaluate_shortage_cause(
+		shortage_approved, shortage_cause, shortage_reason
+	)
+	if preview.get("requires_reason") and cause_error:
+		frappe.throw(cause_error, title=_("Shortage approval required"))
+
+	if preview.get("requires_reason") and not shortage_ok:
 		frappe.throw(
 			_("Stock shortage approval reason is required before sending this trip Out for Delivery."),
 			title=_("Shortage approval required"),
@@ -503,6 +511,7 @@ def send_trip_for_delivery(
 						invoice_previews.get(row.invoice),
 						shortage_reason=shortage_reason,
 						shortage_approved=shortage_approved,
+						shortage_cause=stored_cause,
 					),
 				},
 				source="trip_dispatch",
@@ -537,6 +546,25 @@ def send_trip_for_delivery(
 			f"jarz_pos.trips.send_trip_for_delivery.{trip_name}",
 		)
 		raise
+
+	# The trip is out. Tell the owner side about every order that left on an approved shortage.
+	if shortage_approved:
+		for row in to_process:
+			invoice_preview = invoice_previews.get(row.invoice)
+			if not (invoice_preview or {}).get("shortages"):
+				continue
+			try:
+				notify_approved_shortage(
+					frappe.get_doc("Sales Invoice", row.invoice),
+					invoice_preview,
+					{
+						"custom_ofd_shortage_approved": 1,
+						"custom_ofd_shortage_cause": stored_cause,
+						"custom_ofd_shortage_reason": shortage_reason,
+					},
+				)
+			except Exception:
+				pass
 
 	_publish_trip_event(
 		WS_EVENTS.TRIP_OFD,

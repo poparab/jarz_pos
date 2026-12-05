@@ -727,6 +727,11 @@ scheduler_events = {
 		# jarz_pos.services.staff_checkin_reminders.
 		"*/10 * * * *": [
 			"jarz_pos.services.staff_checkin_reminders.run_staff_checkin_reminders",
+			# Shift-close gates: hourly negative-stock nudge to the branch line
+			# managers while the branch is trading, and the closing - 2h /
+			# closing - 30 min countdown with the open items. Throttled in Redis;
+			# never raises. See jarz_pos.services.shift_close_gates.
+			"jarz_pos.services.shift_close_gates.run_reminders",
 		],
 		# Recurring checklists: generate today's checkpoints, push "due within
 		# the hour" to the floor, overdue / missed to line managers + managers,

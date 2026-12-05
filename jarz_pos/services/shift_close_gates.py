@@ -1,0 +1,926 @@
+"""Shift-close gates: what a branch must clear before its shift can close.
+
+Three jobs live here, all about the same five kinds of "open item":
+
+``negative_stock``    a Bin in the branch warehouse below zero
+``stock_movements``   a Jarz Stock Handover still Pending for the branch warehouse
+``drawer_expenses``   a Jarz Expense Request still waiting for approval
+``payment_receipts``  a POS Payment Receipt still Unconfirmed
+``online_payments``   a submitted invoice still "Awaiting Payment"
+
+1. :func:`collect_close_blockers` -- the single source of truth. Called by
+   ``api.shift`` (summary screen, ``end_shift``, ``force_close_shift``) and by the
+   reminder job, so it is a handful of indexed queries and never loads a document.
+2. Recipients and pushes for the four events this feature raises (a dispatch that
+   went out against negative stock, a force-close over open items, the hourly
+   negative-stock nudge, the pre-close countdown).
+3. :func:`run_reminders` -- scheduler entry (every 10 minutes), never raises.
+
+The emergency switch is ``Jarz POS Settings.disable_shift_close_gates``. It is read
+through ``single_flag`` so that "never written" means blocking ON: a Single ignores
+the default of a Check field added after the row was created.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+import frappe
+from frappe import _
+from frappe.utils import cint, flt, get_datetime, getdate, now_datetime
+
+from jarz_pos.constants import ROLES, STATUS, TIMING_MODES
+from jarz_pos.utils.settings_utils import single_flag
+
+SETTINGS = "Jarz POS Settings"
+SWITCH_FIELD = "disable_shift_close_gates"
+OWNER_TABLE = "Jarz Weekly Count Approver"
+OWNER_FIELD = "owner_alert_recipients"
+
+#: Hard cap per category so one runaway backlog cannot make the summary screen heavy.
+ITEM_LIMIT = 100
+
+CATEGORY_KEYS = (
+	"negative_stock",
+	"stock_movements",
+	"drawer_expenses",
+	"payment_receipts",
+	"online_payments",
+)
+
+#: English label (for the refusal text and the audit comment) and Arabic (for pushes).
+CATEGORY_LABELS = {
+	"negative_stock": ("Negative stock", "مخزون سالب"),
+	"stock_movements": ("Stock movements", "حركات مخزون"),
+	"drawer_expenses": ("Drawer expenses", "مصروفات الدرج"),
+	"payment_receipts": ("Payment receipts", "إيصالات الدفع"),
+	"online_payments": ("Online payments", "مدفوعات إلكترونية"),
+}
+
+SHORTAGE_CAUSES = ("received_not_entered", "count_wrong", "other")
+SHORTAGE_CAUSE_LEGACY = "legacy"
+_CAUSE_LABELS_AR = {
+	"received_not_entered": "وصل المخزون ولم يُسجَّل بعد",
+	"count_wrong": "الجرد في النظام غير صحيح",
+	"other": "أخرى",
+	SHORTAGE_CAUSE_LEGACY: "غير محدد",
+}
+
+NEG_REMINDER_TTL_SECONDS = 3600
+CLOSE_REMINDER_TTL_SECONDS = 36 * 3600
+CACHE_PREFIX = "jarz_shift_close_gates"
+
+PRE_CLOSE_EARLY = timedelta(hours=2)
+PRE_CLOSE_FINAL = timedelta(minutes=30)
+
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _safe_log(title: str) -> None:
+	try:
+		frappe.log_error(frappe.get_traceback(), title, defer_insert=True)
+	except Exception:
+		pass
+
+
+def _iso(value: Any) -> str | None:
+	if value in (None, ""):
+		return None
+	try:
+		if isinstance(value, datetime):
+			return value.isoformat()
+		if isinstance(value, date):
+			return datetime.combine(value, time.min).isoformat()
+		return get_datetime(value).isoformat()
+	except Exception:
+		return None
+
+
+def _item(
+	ref: Any,
+	label: Any,
+	detail: Any,
+	since: Any = None,
+	invoice: str | None = None,
+) -> dict[str, Any]:
+	return {
+		"ref": str(ref or ""),
+		"label": str(label or ""),
+		"detail": str(detail or ""),
+		"since": _iso(since),
+		"invoice": invoice or None,
+	}
+
+
+def _fmt_qty(value: Any) -> str:
+	qty = flt(value)
+	if abs(qty - round(qty)) < 0.0001:
+		return str(int(round(qty)))
+	return f"{qty:.3f}".rstrip("0").rstrip(".")
+
+
+def _fmt_amount(value: Any) -> str:
+	return f"{flt(value):.2f}"
+
+
+def gates_enabled() -> bool:
+	"""True unless the emergency switch is ticked. Unset (never written) means ON."""
+	try:
+		return not single_flag(SETTINGS, SWITCH_FIELD, False)
+	except Exception:
+		return True
+
+
+def _branch_warehouse(pos_profile: str) -> str | None:
+	try:
+		return frappe.db.get_value("POS Profile", pos_profile, "warehouse") or None
+	except Exception:
+		return None
+
+
+# ---------------------------------------------------------------------------
+# Close blockers
+# ---------------------------------------------------------------------------
+
+
+def _negative_since(warehouse: str, item_codes: list[str]) -> dict[str, Any]:
+	"""First ledger entry of each item's CURRENT negative run. Best effort: {} on any error."""
+	if not item_codes:
+		return {}
+	try:
+		rows = frappe.db.sql(
+			"""
+			SELECT sle.item_code, MIN(TIMESTAMP(sle.posting_date, sle.posting_time)) AS since
+			FROM `tabStock Ledger Entry` sle
+			WHERE sle.warehouse = %(warehouse)s
+			  AND sle.item_code IN %(items)s
+			  AND sle.is_cancelled = 0
+			  AND sle.qty_after_transaction < 0
+			  AND TIMESTAMP(sle.posting_date, sle.posting_time) > COALESCE((
+					SELECT MAX(TIMESTAMP(x.posting_date, x.posting_time))
+					FROM `tabStock Ledger Entry` x
+					WHERE x.warehouse = sle.warehouse AND x.item_code = sle.item_code
+					  AND x.is_cancelled = 0 AND x.qty_after_transaction >= 0
+			  ), '1970-01-01')
+			GROUP BY sle.item_code
+			""",
+			{"warehouse": warehouse, "items": tuple(item_codes)},
+			as_dict=True,
+		)
+		return {r["item_code"]: r["since"] for r in rows or []}
+	except Exception:
+		return {}
+
+
+def collect_negative_stock(pos_profile: str) -> list[dict[str, Any]]:
+	warehouse = _branch_warehouse(pos_profile)
+	if not warehouse:
+		return []
+	bins = frappe.get_all(
+		"Bin",
+		filters={"warehouse": warehouse, "actual_qty": ["<", 0]},
+		fields=["item_code", "actual_qty"],
+		order_by="actual_qty asc",
+		limit_page_length=ITEM_LIMIT,
+	)
+	if not bins:
+		return []
+	codes = [b["item_code"] for b in bins]
+	names = {
+		r["name"]: r.get("item_name")
+		for r in frappe.get_all(
+			"Item",
+			filters={"name": ["in", codes]},
+			fields=["name", "item_name"],
+			limit_page_length=ITEM_LIMIT,
+		)
+		or []
+	}
+	since = _negative_since(warehouse, codes)
+	return [
+		_item(
+			b["item_code"],
+			names.get(b["item_code"]) or b["item_code"],
+			_fmt_qty(b["actual_qty"]),
+			since.get(b["item_code"]),
+		)
+		for b in bins
+	]
+
+
+def _handover_has_intended_column() -> bool:
+	try:
+		return bool(frappe.db.has_column("Jarz Stock Handover", "intended_to_warehouse"))
+	except Exception:
+		return False
+
+
+def collect_stock_movements(pos_profile: str) -> list[dict[str, Any]]:
+	warehouse = _branch_warehouse(pos_profile)
+	if not warehouse:
+		return []
+	or_filters: list[Any] = [
+		["Jarz Stock Handover", "from_warehouse", "=", warehouse],
+		["Jarz Stock Handover", "to_warehouse", "=", warehouse],
+	]
+	if _handover_has_intended_column():
+		or_filters.append(["Jarz Stock Handover", "intended_to_warehouse", "=", warehouse])
+	rows = frappe.get_all(
+		"Jarz Stock Handover",
+		filters={"status": "Pending"},
+		or_filters=or_filters,
+		fields=["name", "from_warehouse", "to_warehouse", "kind", "awaiting_side", "creation"],
+		order_by="creation asc",
+		limit_page_length=ITEM_LIMIT,
+	)
+	return [
+		_item(
+			r["name"],
+			f"{r.get('from_warehouse') or '?'} → {r.get('to_warehouse') or '?'}",
+			f"{r.get('kind') or ''} · {r.get('awaiting_side') or ''}".strip(" ·"),
+			r.get("creation"),
+		)
+		for r in rows or []
+	]
+
+
+def collect_drawer_expenses(pos_profile: str) -> list[dict[str, Any]]:
+	rows = frappe.get_all(
+		"Jarz Expense Request",
+		filters={"docstatus": 0, "status": STATUS.PENDING_APPROVAL, "pos_profile": pos_profile},
+		fields=["name", "reason_label", "remarks", "amount", "creation"],
+		order_by="creation asc",
+		limit_page_length=ITEM_LIMIT,
+	)
+	return [
+		_item(
+			r["name"],
+			r.get("reason_label") or r.get("remarks") or r["name"],
+			_fmt_amount(r.get("amount")),
+			r.get("creation"),
+		)
+		for r in rows or []
+	]
+
+
+def collect_payment_receipts(pos_profile: str) -> list[dict[str, Any]]:
+	rows = frappe.get_all(
+		"POS Payment Receipt",
+		filters={"status": "Unconfirmed", "pos_profile": pos_profile},
+		fields=["name", "sales_invoice", "payment_method", "amount", "creation"],
+		order_by="creation asc",
+		limit_page_length=ITEM_LIMIT,
+	)
+	if not rows:
+		return []
+	invoices = sorted({r["sales_invoice"] for r in rows if r.get("sales_invoice")})
+	customers: dict[str, str] = {}
+	if invoices:
+		customers = {
+			r["name"]: r.get("customer_name") or r.get("customer") or ""
+			for r in frappe.get_all(
+				"Sales Invoice",
+				filters={"name": ["in", invoices]},
+				fields=["name", "customer_name", "customer"],
+				limit_page_length=len(invoices),
+			)
+			or []
+		}
+	return [
+		_item(
+			r["name"],
+			customers.get(r.get("sales_invoice") or "") or r.get("sales_invoice") or r["name"],
+			f"{_fmt_amount(r.get('amount'))} · {r.get('payment_method') or ''}".strip(" ·"),
+			r.get("creation"),
+			invoice=r.get("sales_invoice"),
+		)
+		for r in rows
+	]
+
+
+#: The branch day runs ~13:00 -> 01:00, so before this hour "today" is still yesterday's
+#: business day (same convention as services/branch_access.EXPIRY_HOUR).
+BUSINESS_DAY_ROLLOVER_HOURS = 3
+
+#: Invoice states that can never collect the money they are "awaiting": a returned or
+#: cancelled order has nothing left to confirm. Prod 2026-12-05 held 5 such rows (incl.
+#: is_return credit notes at -280/-300/-480) that would have locked a branch out forever.
+_DEAD_INVOICE_STATES = ("Returned", "Cancelled")
+
+
+def _business_date() -> date:
+	try:
+		now = now_datetime()
+	except Exception:
+		now = datetime.now()
+	return (now - timedelta(hours=BUSINESS_DAY_ROLLOVER_HOURS)).date()
+
+
+def collect_online_payments(pos_profile: str) -> list[dict[str, Any]]:
+	"""Submitted orders still "Awaiting Payment" that the branch is answerable for.
+
+	Excluded: return invoices and returned/cancelled orders (nothing can ever confirm
+	them); orders with an Unconfirmed POS Payment Receipt (already listed under
+	``payment_receipts`` -- the same money must not count twice); and pre-orders for a
+	later business day that have not been dispatched yet (not due tonight).
+	"""
+	rows = frappe.db.sql(
+		"""
+		SELECT si.name, si.customer_name, si.grand_total, si.custom_payment_method,
+		       si.posting_date, si.posting_time
+		FROM `tabSales Invoice` si
+		WHERE si.docstatus = 1
+		  AND IFNULL(si.is_return, 0) = 0
+		  AND si.custom_payment_confirmation_status = 'Awaiting Payment'
+		  AND IFNULL(si.custom_sales_invoice_state, '') NOT IN %(dead)s
+		  AND (si.custom_kanban_profile = %(profile)s
+		       OR (IFNULL(si.custom_kanban_profile, '') = '' AND si.pos_profile = %(profile)s))
+		  AND (si.custom_delivery_date IS NULL
+		       OR si.custom_delivery_date <= %(business_date)s
+		       OR si.custom_sales_invoice_state IN ('Out for Delivery', 'Delivered'))
+		  AND NOT EXISTS (
+		      SELECT 1 FROM `tabPOS Payment Receipt` r
+		      WHERE r.sales_invoice = si.name AND r.status = 'Unconfirmed'
+		  )
+		ORDER BY si.posting_date ASC, si.posting_time ASC
+		LIMIT %(limit)s
+		""",
+		{
+			"profile": pos_profile,
+			"limit": ITEM_LIMIT,
+			"dead": _DEAD_INVOICE_STATES,
+			"business_date": _business_date(),
+		},
+		as_dict=True,
+	)
+	out = []
+	for r in rows or []:
+		since = None
+		if r.get("posting_date"):
+			try:
+				since = datetime.combine(getdate(r["posting_date"]), time.min)
+				posted = r.get("posting_time")
+				if isinstance(posted, timedelta):
+					since += posted
+			except Exception:
+				since = r.get("posting_date")
+		out.append(
+			_item(
+				r["name"],
+				r.get("customer_name") or r["name"],
+				f"{_fmt_amount(r.get('grand_total'))} · {r.get('custom_payment_method') or ''}".strip(" ·"),
+				since,
+				invoice=r["name"],
+			)
+		)
+	return out
+
+
+def collect_close_blockers(pos_profile: str) -> dict[str, Any]:
+	"""Everything open on *pos_profile* that stops its shift from closing.
+
+	A failing category query is logged and counted as empty: a broken query must
+	not lock every branch out of closing -- that is what the emergency switch is
+	for, and it should not be needed because of a typo.
+	"""
+	collectors = (
+		("negative_stock", collect_negative_stock),
+		("stock_movements", collect_stock_movements),
+		("drawer_expenses", collect_drawer_expenses),
+		("payment_receipts", collect_payment_receipts),
+		("online_payments", collect_online_payments),
+	)
+	enabled = gates_enabled()
+	categories: list[dict[str, Any]] = []
+	total = 0
+	for key, collector in collectors:
+		try:
+			items = list(collector(pos_profile) or [])
+		except Exception:
+			_safe_log(f"shift_close_gates_{key}_failed")
+			items = []
+		total += len(items)
+		categories.append({"key": key, "count": len(items), "items": items})
+	return {
+		"enabled": enabled,
+		"blocked": bool(enabled and total > 0),
+		"total": total,
+		"categories": categories,
+	}
+
+
+def counts_of(blockers: dict[str, Any]) -> dict[str, int]:
+	return {c["key"]: int(c.get("count") or 0) for c in (blockers.get("categories") or [])}
+
+
+def safe_close_blockers(pos_profile: str) -> dict[str, Any]:
+	"""``collect_close_blockers`` for read-only screens: never raises."""
+	try:
+		return collect_close_blockers(pos_profile)
+	except Exception:
+		_safe_log("shift_close_gates_collect_failed")
+		return {
+			"enabled": False,
+			"blocked": False,
+			"total": 0,
+			"categories": [{"key": k, "count": 0, "items": []} for k in CATEGORY_KEYS],
+		}
+
+
+def _counts_text(blockers: dict[str, Any], *, arabic: bool = False) -> str:
+	parts = []
+	for cat in blockers.get("categories") or []:
+		if int(cat.get("count") or 0) > 0:
+			labels = CATEGORY_LABELS.get(cat["key"], (cat["key"], cat["key"]))
+			parts.append(f"{labels[1] if arabic else labels[0]}: {cat['count']}")
+	return "، ".join(parts) if arabic else ", ".join(parts)
+
+
+def throw_if_blocked(blockers: dict[str, Any]) -> None:
+	"""Refuse the close when *blockers* says blocked."""
+	if not blockers.get("blocked"):
+		return
+	frappe.throw(
+		_("This shift cannot be closed: {0} open item(s). {1}. Clear them first, or ask a manager.").format(
+			blockers.get("total"), _counts_text(blockers)
+		),
+		title=_("Shift Close Blocked"),
+	)
+
+
+def audit_message(blockers: dict[str, Any], actor: str, reason: str | None) -> str:
+	actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+	lines = [
+		f"{actor_name} ({actor}) closed this shift with {blockers.get('total')} open item(s).",
+		f"Reason: {reason or 'not provided'}",
+	]
+	for cat in blockers.get("categories") or []:
+		if not cat.get("count"):
+			continue
+		label = CATEGORY_LABELS.get(cat["key"], (cat["key"],))[0]
+		lines.append(f"<b>{label} ({cat['count']})</b>")
+		for it in cat.get("items") or []:
+			lines.append(f"- {it.get('ref')} · {it.get('label')} · {it.get('detail')}")
+	return "<br>".join(lines)
+
+
+def record_forced_close(
+	*, opening, closing, blockers: dict[str, Any], actor: str, reason: str | None
+) -> None:
+	"""A manager closed over open items: leave the trail and tell the owner. Never raises."""
+	try:
+		message = audit_message(blockers, actor, reason)
+		for doc in (opening, closing):
+			try:
+				doc.add_comment("Comment", message)
+			except Exception:
+				continue
+	except Exception:
+		_safe_log("shift_close_gates_audit_failed")
+	try:
+		frappe.enqueue(
+			"jarz_pos.services.shift_close_gates.send_force_closed_alert",
+			queue="short",
+			enqueue_after_commit=True,
+			pos_profile=opening.pos_profile,
+			opening_entry=opening.name,
+			actor=actor,
+			reason=reason or "",
+			counts=counts_of(blockers),
+		)
+	except Exception:
+		_safe_log("shift_close_gates_enqueue_failed")
+
+
+# ---------------------------------------------------------------------------
+# Recipients
+# ---------------------------------------------------------------------------
+
+
+def _enabled_only(users: list[str]) -> list[str]:
+	users = sorted({u for u in users if u})
+	if not users:
+		return []
+	return sorted(frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="name") or [])
+
+
+def _role_holders(roles: list[str]) -> list[str]:
+	rows = frappe.get_all(
+		"Has Role", filters={"role": ["in", sorted(roles)], "parenttype": "User"}, pluck="parent"
+	)
+	return _enabled_only([r for r in rows or [] if r and r != "Guest"])
+
+
+def branch_line_managers(pos_profile: str) -> list[str]:
+	"""Enabled holders of a line-manager-tier role who belong to *pos_profile* (not Administrator)."""
+	holders = [u for u in _role_holders(list(ROLES.LINE_MANAGER_TIER)) if u != ROLES.ADMINISTRATOR]
+	if not holders or not pos_profile:
+		return []
+	members = frappe.get_all(
+		"POS Profile User", filters={"parent": pos_profile, "user": ["in", holders]}, pluck="user"
+	)
+	return sorted({u for u in members or [] if u})
+
+
+def jarz_managers() -> list[str]:
+	return _role_holders([ROLES.JARZ_MANAGER])
+
+
+def owner_recipients() -> list[str]:
+	"""The Jarz POS Settings owner list; empty list falls back to System Managers (no Administrator)."""
+	listed: list[str] = []
+	try:
+		listed = [
+			u
+			for u in frappe.get_all(
+				OWNER_TABLE,
+				filters={"parenttype": SETTINGS, "parentfield": OWNER_FIELD},
+				pluck="user",
+			)
+			or []
+			if u
+		]
+	except Exception:
+		_safe_log("shift_close_gates_owner_list_failed")
+	if listed:
+		enabled = _enabled_only(listed)
+		if enabled:
+			return enabled
+	return [u for u in _role_holders([ROLES.SYSTEM_MANAGER]) if u != ROLES.ADMINISTRATOR]
+
+
+def resolve_recipients(
+	pos_profile: str,
+	*,
+	line_managers: bool = False,
+	managers: bool = False,
+	owner: bool = False,
+	exclude: str | None = None,
+) -> list[str]:
+	"""Union of the requested groups, de-duplicated, minus the acting user."""
+	users: set[str] = set()
+	if line_managers:
+		users.update(branch_line_managers(pos_profile))
+	if managers:
+		users.update(jarz_managers())
+	if owner:
+		users.update(owner_recipients())
+	if exclude:
+		users.discard(exclude)
+	return sorted(users)
+
+
+# ---------------------------------------------------------------------------
+# Out-for-delivery shortage: validation + alert
+# ---------------------------------------------------------------------------
+
+
+def evaluate_shortage_cause(
+	approved: bool, cause: str | None, reason: str | None
+) -> tuple[bool, str | None, str | None]:
+	"""Decide whether a shortage approval is complete.
+
+	Returns ``(satisfied, cause_to_store, error_message)``.
+
+	* no approval -> not satisfied, no specific error (the caller's generic "approval required" applies);
+	* no cause (an old client) -> stored as ``legacy`` and needs a non-empty note, exactly the old rule;
+	* ``received_not_entered`` / ``count_wrong`` -> satisfied, the note is optional;
+	* ``other`` -> needs a note of at least 3 characters;
+	* anything else is refused.
+	"""
+	if not approved:
+		return False, None, None
+	cause = str(cause or "").strip().lower() or None
+	note = str(reason or "").strip()
+	if cause is None:
+		return bool(note), SHORTAGE_CAUSE_LEGACY, None
+	if cause not in SHORTAGE_CAUSES:
+		return False, None, _("Unknown stock shortage cause: {0}").format(cause)
+	if cause == "other" and len(note) < 3:
+		return False, None, _("Describe the reason (at least 3 characters) when the cause is Other.")
+	return True, cause, None
+
+
+def enqueue_ofd_negative_stock_alert(
+	inv: Any, shortages: list[dict[str, Any]], cause: str | None, reason: str | None
+) -> None:
+	"""Queue the "dispatched against negative stock" push (after commit). Never raises."""
+	try:
+		if not shortages:
+			return
+		branch = (
+			(inv.get("custom_kanban_profile") or inv.get("pos_profile") or "") if hasattr(inv, "get") else ""
+		)
+		woo_id = cint(inv.get("woo_order_id")) if hasattr(inv, "get") else 0
+		frappe.enqueue(
+			"jarz_pos.services.shift_close_gates.send_ofd_negative_stock_alert",
+			queue="short",
+			enqueue_after_commit=True,
+			invoice_name=str(getattr(inv, "name", "") or ""),
+			order_label=str(woo_id) if woo_id else str(getattr(inv, "name", "") or ""),
+			branch=str(branch or ""),
+			shortages=[
+				{
+					"item_name": s.get("item_name") or s.get("item_code"),
+					"available_qty": s.get("available_qty"),
+					"required_qty": s.get("required_qty"),
+				}
+				for s in shortages
+			],
+			cause=cause or SHORTAGE_CAUSE_LEGACY,
+			reason=reason or "",
+			actor=frappe.session.user,
+		)
+	except Exception:
+		_safe_log("ofd_negative_stock_enqueue_failed")
+
+
+def send_ofd_negative_stock_alert(
+	invoice_name: str,
+	order_label: str,
+	branch: str,
+	shortages: list[dict[str, Any]],
+	cause: str,
+	reason: str,
+	actor: str,
+) -> dict[str, Any]:
+	"""Worker: push the shortage dispatch to line managers + owner + managers, minus the dispatcher."""
+	try:
+		from jarz_pos.api.notifications import OFD_NEGATIVE_STOCK_NOTIFICATION_TYPE, send_push_to_users
+
+		recipients = resolve_recipients(branch, line_managers=True, managers=True, owner=True, exclude=actor)
+		actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+		lines = [
+			f"{s.get('item_name')}: كان المتاح {_fmt_qty(s.get('available_qty'))}، أُرسل {_fmt_qty(s.get('required_qty'))}"
+			for s in shortages or []
+		]
+		cause_text = _CAUSE_LABELS_AR.get(cause, cause)
+		if reason:
+			cause_text = f"{cause_text} ({reason})"
+		body = "\n".join(
+			[f"{branch} · طلب {order_label}", *lines, f"السبب: {cause_text}", f"بواسطة: {actor_name}"]
+		)
+		return send_push_to_users(
+			recipients,
+			msg_type=OFD_NEGATIVE_STOCK_NOTIFICATION_TYPE,
+			title="صرف طلب من مخزون ناقص",
+			body=body,
+			notification_id=f"ofd_negative_stock:{invoice_name}",
+			context="ofd_negative_stock",
+			extra={"invoice_id": invoice_name, "pos_profile": branch, "cause": cause},
+		)
+	except Exception:
+		_safe_log("ofd_negative_stock_alert_failed")
+		return {"ok": False, "status": "failed_exception"}
+
+
+def send_force_closed_alert(
+	pos_profile: str,
+	opening_entry: str,
+	actor: str,
+	reason: str,
+	counts: dict[str, int],
+) -> dict[str, Any]:
+	"""Worker: tell the owner and the managers a shift was closed over open items."""
+	try:
+		from jarz_pos.api.notifications import SHIFT_FORCE_CLOSED_NOTIFICATION_TYPE, send_push_to_users
+
+		recipients = resolve_recipients(pos_profile, managers=True, owner=True, exclude=actor)
+		actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+		summary = "، ".join(
+			f"{CATEGORY_LABELS[k][1]}: {n}" for k, n in (counts or {}).items() if k in CATEGORY_LABELS and n
+		)
+		body = f"{pos_profile} · أغلقها {actor_name} · {summary}"
+		if reason:
+			body += f" · السبب: {reason}"
+		return send_push_to_users(
+			recipients,
+			msg_type=SHIFT_FORCE_CLOSED_NOTIFICATION_TYPE,
+			title="تم إغلاق وردية وبها بنود مفتوحة",
+			body=body,
+			notification_id=f"shift_force_closed:{opening_entry}",
+			context="shift_force_closed",
+			extra={"pos_profile": pos_profile, "opening_entry": opening_entry},
+		)
+	except Exception:
+		_safe_log("shift_force_closed_alert_failed")
+		return {"ok": False, "status": "failed_exception"}
+
+
+# ---------------------------------------------------------------------------
+# Branch business window (POS Profile Timetable)
+# ---------------------------------------------------------------------------
+
+
+def _to_timedelta(value: Any) -> timedelta | None:
+	"""Frappe hands Time fields back as ``timedelta``; tolerate ``time`` and "HH:MM[:SS]" too."""
+	if value in (None, ""):
+		return None
+	if isinstance(value, timedelta):
+		return value
+	if isinstance(value, datetime):
+		value = value.time()
+	if isinstance(value, time):
+		return timedelta(hours=value.hour, minutes=value.minute, seconds=value.second)
+	try:
+		parts = [int(float(p)) for p in str(value).split(":")]
+		parts += [0] * (3 - len(parts))
+		return timedelta(hours=parts[0], minutes=parts[1], seconds=parts[2])
+	except Exception:
+		return None
+
+
+def window_for_date(timings: dict[str, dict[str, Any]], day: date) -> dict[str, Any] | None:
+	"""The business window that STARTS on *day*, or None when the branch is closed that weekday."""
+	row = timings.get(WEEKDAYS[day.weekday()])
+	if not row:
+		return None
+	opening = _to_timedelta(row.get("opening_time"))
+	closing = _to_timedelta(row.get("closing_time"))
+	if opening is None or closing is None:
+		return None
+	base = datetime.combine(day, time.min)
+	start = base + opening
+	end = base + closing
+	# "Same Day" with a closing at or before the opening can only mean past midnight.
+	if str(row.get("same_day") or "").strip() == TIMING_MODES.NEXT_DAY or closing <= opening:
+		end += timedelta(days=1)
+	return {"business_date": day, "start": start, "end": end}
+
+
+def current_window(timings: dict[str, dict[str, Any]], now: datetime) -> dict[str, Any] | None:
+	"""The business window *now* falls inside, or None.
+
+	Yesterday's is tried first: at 00:30 a 13:00 -> 01:00 branch is still on
+	yesterday's business day, and today's window has not started.
+	"""
+	today = now.date()
+	for day in (today - timedelta(days=1), today):
+		window = window_for_date(timings, day)
+		if window and window["start"] <= now < window["end"]:
+			return window
+	return None
+
+
+def load_timings(profiles: list[str] | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+	"""``{pos_profile: {weekday: {opening_time, closing_time, same_day}}}`` in two queries."""
+	filters: dict[str, Any] = {}
+	if profiles:
+		filters["pos_profile"] = ["in", profiles]
+	tables = frappe.get_all(
+		"POS Profile Timetable", filters=filters, fields=["name", "pos_profile"], limit_page_length=0
+	)
+	if not tables:
+		return {}
+	by_table = {t["name"]: t["pos_profile"] for t in tables if t.get("pos_profile")}
+	rows = frappe.get_all(
+		"POS Profile Day Timing",
+		filters={"parent": ["in", sorted(by_table)], "parenttype": "POS Profile Timetable"},
+		fields=["parent", "day", "opening_time", "closing_time", "same_day"],
+		limit_page_length=0,
+	)
+	out: dict[str, dict[str, dict[str, Any]]] = {}
+	for r in rows or []:
+		profile = by_table.get(r["parent"])
+		if profile and r.get("day"):
+			out.setdefault(profile, {})[r["day"]] = r
+	return out
+
+
+# ---------------------------------------------------------------------------
+# Reminders (scheduler, every 10 minutes)
+# ---------------------------------------------------------------------------
+
+
+def claim(key: str, ttl_seconds: int) -> bool:
+	"""Atomic once-per-TTL guard (Redis SET NX EX). No cache -> False: silent beats a storm."""
+	try:
+		cache = frappe.cache()
+		return bool(cache.set(cache.make_key(f"{CACHE_PREFIX}:{key}"), 1, ex=ttl_seconds, nx=True))
+	except Exception:
+		return False
+
+
+def pre_close_stage(now: datetime, end: datetime) -> str | None:
+	"""``"early"`` from closing - 2h, ``"final"`` from closing - 30 min, None otherwise."""
+	if end - PRE_CLOSE_FINAL <= now < end:
+		return "final"
+	if end - PRE_CLOSE_EARLY <= now < end - PRE_CLOSE_FINAL:
+		return "early"
+	return None
+
+
+def _open_shift_profiles() -> set[str]:
+	rows = frappe.get_all(
+		"POS Opening Entry",
+		filters={"status": "Open", "docstatus": 1},
+		pluck="pos_profile",
+		limit_page_length=0,
+	)
+	return {r for r in rows or [] if r}
+
+
+def _send_negative_stock_reminder(profile: str, items: list[dict[str, Any]]) -> None:
+	from jarz_pos.api.notifications import NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE, send_push_to_users
+
+	recipients = resolve_recipients(profile, line_managers=True)
+	listed = "، ".join(f"{i['label']} ({i['detail']})" for i in items[:5])
+	more = f" +{len(items) - 5}" if len(items) > 5 else ""
+	send_push_to_users(
+		recipients,
+		msg_type=NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE,
+		title="تذكير: مخزون سالب في الفرع",
+		body=f"{profile} · {len(items)} صنف: {listed}{more}",
+		notification_id=f"negative_stock_reminder:{profile}",
+		context="negative_stock_reminder",
+		extra={"pos_profile": profile},
+	)
+
+
+def _send_close_reminder(profile: str, stage: str, blockers: dict[str, Any]) -> None:
+	from jarz_pos.api.notifications import SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE, send_push_to_users
+
+	recipients = resolve_recipients(profile, line_managers=True, managers=True, owner=True)
+	final = stage == "final"
+	send_push_to_users(
+		recipients,
+		msg_type=SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE,
+		title="آخر تنبيه قبل إغلاق الفرع" if final else "تنبيه: اقترب موعد إغلاق الفرع",
+		body=f"{profile} · {blockers.get('total')} بند مفتوح · {_counts_text(blockers, arabic=True)}",
+		notification_id=f"shift_close_reminder:{profile}:{stage}",
+		context="shift_close_reminder",
+		extra={"pos_profile": profile, "stage": stage},
+	)
+
+
+def run_reminders(now: datetime | None = None) -> dict[str, int]:
+	"""Scheduler entry point. Never raises."""
+	summary = {"branches": 0, "negative_stock_reminder": 0, "shift_close_reminder": 0}
+	try:
+		now = now or now_datetime()
+		timings = load_timings()
+		if not timings:
+			return summary
+		memo: dict[str, set[str]] = {}
+
+		def open_profiles() -> set[str]:
+			if "rows" not in memo:
+				memo["rows"] = _open_shift_profiles()
+			return memo["rows"]
+
+		for profile, days in sorted(timings.items()):
+			try:
+				window = current_window(days, now)
+				if not window:
+					continue
+				summary["branches"] += 1
+				_remind_branch(profile, window, now, summary, open_profiles)
+			except Exception:
+				_safe_log("shift_close_reminder_branch_failed")
+	except Exception:
+		_safe_log("shift_close_reminders_failed")
+	return summary
+
+
+def _remind_branch(
+	profile: str,
+	window: dict[str, Any],
+	now: datetime,
+	summary: dict[str, int],
+	open_profiles,
+) -> None:
+	# 1. Negative stock while the branch is trading: at most once an hour.
+	try:
+		negative = collect_negative_stock(profile)
+	except Exception:
+		_safe_log("shift_close_reminder_negative_failed")
+		negative = []
+	if negative and claim(f"neg:{profile}", NEG_REMINDER_TTL_SECONDS):
+		_send_negative_stock_reminder(profile, negative)
+		summary["negative_stock_reminder"] += 1
+
+	# 2. The closing countdown: only a branch with an open shift and open items.
+	stage = pre_close_stage(now, window["end"])
+	if not stage or not gates_enabled() or profile not in open_profiles():
+		return
+	blockers = collect_close_blockers(profile)
+	if not blockers["blocked"]:
+		return
+	day_key = window["business_date"].isoformat()
+	early_key = f"close:{profile}:{day_key}:early"
+	if stage == "early":
+		if not claim(early_key, CLOSE_REMINDER_TTL_SECONDS):
+			return
+	else:
+		# A first run inside the final half hour must not fire the 2h call after it.
+		claim(early_key, CLOSE_REMINDER_TTL_SECONDS)
+		if not claim(f"close:{profile}:{day_key}:final", CLOSE_REMINDER_TTL_SECONDS):
+			return
+	_send_close_reminder(profile, stage, blockers)
+	summary["shift_close_reminder"] += 1

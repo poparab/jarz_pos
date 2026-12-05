@@ -553,14 +553,28 @@ def build_ofd_preview_errors(preview: dict) -> list[str]:
 	return errors
 
 
-def evaluate_dispatch_gates(inv, *, shortage_approved=False, shortage_reason: str | None = None) -> dict:
+def evaluate_dispatch_gates(
+	inv,
+	*,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
+) -> dict:
 	"""The three pre-dispatch rules, evaluated without mutating anything.
 
 	Returns ``{"errors": [...], "requires_shortage_reason": bool, "preview": ...,
-	"audit_field_values": {...}}``. ``api.kanban.update_invoice_state`` keeps its
-	own inline copy of the same rules (its unit tests patch that module's names);
-	this one serves the courier and unpaid-online dispatch paths.
+	"audit_field_values": {...}, "shortage_cause_error": str | None}``.
+	``api.kanban.update_invoice_state`` keeps its own inline copy of the same
+	rules (its unit tests patch that module's names); this one serves the courier
+	and unpaid-online dispatch paths.
+
+	A shortage the operator approves must say WHY: ``shortage_cause`` is one of
+	``received_not_entered`` / ``count_wrong`` / ``other`` (``other`` needs a note).
+	A client that sends no cause keeps the old rule -- a non-empty
+	``shortage_reason`` -- and is stored as ``legacy``.
 	"""
+	from jarz_pos.services import shift_close_gates
+
 	errors: list[str] = []
 	try:
 		from jarz_pos.api.territories import territory_has_children
@@ -586,12 +600,19 @@ def evaluate_dispatch_gates(inv, *, shortage_approved=False, shortage_reason: st
 		else shortage_approved
 	)
 	reason = (shortage_reason or "").strip() or None
-	requires_reason = bool(preview.get("requires_reason")) and not (approved and reason)
+	satisfied, stored_cause, cause_error = shift_close_gates.evaluate_shortage_cause(
+		approved, shortage_cause, reason
+	)
+	requires_reason = bool(preview.get("requires_reason")) and not satisfied
+	# An unusable cause is only an error when there is a shortage to explain.
+	if not preview.get("requires_reason"):
+		cause_error = None
 	audit_field_values = (
 		build_ofd_shortage_field_values(
 			(preview.get("invoice_previews") or {}).get(getattr(inv, "name", None)),
 			shortage_reason=reason,
 			shortage_approved=approved,
+			shortage_cause=stored_cause,
 		)
 		if not errors
 		else {}
@@ -601,14 +622,32 @@ def evaluate_dispatch_gates(inv, *, shortage_approved=False, shortage_reason: st
 		"requires_shortage_reason": requires_reason,
 		"preview": preview,
 		"audit_field_values": audit_field_values,
+		"shortage_cause_error": cause_error,
 	}
 
 
-def enforce_dispatch_gates(inv, *, shortage_approved=False, shortage_reason: str | None = None) -> dict:
-	"""Throw on any blocker; persist the shortage audit fields when the move may go ahead."""
-	gates = evaluate_dispatch_gates(inv, shortage_approved=shortage_approved, shortage_reason=shortage_reason)
+def enforce_dispatch_gates(
+	inv,
+	*,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
+) -> dict:
+	"""Throw on any blocker; persist the shortage audit fields when the move may go ahead.
+
+	When the dispatch goes ahead on an approved shortage, the owner-level push is
+	queued here (after commit, so a dispatch that later fails sends nothing).
+	"""
+	gates = evaluate_dispatch_gates(
+		inv,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 	if gates["errors"]:
 		frappe.throw(" ".join(gates["errors"]), title=_("Cannot dispatch"))
+	if gates.get("shortage_cause_error"):
+		frappe.throw(gates["shortage_cause_error"], title=_("Shortage approval required"))
 	if gates["requires_shortage_reason"]:
 		frappe.throw(
 			_("Stock shortage approval reason is required before moving this invoice Out for Delivery."),
@@ -617,7 +656,48 @@ def enforce_dispatch_gates(inv, *, shortage_approved=False, shortage_reason: str
 	values = {k: v for k, v in (gates.get("audit_field_values") or {}).items() if v not in (None, "")}
 	if values:
 		update_submitted_sales_invoice_fields(inv, values)
+	notify_approved_shortage(
+		inv,
+		(gates.get("preview") or {}).get("invoice_previews", {}).get(getattr(inv, "name", None)),
+		gates.get("audit_field_values"),
+	)
 	return gates
+
+
+def notify_approved_shortage(inv, invoice_preview: dict | None, audit_values: dict | None) -> None:
+	"""Queue the "dispatched against negative stock" push when a shortage was approved. Never raises."""
+	try:
+		values = audit_values or {}
+		shortages = list((invoice_preview or {}).get("shortages") or [])
+		if not shortages or not values.get("custom_ofd_shortage_approved"):
+			return
+		from jarz_pos.services import shift_close_gates
+
+		shift_close_gates.enqueue_ofd_negative_stock_alert(
+			inv,
+			shortages,
+			values.get("custom_ofd_shortage_cause"),
+			values.get("custom_ofd_shortage_reason"),
+		)
+	except Exception:
+		pass
+
+
+def _is_direct_http_call(function_name: str) -> bool:
+	"""True when this request IS the whitelisted call to ``services.delivery_handling.<function_name>``.
+
+	``mark_courier_outstanding`` is whitelisted AND called in-process by the paid,
+	trip, settle-later and convert-to-COD flows, most of which have already passed
+	the dispatch gates. Frappe records the dotted path of the endpoint it routed
+	in ``form_dict.cmd``; an in-process call from any other endpoint carries that
+	endpoint's path instead, so only a client calling this function directly (the
+	route that used to skip the gates) is gated -- nobody is gated twice.
+	"""
+	try:
+		cmd = str(frappe.local.form_dict.get("cmd") or "")
+	except Exception:
+		return False
+	return cmd.endswith(f"services.delivery_handling.{function_name}")
 
 
 @contextmanager
@@ -953,6 +1033,7 @@ def build_ofd_shortage_field_values(
 	*,
 	shortage_reason: str | None = None,
 	shortage_approved: bool = False,
+	shortage_cause: str | None = None,
 ) -> dict[str, object]:
 	"""Build Sales Invoice audit field values for OFD shortage handling."""
 	shortages = list((invoice_preview or {}).get("shortages") or [])
@@ -961,13 +1042,18 @@ def build_ofd_shortage_field_values(
 			"custom_ofd_shortage_approved": 0,
 			"custom_ofd_shortage_reason": None,
 			"custom_ofd_shortage_details": None,
+			"custom_ofd_shortage_cause": None,
 		}
 
 	cleaned_reason = str(shortage_reason or "").strip() or None
+	cleaned_cause = str(shortage_cause or "").strip() or None
+	if shortage_approved and not cleaned_cause:
+		cleaned_cause = "legacy"
 	return {
 		"custom_ofd_shortage_approved": 1 if shortage_approved else 0,
 		"custom_ofd_shortage_reason": cleaned_reason,
 		"custom_ofd_shortage_details": json.dumps(shortages, ensure_ascii=True, sort_keys=True),
+		"custom_ofd_shortage_cause": cleaned_cause if shortage_approved else None,
 	}
 
 
@@ -1223,6 +1309,9 @@ def mark_courier_outstanding(
 	shipping_override: float | None = None,
 	*,
 	allow_transfer_receipt: bool = False,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Allocate outstanding to Courier Outstanding and create Courier Transaction atomically (relying on Frappe's request transaction).
 
@@ -1268,6 +1357,9 @@ def mark_courier_outstanding(
 			delivery_trip,
 			shipping_override,
 			allow_transfer_receipt=allow_transfer_receipt,
+			shortage_approved=shortage_approved,
+			shortage_reason=shortage_reason,
+			shortage_cause=shortage_cause,
 		)
 	finally:
 		try:
@@ -1285,6 +1377,9 @@ def _mark_courier_outstanding_locked(
 	shipping_override: float | None = None,
 	*,
 	allow_transfer_receipt: bool = False,
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
 ):
 	"""Body of :func:`mark_courier_outstanding`, run under the per-invoice lock."""
 	inv = frappe.get_doc("Sales Invoice", invoice_name)
@@ -1294,6 +1389,17 @@ def _mark_courier_outstanding_locked(
 	# before ANY mutation. The lock is already held at this point; a rejection
 	# still releases it through the caller's ``finally``.
 	_guard_courier_money_action(inv, action_label="recording courier outstanding")
+
+	# The stock / pin / territory / shipping-request gates. Only for a client that
+	# calls this whitelisted function itself: every in-process caller either passed
+	# them already or is a settlement step that must not be re-judged.
+	if _is_direct_http_call("mark_courier_outstanding"):
+		enforce_dispatch_gates(
+			inv,
+			shortage_approved=shortage_approved,
+			shortage_reason=shortage_reason,
+			shortage_cause=shortage_cause,
+		)
 
 	# PICKUP / NO-COURIER VALIDATION: Reject courier assignment when the order
 	# purpose does not require courier delivery (pickup, or Employee / Sample-No-Courier
@@ -2838,7 +2944,14 @@ def convert_online_order_to_cod(
 
 
 @frappe.whitelist()
-def sales_partner_unpaid_out_for_delivery(invoice_name: str, pos_profile: str, mode_of_payment: str = "Cash"):
+def sales_partner_unpaid_out_for_delivery(
+	invoice_name: str,
+	pos_profile: str,
+	mode_of_payment: str = "Cash",
+	shortage_approved=False,
+	shortage_reason: str | None = None,
+	shortage_cause: str | None = None,
+):
 	"""Handle Out For Delivery transition for an UNPAID Sales Invoice that has a Sales Partner.
 
 	Business rule:
@@ -2878,6 +2991,16 @@ def sales_partner_unpaid_out_for_delivery(invoice_name: str, pos_profile: str, m
 	inv = frappe.get_doc("Sales Invoice", invoice_name)
 	if inv.docstatus != 1:
 		frappe.throw("Invoice must be submitted")
+
+	# Same pre-dispatch gates as every other Out-for-Delivery entry point. This
+	# route is called by name from the mobile client and used to skip them, so a
+	# partner order could leave against an empty bin without anyone being asked.
+	enforce_dispatch_gates(
+		inv,
+		shortage_approved=shortage_approved,
+		shortage_reason=shortage_reason,
+		shortage_cause=shortage_cause,
+	)
 
 	# Confirm sales partner presence
 	sales_partner = getattr(inv, "sales_partner", None) or getattr(inv, "sales_partner_name", None)

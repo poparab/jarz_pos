@@ -909,6 +909,12 @@ jobs:
             # system qty, a line manager posts at once while staff wait for
             # approval, approve posts at counted_at, reject needs a reason.
             test_branch_weekly_count
+            # Shift-close gates (feature shift-close-gates): the five open-item
+            # collectors and their branch scoping, the emergency switch (unset =
+            # ON), end_shift / force_close refusal and acknowledge, the branch
+            # window incl. after-midnight closing, reminder throttling, the OFD
+            # shortage cause, and the three dispatch routes that skipped the gate.
+            test_shift_close_gates
             # Promo-code lookup for POS staff (feature promo-code-lookup). Mocked,
             # no site: status precedence (disabled > not started > expired > used
             # up), scope labels, remaining uses from Active redemptions, and the

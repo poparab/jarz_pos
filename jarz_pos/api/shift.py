@@ -16,6 +16,7 @@ from frappe import _
 from frappe.utils import cint, flt, get_datetime, getdate, now_datetime, nowdate
 
 from jarz_pos.constants import ACCOUNTS, QUERY_LIMITS, ROLES, WS_EVENTS
+from jarz_pos.services import shift_close_gates
 
 
 def _assert_user_has_profile_access(user: str, pos_profile: str):
@@ -719,6 +720,7 @@ def get_shift_summary(pos_opening_entry: str):
 		end_date=now_datetime(),
 	)
 	courier_close_block = _get_shift_courier_close_block(opening.pos_profile)
+	close_blockers = shift_close_gates.safe_close_blockers(opening.pos_profile)
 
 	sales_vouchers = {
 		row.get("voucher_no")
@@ -740,6 +742,7 @@ def get_shift_summary(pos_opening_entry: str):
 		"total_quantity": flt(closing_draft.total_quantity),
 		"account": account,
 		"courier_close_block": courier_close_block,
+		"close_blockers": close_blockers,
 		"sales_invoices": [],
 		"payment_reconciliation": [
 			{
@@ -986,6 +989,7 @@ def _close_shift(
 	reason: str | None = None,
 	acknowledge_unsettled: bool = False,
 	acknowledged_courier_transactions: list[str] | None = None,
+	close_blockers_override_by: str | None = None,
 ) -> dict[str, Any]:
 	"""Close *opening* and post any Cash Over/Short difference.
 
@@ -1005,6 +1009,12 @@ def _close_shift(
 	  The balances are recorded and carried wholesale.
 	* neither — the legacy hard refusal, so an old client cannot carry money by
 	  omission.
+
+	Open items on the branch (negative stock, pending stock movements, drawer
+	expenses, payment receipts, online payments awaiting payment) refuse the close
+	for everyone. Only ``close_blockers_override_by`` -- a manager who force-closed
+	with a written reason and acknowledged the list -- gets past them, and then the
+	items are recorded on both shift entries and the owner is notified.
 	"""
 	closing_balances = _normalize_closing_balances_payload(closing_balances)
 	if not closing_balances:
@@ -1012,6 +1022,15 @@ def _close_shift(
 
 	if opening.status != "Open" or opening.docstatus != 1:
 		frappe.throw(_("Selected POS Opening Entry should be open."), title=_("Invalid Opening Entry"))
+
+	# Checked before any courier handling so a refusal has no side effects.
+	close_blockers = shift_close_gates.collect_close_blockers(opening.pos_profile)
+	override_blockers = None
+	if close_blockers.get("blocked"):
+		if close_blockers_override_by:
+			override_blockers = close_blockers
+		else:
+			shift_close_gates.throw_if_blocked(close_blockers)
 
 	courier_block: dict[str, Any] = {}
 	if forced_by and acknowledge_unsettled:
@@ -1078,6 +1097,15 @@ def _close_shift(
 			forced_by=forced_by,
 			reason=reason,
 			courier_block=courier_block,
+		)
+
+	if override_blockers:
+		shift_close_gates.record_forced_close(
+			opening=opening,
+			closing=closing,
+			blockers=override_blockers,
+			actor=close_blockers_override_by,
+			reason=reason,
 		)
 
 	# --- Carry the acknowledged courier money into the next shift ---
@@ -1272,6 +1300,10 @@ def _record_force_close_audit(
 		frappe.log_error(frappe.get_traceback(), "jarz_pos.shift.force_close_audit")
 
 
+def _is_truthy(value: Any) -> bool:
+	return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
 @frappe.whitelist(allow_guest=False)
 def end_shift(
 	pos_opening_entry: str,
@@ -1317,6 +1349,7 @@ def force_close_shift(
 	reason: str | None = None,
 	acknowledge_unsettled: bool | int | str = False,
 	acknowledged_courier_transactions: Any = None,
+	acknowledge_close_blockers: bool | int | str = False,
 ):
 	"""Close a shift opened by somebody else.
 
@@ -1329,6 +1362,10 @@ def force_close_shift(
 	The manager supplies the counted amounts exactly as the opener would, so a
 	real drawer difference still books a Cash Over/Short entry instead of being
 	papered over.
+
+	Open items on the branch refuse this close too, unless the manager sends
+	``acknowledge_close_blockers`` -- then the written ``reason`` and every open
+	item are recorded on the shift and the owner is pushed.
 	"""
 	from jarz_pos.utils.access_control import (
 		ensure_profile_scoped_invoice_access,
@@ -1361,13 +1398,18 @@ def force_close_shift(
 		else None
 	)
 
+	override_by = frappe.session.user if _is_truthy(acknowledge_close_blockers) else None
+
 	if opening.user == frappe.session.user:
 		# Nothing forced about closing your own shift — take the normal path so
-		# the audit trail stays meaningful.
+		# the audit trail stays meaningful. (A shift monitor who acknowledged the
+		# open items, and wrote the reason above, may still close over them.)
 		return _close_shift(
 			opening,
 			closing_balances,
 			acknowledged_courier_transactions=acknowledged,
+			reason=reason,
+			close_blockers_override_by=override_by,
 		)
 
 	acknowledge = (
@@ -1389,6 +1431,7 @@ def force_close_shift(
 		reason=reason,
 		acknowledge_unsettled=acknowledge,
 		acknowledged_courier_transactions=acknowledged,
+		close_blockers_override_by=override_by,
 	)
 
 
@@ -1430,6 +1473,7 @@ def get_force_close_preview(pos_opening_entry: str) -> dict[str, Any]:
 		"expected_amount": flt(_get_account_balance(account, opening.company)) if account else 0.0,
 		"account": account,
 		"courier_block": courier_block,
+		"close_blockers": shift_close_gates.safe_close_blockers(opening.pos_profile),
 	}
 
 

@@ -15,11 +15,13 @@ from frappe.query_builder.functions import Count
 
 from jarz_pos.constants import ACCOUNTS, PAYMENT_MODES, QUERY_LIMITS, ROLES, STATUS, WS_EVENTS
 from jarz_pos.services import ofd_pin_gate
+from jarz_pos.services import shift_close_gates as _shift_close_gates
 from jarz_pos.services.delivery_handling import (
 	DN_LOGIC_VERSION,
 	build_ofd_shortage_field_values,
 	ensure_delivery_note_for_invoice,
 	get_ofd_shortage_preview,
+	notify_approved_shortage,
 )
 from jarz_pos.utils.access_control import (
 	ClosedShiftError,
@@ -2523,6 +2525,7 @@ def update_invoice_state(
 	shortage_approved: bool | int = False,
 	shortage_reason: str | None = None,
 	expected_state: str | None = None,
+	shortage_cause: str | None = None,
 ) -> dict[str, Any]:
 	"""Update the custom_sales_invoice_state of a Sales Invoice (legacy field kept for backward compatibility).
 
@@ -2654,6 +2657,7 @@ def update_invoice_state(
 		created_cash_payment_entry: str | None = None
 		created_partner_txn: str | None = None
 		audit_field_values: dict[str, Any] = {}
+		ofd_invoice_preview: dict[str, Any] | None = None
 
 		# ------------------------------------------------------------------
 		# Helper: Ensure CASH Payment Entry for Sales Partner invoices when
@@ -2886,7 +2890,17 @@ def update_invoice_state(
 				fail_resp["ofd_preview"] = preview
 				return fail_resp
 
-			if preview.get("requires_reason") and (not shortage_approved or not shortage_reason):
+			shortage_ok, stored_cause, cause_error = _shift_close_gates.evaluate_shortage_cause(
+				bool(shortage_approved), shortage_cause, shortage_reason
+			)
+			if preview.get("requires_reason") and cause_error:
+				fail_resp = _failure(cause_error)
+				fail_resp["dn_logic_version"] = dn_logic_version
+				fail_resp["ofd_preview"] = preview
+				fail_resp["requires_shortage_reason"] = True
+				return fail_resp
+
+			if preview.get("requires_reason") and not shortage_ok:
 				fail_resp = _failure(
 					"Stock shortage approval reason is required before moving this invoice Out for Delivery."
 				)
@@ -2899,7 +2913,9 @@ def update_invoice_state(
 				(preview.get("invoice_previews") or {}).get(invoice_id),
 				shortage_reason=shortage_reason,
 				shortage_approved=shortage_approved,
+				shortage_cause=stored_cause,
 			)
+			ofd_invoice_preview = (preview.get("invoice_previews") or {}).get(invoice_id)
 
 			try:
 				print(f"Attempting Delivery Note creation for invoice {invoice_id}")
@@ -3032,6 +3048,10 @@ def update_invoice_state(
 		except Exception as commit_ex:
 			frappe.logger().warning(f"Explicit DB commit after state update failed: {commit_ex}")
 			print(f"DB commit FAILED: {commit_ex}")
+
+		# The dispatch is saved: tell the owner side if it went out on an approved shortage.
+		if ofd_invoice_preview:
+			notify_approved_shortage(invoice, ofd_invoice_preview, audit_field_values)
 
 		# ── Trip status sync: recompute trip status when invoice changes ──
 		try:
