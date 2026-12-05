@@ -643,6 +643,8 @@ scheduler_events = {
 		# HISTORICAL backfill is deliberately NOT here — it is a one-off run by
 		# hand via territory_exceptions.backfill_territory_exceptions.
 		"jarz_pos.services.territory_exceptions.run_territory_exception_sweep",
+		# Notification history: keep 90 days, then delete (never raises).
+		"jarz_pos.services.notification_history.purge_old_notifications",
 		# WooCommerce backlog watch: detection-only. Flags Woo-linked Sales
 		# Invoices sitting in a non-terminal ops state well past when they
 		# should have finished, and auto-closes rows whose order has since

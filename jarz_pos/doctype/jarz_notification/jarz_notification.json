@@ -1,0 +1,49 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-05 00:00:00",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "user",
+  "app",
+  "notification_type",
+  "title",
+  "body",
+  "data",
+  "reference_doctype",
+  "reference_name",
+  "notification_key",
+  "is_read",
+  "read_at",
+  "sent_at"
+ ],
+ "fields": [
+  {"fieldname": "user", "fieldtype": "Link", "in_list_view": 1, "label": "User", "options": "User", "search_index": 1, "reqd": 1},
+  {"description": "pos / studio / staff / blank. Web push (VAPID) is recorded as pos.", "fieldname": "app", "fieldtype": "Data", "label": "App"},
+  {"fieldname": "notification_type", "fieldtype": "Data", "in_list_view": 1, "label": "Type", "search_index": 1},
+  {"fieldname": "title", "fieldtype": "Small Text", "in_list_view": 1, "label": "Title"},
+  {"fieldname": "body", "fieldtype": "Text", "label": "Body"},
+  {"fieldname": "data", "fieldtype": "Long Text", "label": "Data (JSON)"},
+  {"fieldname": "reference_doctype", "fieldtype": "Link", "label": "Reference DocType", "options": "DocType"},
+  {"fieldname": "reference_name", "fieldtype": "Dynamic Link", "label": "Reference Name", "options": "reference_doctype"},
+  {"fieldname": "notification_key", "fieldtype": "Data", "label": "Notification Key", "search_index": 1},
+  {"default": "0", "fieldname": "is_read", "fieldtype": "Check", "in_list_view": 1, "label": "Is Read"},
+  {"fieldname": "read_at", "fieldtype": "Datetime", "label": "Read At"},
+  {"fieldname": "sent_at", "fieldtype": "Datetime", "in_list_view": 1, "label": "Sent At", "search_index": 1}
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-05 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "jarz pos",
+ "name": "Jarz Notification",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {"create": 1, "delete": 1, "read": 1, "report": 1, "role": "System Manager", "write": 1}
+ ],
+ "sort_field": "sent_at",
+ "sort_order": "DESC",
+ "track_changes": 0
+}

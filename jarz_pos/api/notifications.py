@@ -1967,6 +1967,26 @@ def _disable_vapid_subscription(endpoint: str) -> None:
 
 
 def _send_vapid_notifications(subscriptions: Sequence[str], data_payload: dict[str, Any]) -> dict[str, Any]:
+	"""Send VAPID web push, then record it in the users' notification history."""
+	result = _send_vapid_notifications_impl(subscriptions, data_payload)
+	_record_notification_history("vapid", subscriptions, data_payload)
+	return result
+
+
+def _record_notification_history(channel: str, targets: Sequence[str], data_payload: dict[str, Any]) -> None:
+	"""History is what was sent to a user, delivered or not. Must never raise."""
+	try:
+		from jarz_pos.services import notification_history
+
+		if channel == "vapid":
+			notification_history.record_vapid_send(targets, data_payload)
+		else:
+			notification_history.record_fcm_send(targets, data_payload)
+	except Exception:
+		pass
+
+
+def _send_vapid_notifications_impl(subscriptions: Sequence[str], data_payload: dict[str, Any]) -> dict[str, Any]:
 	"""Send standard VAPID web push notifications (iOS Safari PWA, Chrome, Firefox, Edge)."""
 	result: dict[str, Any] = {
 		"ok": False,
@@ -2454,6 +2474,17 @@ def _is_android_target(platform: str | None) -> bool:
 
 
 def _send_fcm_notifications(
+	tokens: Sequence[str],
+	data_payload: dict[str, Any],
+	platforms: dict[str, str] | None = None,
+) -> dict[str, Any]:
+	"""Send FCM push, then record it in the users' notification history."""
+	result = _send_fcm_notifications_impl(tokens, data_payload, platforms)
+	_record_notification_history("fcm", tokens, data_payload)
+	return result
+
+
+def _send_fcm_notifications_impl(
 	tokens: Sequence[str],
 	data_payload: dict[str, Any],
 	platforms: dict[str, str] | None = None,
