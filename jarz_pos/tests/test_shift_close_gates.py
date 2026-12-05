@@ -931,9 +931,10 @@ class ReminderPushTests(unittest.TestCase):
 		self.assertEqual(sent["msg_type"], "negative_stock_reminder")
 		self.assertIn("Mango Jar", sent["body"])
 
-	def test_close_reminder_goes_to_managers_line_managers_and_owner_with_counts(self):
+	def test_close_reminder_goes_to_branch_staff_managers_line_managers_and_owner(self):
 		sent = {}
 		with (
+			patch(f"{GATES}.branch_staff", return_value=["cashier@x", "lm@x"]),
 			patch(f"{GATES}.branch_line_managers", return_value=["lm@x", "dup@x"]),
 			patch(f"{GATES}.jarz_managers", return_value=["mgr@x", "dup@x"]),
 			patch(f"{GATES}.owner_recipients", return_value=["owner@x"]),
@@ -942,10 +943,41 @@ class ReminderPushTests(unittest.TestCase):
 			),
 		):
 			gates._send_close_reminder("A", "final", _blocked())
-		self.assertEqual(sent["r"], ["dup@x", "lm@x", "mgr@x", "owner@x"])
+		self.assertEqual(sent["r"], ["cashier@x", "dup@x", "lm@x", "mgr@x", "owner@x"])
 		self.assertEqual(sent["msg_type"], "shift_close_reminder")
 		self.assertIn("2", sent["body"])
+		self.assertIn("Mango Jar (-3)", sent["body"])
 		self.assertEqual(sent["notification_id"], "shift_close_reminder:A:final")
+
+	def test_close_reminder_body_names_items_per_category_with_overflow(self):
+		blockers = {
+			"total": 6,
+			"categories": [
+				{"key": "negative_stock", "count": 0, "items": []},
+				{
+					"key": "online_payments",
+					"count": 5,
+					"items": [gates._item(f"SI-{n}", f"Cust {n}", f"{n}00 EGP") for n in range(1, 6)],
+				},
+				{"key": "drawer_expenses", "count": 1, "items": [gates._item("EXP-1", "", "")]},
+			],
+		}
+		lines = gates.close_reminder_body("Dokki", blockers).split("\n")
+		self.assertEqual(lines[0], "Dokki · 6 بند مفتوح يمنع إغلاق الوردية")
+		self.assertEqual(
+			lines[1], "مدفوعات إلكترونية (5): Cust 1 (100 EGP)، Cust 2 (200 EGP)، Cust 3 (300 EGP) +2"
+		)
+		self.assertEqual(lines[2], "مصروفات الدرج (1): EXP-1")
+		self.assertEqual(len(lines), 3)  # empty categories are left out
+
+	def test_branch_staff_is_enabled_profile_users_without_administrator(self):
+		fake = MagicMock()
+		fake.get_all.side_effect = lambda doctype, **k: (
+			["a@x", "Administrator", "off@x"] if doctype == "POS Profile User" else ["a@x", "Administrator"]
+		)
+		with patch(f"{GATES}.frappe", fake):
+			self.assertEqual(gates.branch_staff("Dokki"), ["a@x"])
+			self.assertEqual(gates.branch_staff(""), [])
 
 
 class RecipientTests(unittest.TestCase):

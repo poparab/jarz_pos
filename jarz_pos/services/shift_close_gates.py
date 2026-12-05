@@ -545,6 +545,18 @@ def branch_line_managers(pos_profile: str) -> list[str]:
 	return sorted({u for u in members or [] if u})
 
 
+def branch_staff(pos_profile: str) -> list[str]:
+	"""Enabled users on *pos_profile*'s POS Profile User list (not Administrator).
+
+	They are the people who clear the open items, so the closing countdown must
+	reach them, not only the managers above them.
+	"""
+	if not pos_profile:
+		return []
+	members = frappe.get_all("POS Profile User", filters={"parent": pos_profile}, pluck="user")
+	return [u for u in _enabled_only(list(members or [])) if u != ROLES.ADMINISTRATOR]
+
+
 def jarz_managers() -> list[str]:
 	return _role_holders([ROLES.JARZ_MANAGER])
 
@@ -578,10 +590,13 @@ def resolve_recipients(
 	line_managers: bool = False,
 	managers: bool = False,
 	owner: bool = False,
+	staff: bool = False,
 	exclude: str | None = None,
 ) -> list[str]:
 	"""Union of the requested groups, de-duplicated, minus the acting user."""
 	users: set[str] = set()
+	if staff:
+		users.update(branch_staff(pos_profile))
 	if line_managers:
 		users.update(branch_line_managers(pos_profile))
 	if managers:
@@ -865,17 +880,43 @@ def _send_negative_stock_reminder(profile: str, items: list[dict[str, Any]]) -> 
 def _send_close_reminder(profile: str, stage: str, blockers: dict[str, Any]) -> None:
 	from jarz_pos.api.notifications import SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE, send_push_to_users
 
-	recipients = resolve_recipients(profile, line_managers=True, managers=True, owner=True)
+	# The branch team clears the items; managers, line managers and the owner follow up.
+	recipients = resolve_recipients(profile, staff=True, line_managers=True, managers=True, owner=True)
 	final = stage == "final"
 	send_push_to_users(
 		recipients,
 		msg_type=SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE,
-		title="آخر تنبيه قبل إغلاق الفرع" if final else "تنبيه: اقترب موعد إغلاق الفرع",
-		body=f"{profile} · {blockers.get('total')} بند مفتوح · {_counts_text(blockers, arabic=True)}",
+		title="آخر تنبيه: نصف ساعة على إغلاق الفرع"
+		if final
+		else "تنبيه: ساعتان على إغلاق الفرع — صفّوا البنود المفتوحة",
+		body=close_reminder_body(profile, blockers),
 		notification_id=f"shift_close_reminder:{profile}:{stage}",
 		context="shift_close_reminder",
 		extra={"pos_profile": profile, "stage": stage},
 	)
+
+
+REMINDER_ITEMS_PER_CATEGORY = 3
+
+
+def close_reminder_body(profile: str, blockers: dict[str, Any]) -> str:
+	"""One header line, then one line per blocking category naming its first items."""
+	lines = [f"{profile} · {blockers.get('total')} بند مفتوح يمنع إغلاق الوردية"]
+	for cat in blockers.get("categories") or []:
+		count = int(cat.get("count") or 0)
+		if count <= 0:
+			continue
+		label = CATEGORY_LABELS.get(cat.get("key"), (cat.get("key"), cat.get("key")))[1]
+		shown = []
+		for item in (cat.get("items") or [])[:REMINDER_ITEMS_PER_CATEGORY]:
+			text = str(item.get("label") or item.get("ref") or "").strip()
+			detail = str(item.get("detail") or "").strip()
+			if text:
+				shown.append(f"{text} ({detail})" if detail else text)
+		more = count - len(shown)
+		tail = f" +{more}" if shown and more > 0 else ""
+		lines.append(f"{label} ({count}): {'، '.join(shown)}{tail}" if shown else f"{label}: {count}")
+	return "\n".join(lines)
 
 
 def run_reminders(now: datetime | None = None) -> dict[str, int]:
