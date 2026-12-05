@@ -282,6 +282,12 @@ jobs:
             # onto the replacement. Also pins that every OTHER caller -- the
             # before_cancel guard included -- still refuses.
             test_amendment_shipping_request
+            # A flavour swap right before Out for Delivery: a not-yet-dispatched
+            # Delivery Trip and the Unsettled fee row of a paid-online partner
+            # order are carried onto the replacement (exactly one row, no second
+            # partner Payment Entry). A trip that left, a settled row, a Courier
+            # Transaction and the before_cancel guard still refuse.
+            test_amendment_trip_partner
             # Pricing survival across an amendment (Woo 19041 /
             # ACC-SINV-2026-18933). Six manager-approved free cakes came back at
             # the 160 EGP list price: no caller carried `custom_rate_override`,

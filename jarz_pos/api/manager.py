@@ -1318,19 +1318,245 @@ def _get_active_delivery_trip_name(inv: Any) -> str | None:
 	return None
 
 
+def _is_predispatch_delivery_trip(trip_name: str) -> bool:
+	"""True while the trip is still ``Created``, i.e. no courier has left with it."""
+	try:
+		status = str(frappe.db.get_value("Delivery Trip", trip_name, "status") or "").strip()
+	except Exception:
+		return False
+	return status == "Created"
+
+
+def _detach_delivery_trip(invoice_name: str, source_invoice: Any) -> dict[str, Any] | None:
+	"""Take the source invoice off its not-yet-dispatched Delivery Trip.
+
+	``before_cancel`` (``block_cancel_if_dispatched``) refuses an invoice that is
+	linked to an active trip, and it reads BOTH links: ``custom_delivery_trip`` on
+	the invoice and the ``Delivery Trip Invoice`` child row. So both go, and the
+	in-memory document is cleared too: ``cancel()`` writes the loaded values back.
+
+	Returns what :func:`_attach_delivery_trip` needs, or ``None`` when the invoice
+	is on no active trip. A trip that is no longer ``Created`` raises: that is a
+	dispatched order, and the amendment must not touch it. Runs inside the
+	amendment's savepoint, so any later failure restores the links.
+	"""
+	trip_name = _get_active_delivery_trip_name(source_invoice)
+	if not trip_name:
+		return None
+	if not _is_predispatch_delivery_trip(trip_name):
+		frappe.throw(
+			_("Delivery trip {0} has already left, so {1} can no longer be amended.").format(
+				trip_name, invoice_name
+			)
+		)
+
+	rows = (
+		frappe.get_all(
+			"Delivery Trip Invoice",
+			filters={"parent": trip_name, "invoice": invoice_name},
+			fields=["name", "idx", "shipping_expense"],
+			limit_page_length=0,
+		)
+		or []
+	)
+	if rows:
+		frappe.db.delete("Delivery Trip Invoice", {"name": ["in", [row.get("name") for row in rows]]})
+	frappe.db.set_value("Sales Invoice", invoice_name, "custom_delivery_trip", None, update_modified=False)
+	source_invoice.custom_delivery_trip = None
+
+	def _field(name: str) -> Any:
+		return source_invoice.get(name) or frappe.db.get_value("Sales Invoice", invoice_name, name)
+
+	first = rows[0] if rows else {}
+	return {
+		"trip": trip_name,
+		"idx": int(first.get("idx") or 0) or None,
+		"shipping_expense": flt(first.get("shipping_expense")),
+		"courier_party_type": _field("custom_courier_party_type"),
+		"courier_party": _field("custom_courier_party"),
+		"delivery_partner": _field("custom_delivery_partner"),
+	}
+
+
+def _attach_delivery_trip(
+	*,
+	replacement_invoice_name: str,
+	trip_carry: dict[str, Any],
+	logger: Any,
+) -> dict[str, Any]:
+	"""Put the replacement on the trip the source was taken off.
+
+	Not best-effort: the order would otherwise vanish from the courier's run. The
+	trip is re-read and must still be ``Created``; if it left in the meantime this
+	raises and the savepoint restores the source on the trip. Totals are recomputed
+	by the trip's own ``validate``. Courier fields are stamped on the replacement
+	through the same helper ``create_delivery_trip`` uses.
+	"""
+	from jarz_pos.services.delivery_handling import update_submitted_sales_invoice_fields
+
+	trip_name = trip_carry["trip"]
+	trip = frappe.get_doc("Delivery Trip", trip_name)
+	if str(trip.get("status") or "").strip() != "Created":
+		frappe.throw(
+			_("Delivery trip {0} left while the order was being edited, so nothing was changed.").format(
+				trip_name
+			)
+		)
+
+	replacement = frappe.get_doc("Sales Invoice", replacement_invoice_name)
+	shipping_expense = flt(replacement.get("custom_shipping_expense")) or flt(trip_carry.get("shipping_expense"))
+	trip.append(
+		"invoices",
+		{
+			"invoice": replacement_invoice_name,
+			"customer_name": replacement.get("customer_name"),
+			"territory": replacement.get("territory") or "",
+			"sub_territory": replacement.get("custom_sub_territory") or "",
+			"grand_total": flt(replacement.get("grand_total")),
+			"shipping_expense": shipping_expense,
+			"invoice_status": replacement.get("custom_sales_invoice_state")
+			or replacement.get("sales_invoice_state")
+			or "In Progress",
+		},
+	)
+	# Keep the replacement where the source stood in the run.
+	idx = trip_carry.get("idx")
+	rows = list(trip.get("invoices") or [])
+	if idx and 0 < int(idx) < len(rows):
+		moved = rows.pop()
+		rows.insert(int(idx) - 1, moved)
+		for position, row in enumerate(rows, start=1):
+			row.idx = position
+		trip.set("invoices", rows)
+	trip.flags.ignore_permissions = True
+	trip.save()
+
+	update_submitted_sales_invoice_fields(
+		replacement,
+		{
+			"custom_delivery_trip": trip_name,
+			"custom_courier_party_type": trip_carry.get("courier_party_type"),
+			"custom_courier_party": trip_carry.get("courier_party"),
+			"custom_delivery_partner": trip_carry.get("delivery_partner") or None,
+		},
+	)
+	return {"trip": trip_name}
+
+
+def _detach_unsettled_partner_transactions(invoice_name: str) -> list[dict[str, Any]]:
+	"""Unlink the source's pending sales-partner fee rows so the cancel keeps them.
+
+	``release_unsettled_partner_transactions`` (``on_cancel``) deletes every
+	Unsettled row that still references the cancelled invoice. Clearing the
+	reference first keeps the row, and :func:`_attach_unsettled_partner_transactions`
+	re-points it. Only Unsettled rows: a settled one has a fee journal behind it and
+	is a hard blocker. Inside the amendment's savepoint, like the trip detach.
+	"""
+	rows = (
+		frappe.get_all(
+			"Sales Partner Transactions",
+			filters={"reference_invoice": invoice_name, "status": "Unsettled"},
+			fields=["name", "sales_partner", "payment_mode"],
+			order_by="creation asc",
+			limit_page_length=0,
+		)
+		or []
+	)
+	for row in rows:
+		frappe.db.set_value(
+			"Sales Partner Transactions", row.get("name"), "reference_invoice", None, update_modified=False
+		)
+	return list(rows)
+
+
+def _attach_unsettled_partner_transactions(
+	*,
+	source_invoice_name: str,
+	replacement_invoice_name: str,
+	partner_rows: list[dict[str, Any]],
+	logger: Any,
+) -> dict[str, Any]:
+	"""Leave exactly ONE Unsettled partner row on the replacement, priced for it.
+
+	The replacement is created WITHOUT ``payment_type`` when a row is carried (see
+	the job), so invoice creation books no partner Payment Entry and no row of its
+	own; the Payment Entry comes from the amendment's payment re-book. The carried
+	row keeps its identity, date and mode, and gets the replacement's amount, fees
+	(the same helper the original used) and idempotency token. Any other row
+	already pointing at the replacement is deleted, so a double can never survive.
+	"""
+	if not partner_rows:
+		return {"partner_transactions": []}
+
+	from jarz_pos.services.delivery_handling import _compute_sales_partner_fees
+
+	replacement = frappe.get_doc("Sales Invoice", replacement_invoice_name)
+	sales_partner = replacement.get("sales_partner")
+	keep = partner_rows[0]
+	keep_name = str(keep.get("name"))
+
+	for row in partner_rows[1:]:
+		frappe.delete_doc("Sales Partner Transactions", row.get("name"), ignore_permissions=True, force=True)
+	stray = (
+		frappe.get_all(
+			"Sales Partner Transactions",
+			filters={"reference_invoice": replacement_invoice_name, "name": ["!=", keep_name]},
+			pluck="name",
+		)
+		or []
+	)
+	for name in stray:
+		frappe.delete_doc("Sales Partner Transactions", name, ignore_permissions=True, force=True)
+
+	if not sales_partner:
+		# The edit removed the partner: nothing to charge a commission on.
+		frappe.delete_doc("Sales Partner Transactions", keep_name, ignore_permissions=True, force=True)
+		return {"partner_transactions": []}
+
+	is_online = str(keep.get("payment_mode") or "").strip().lower() == "online"
+	fees = _compute_sales_partner_fees(replacement, sales_partner, online=is_online)
+	frappe.db.set_value(
+		"Sales Partner Transactions",
+		keep_name,
+		{
+			"reference_invoice": replacement_invoice_name,
+			"sales_partner": sales_partner,
+			"amount": flt(replacement.get("grand_total")),
+			"partner_fees": fees.get("total_fees"),
+			"base_fee": fees.get("base_fees"),
+			"vat_amount": fees.get("vat"),
+			"idempotency_token": f"{replacement_invoice_name}::sales_partner_paid",
+			"pos_profile": replacement.get("pos_profile"),
+			"notes": (
+				f"Carried from {source_invoice_name} by amendment | "
+				f"fees: base={fees.get('base_fees')} vat={fees.get('vat')} total={fees.get('total_fees')} | "
+				f"rates: commission={fees.get('commission_rate')}% online={fees.get('online_rate')}%"
+			),
+		},
+	)
+	return {"partner_transactions": [keep_name], "fees": fees}
+
+
 def get_invoice_hard_mutation_blocker(
 	inv: Any,
 	*,
 	ignore_unsettled_partner_transactions: bool = False,
 	ignore_custom_shipping_requests: bool = False,
+	ignore_active_delivery_trip: bool = False,
 ) -> dict[str, Any] | None:
 	"""Return the first downstream artifact that blocks cancel/amend mutations.
 
 	``ignore_unsettled_partner_transactions`` is what cancellation passes: a
 	paid-online sales-partner order carries a partner transaction from the moment
 	it is created, and until the fee is settled that row is a pending charge with
-	no ledger behind it. Amendment keeps the strict reading because it would
-	leave the row pointing at a cancelled invoice.
+	no ledger behind it. Amendment passes it too: the job re-points the row at the
+	replacement (see :func:`_detach_unsettled_partner_transactions`). A SETTLED row
+	has a fee journal behind it and keeps blocking both.
+
+	``ignore_active_delivery_trip`` is amendment-only as well. A trip that is still
+	``Created`` (nobody has left the branch) is only a grouping: it has no ledger,
+	and the job moves the invoice's row onto the replacement (see
+	:func:`_detach_delivery_trip`). A trip that is Out for Delivery still blocks.
 
 	``ignore_custom_shipping_requests`` is what amendment passes, and only
 	amendment: the job moves every active request onto the replacement (see
@@ -1353,6 +1579,8 @@ def get_invoice_hard_mutation_blocker(
 		}
 
 	active_trip = _get_active_delivery_trip_name(inv)
+	if active_trip and ignore_active_delivery_trip and _is_predispatch_delivery_trip(active_trip):
+		active_trip = None
 	if active_trip:
 		return {
 			"mutation_block_code": "delivery_trip_exists",
@@ -1444,7 +1672,17 @@ def get_invoice_amendment_eligibility(inv: Any) -> dict[str, Any]:
 	# A custom shipping request is carried onto the replacement by the job, not a
 	# reason to refuse: an approved courier cost (order 17575: 65 -> 160 for a
 	# 31 kg order) made a Received, unpaid order permanently uneditable.
-	mutation_blocker = get_invoice_hard_mutation_blocker(inv, ignore_custom_shipping_requests=True)
+	# An unsettled sales-partner row and a not-yet-dispatched delivery trip are
+	# carried onto the replacement the same way (owner request, 2026-12-05: swap a
+	# flavour right before Out for Delivery). Settled partner rows, Courier
+	# Transactions, Delivery Notes, settlement journals and a trip that has left
+	# still refuse.
+	mutation_blocker = get_invoice_hard_mutation_blocker(
+		inv,
+		ignore_custom_shipping_requests=True,
+		ignore_unsettled_partner_transactions=True,
+		ignore_active_delivery_trip=True,
+	)
 	if mutation_blocker:
 		return _blocked(
 			mutation_blocker.get("mutation_block_code") or "mutation_blocked",
@@ -3242,6 +3480,22 @@ def _run_invoice_amendment_job(
 		}
 		carried_shipping_requests = _detach_custom_shipping_requests(invoice_id)
 
+		# Same shape for a not-yet-dispatched Delivery Trip and for the pending fee
+		# row of a paid-online sales-partner order: unlink before the cancel (the
+		# before_cancel guard and the on_cancel row-release would otherwise refuse /
+		# delete them), re-attach to the replacement below. A trip that has already
+		# left raises here, which rolls everything back.
+		source_state_label = str(source_invoice.get("custom_sales_invoice_state") or "").strip()
+		carried_trip = _detach_delivery_trip(invoice_id, source_invoice)
+		carried_partner_rows: list[dict[str, Any]] = []
+		if any(str(row.get("payment_type") or "Receive") == "Receive" for row in source_payment_rows):
+			carried_partner_rows = _detach_unsettled_partner_transactions(invoice_id)
+		# With a partner row carried, the replacement is created WITHOUT payment_type.
+		# "online" would make creation book a second partner Payment Entry AND a
+		# second fee row, doubling the commission; the payment is re-booked from the
+		# source's own entry (same partner receivable) and the row is re-pointed.
+		replacement_payment_type = None if carried_partner_rows else payment_type
+
 		source_invoice.flags.ignore_permissions = True
 		source_invoice.flags.ignore_woo_outbound = True
 		source_invoice.cancel()
@@ -3268,7 +3522,7 @@ def _run_invoice_amendment_job(
 					effective_required_delivery_datetime,
 					effective_shipping_address_name,
 					effective_sales_partner,
-					payment_type,
+					replacement_payment_type,
 					effective_pickup,
 					effective_payment_method,
 					# 11th positional parameter of create_pos_invoice. Passed by keyword so
@@ -3412,6 +3666,53 @@ def _run_invoice_amendment_job(
 				logger.warning(
 					{
 						"event": "invoice_amendment_shipping_audit_comment_failed",
+						"replacement_invoice": replacement_invoice_name,
+						"error": str(comment_error),
+					}
+				)
+
+		if carried_partner_rows:
+			_attach_unsettled_partner_transactions(
+				source_invoice_name=invoice_id,
+				replacement_invoice_name=replacement_invoice_name,
+				partner_rows=carried_partner_rows,
+				logger=logger,
+			)
+			# Creation puts every partner order at "In Progress"; give the replacement
+			# back the prep state the cashier had left the source in.
+			created_state = str(
+				frappe.db.get_value("Sales Invoice", replacement_invoice_name, "custom_sales_invoice_state")
+				or ""
+			).strip()
+			if (
+				source_state_label
+				and created_state.lower() != source_state_label.lower()
+				and _normalize_prep_state(source_state_label) in _ALLOWED_AMENDMENT_STATES
+			):
+				from jarz_pos.services.delivery_handling import update_submitted_sales_invoice_fields
+
+				update_submitted_sales_invoice_fields(
+					frappe.get_doc("Sales Invoice", replacement_invoice_name),
+					{"custom_sales_invoice_state": source_state_label},
+				)
+
+		if carried_trip:
+			# After the shipping override and the payment are on the replacement, so
+			# the trip row copies the final grand_total / shipping expense.
+			_attach_delivery_trip(
+				replacement_invoice_name=replacement_invoice_name,
+				trip_carry=carried_trip,
+				logger=logger,
+			)
+			try:
+				_add_invoice_audit_comment(
+					replacement_invoice_name,
+					f"Delivery trip {carried_trip['trip']} carried over from {invoice_id}.",
+				)
+			except Exception as comment_error:
+				logger.warning(
+					{
+						"event": "invoice_amendment_trip_audit_comment_failed",
 						"replacement_invoice": replacement_invoice_name,
 						"error": str(comment_error),
 					}
