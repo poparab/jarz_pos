@@ -1799,6 +1799,73 @@ def _load_settlements(month_key: str, company: str | None) -> dict[str, float]:
 	return settled
 
 
+def _settlement_gl_by_account(
+	accounts: Sequence[str],
+	month_start: Any,
+	month_end: Any,
+	company: str | None,
+) -> dict[str, float]:
+	"""Salary GL POSTED this month by tagged settlement Journal Entries, by account.
+
+	Posting scope, like ``salary_linked_by_account``: whatever salary month a
+	settlement discharges, its GL landed in this month's ledger, so it is part of
+	what this month's GL total contains — and it is NOT unexplained money. The
+	tag names the employee and the period, which is more than an app salary
+	payment's own Journal Entry says about itself.
+
+	Leaving these out of the subtrahend is what made December 2026 refuse
+	November salaries: October was settled (advances, staff orders, overtime)
+	by Journal Entries dated 1–16 November, 39,519 of them, and the payroll
+	guard read all of it as a Desk payroll entry for November.
+
+	Fails open to ``{}``: the screen then behaves exactly as it did before this
+	existed (over-reports unexplained money), never under-reports it.
+	"""
+	if not accounts:
+		return {}
+	params: dict[str, Any] = {
+		"accounts": tuple(accounts),
+		"start": month_start,
+		"end": month_end,
+		"like": f"%[JARZ-JE:{SETTLEMENT_JE_TAG}:%",
+	}
+	company_clause = ""
+	if company:
+		company_clause = "and gle.company = %(company)s"
+		params["company"] = company
+	try:
+		rows = (
+			frappe.db.sql(
+				f"""
+				select gle.account, gle.debit, gle.credit, je.user_remark
+				from `tabGL Entry` gle
+				join `tabJournal Entry` je on je.name = gle.voucher_no
+				where gle.voucher_type = 'Journal Entry'
+					and gle.is_cancelled = 0
+					and gle.account in %(accounts)s
+					and gle.posting_date between %(start)s and %(end)s
+					and je.docstatus = 1
+					and je.user_remark like %(like)s
+					{company_clause}
+				""",
+				params,
+				as_dict=True,
+			)
+			or []
+		)
+		settled: dict[str, float] = {}
+		for row in rows:
+			# Same rule as `_load_settlements`: the LIKE prefilters, the regex decides.
+			if not _SETTLEMENT_TAG_RE.search(str(row.get("user_remark") or "")):
+				continue
+			account = row.get("account")
+			settled[account] = flt(settled.get(account)) + flt(row.get("debit")) - flt(row.get("credit"))
+		return settled
+	except Exception:
+		_log("monthly_expenses: settlement GL lookup")
+		return {}
+
+
 def _off_payroll_stubs(
 	employees: Sequence[str],
 	penalties_by_employee: dict[str, Any] | None = None,
@@ -2200,9 +2267,17 @@ def _compute_month(month: str | None, company: str | None, carry_check: bool = T
 		month_start=month_start,
 	)
 
+	# What explains this month's salary GL: app salary payments posted this month
+	# AND tagged settlement Journal Entries posted this month. Both name their
+	# employee; only money that names nobody is "unattributed".
+	salary_explained = dict(index["salary_linked_by_account"])
+	for account, amount in _settlement_gl_by_account(
+		payroll_gl_accounts, month_start, month_end, company
+	).items():
+		salary_explained[account] = flt(salary_explained.get(account)) + flt(amount)
 	payroll_unlinked = _unlinked_by_account(
 		{a: gl_by_account.get(a, 0.0) for a in payroll_gl_accounts},
-		index["salary_linked_by_account"],
+		salary_explained,
 	)
 	payroll_due = sum(flt(r["due_amount"]) for r in payroll_rows)
 	payroll_paid = sum(flt(r["paid_amount"]) for r in payroll_rows)

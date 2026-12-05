@@ -1598,6 +1598,54 @@ class TestAvailableMonths(unittest.TestCase):
 		self.assertEqual(months, ["2026-11", "2026-12"])
 
 
+# ── _settlement_gl_by_account ─────────────────────────────────────────────
+
+
+class TestSettlementGlByAccount(unittest.TestCase):
+	SALARY = "Salary - J"
+
+	def _run(self, rows=None, raises=False, accounts=("Salary - J",)):
+		from jarz_pos.api import monthly_expenses
+
+		fake = MagicMock()
+		if raises:
+			fake.db.sql.side_effect = RuntimeError("db down")
+		else:
+			fake.db.sql.return_value = list(rows or [])
+		with patch.object(monthly_expenses, "frappe", fake), patch.object(monthly_expenses, "_log"):
+			result = monthly_expenses._settlement_gl_by_account(
+				list(accounts), date(2026, 11, 1), date(2026, 11, 30), "JARZ"
+			)
+		return result, fake
+
+	def test_sums_tagged_settlement_gl_per_account(self):
+		rows = [
+			{"account": self.SALARY, "debit": 11000.0, "credit": 0.0,
+			 "user_remark": "[JARZ-JE:SALARY_SETTLEMENT:HR-EMP-000001:2026-10] October as advances"},
+			{"account": self.SALARY, "debit": 530.0, "credit": 0.0,
+			 "user_remark": "[JARZ-JE:SALARY_SETTLEMENT:HR-EMP-000014:2026-10] end of October"},
+		]
+		result, _fake = self._run(rows)
+		self.assertEqual(result, {self.SALARY: 11530.0})
+
+	def test_a_remark_that_only_resembles_the_tag_is_not_counted(self):
+		rows = [
+			{"account": self.SALARY, "debit": 1910.0, "credit": 0.0,
+			 "user_remark": "Courier left; [JARZ-JE:SALARY_SETTLEMENT:broken tag"},
+		]
+		result, _fake = self._run(rows)
+		self.assertEqual(result, {})
+
+	def test_a_failed_query_explains_nothing(self):
+		result, _fake = self._run(raises=True)
+		self.assertEqual(result, {})
+
+	def test_no_accounts_issues_no_query(self):
+		result, fake = self._run(accounts=())
+		self.assertEqual(result, {})
+		fake.db.sql.assert_not_called()
+
+
 # ── _compute_month: which bucket reaches which builder ────────────────────
 
 
@@ -1622,10 +1670,12 @@ class TestComputeMonthWiring(unittest.TestCase):
 		month_end=date(2026, 8, 31),
 		registry=None,
 		payroll_raises=False,
+		settled_gl=None,
 	):
 		from jarz_pos.api import monthly_expenses
 
 		gl = {RENT_DOKKI: 0.0, self.SALARY: 0.0} if gl is None else gl
+		settled_gl = {} if settled_gl is None else settled_gl
 		registry = [_item("REC-1")] if registry is None else registry
 
 		payroll_raw = {
@@ -1666,6 +1716,7 @@ class TestComputeMonthWiring(unittest.TestCase):
 				"_gl_posted_by_account",
 				return_value={a: {"amount": v} for a, v in gl.items()},
 			),
+			patch.object(monthly_expenses, "_settlement_gl_by_account", return_value=dict(settled_gl)),
 			patch.object(monthly_expenses, "_account_label_map", return_value={}),
 			patch.object(monthly_expenses, "_load_payroll", side_effect=_payroll),
 			patch.object(monthly_expenses, "_submitted_salary_slips", return_value={}),
@@ -1713,6 +1764,35 @@ class TestComputeMonthWiring(unittest.TestCase):
 		self.assertEqual(payroll["paid"], 0.0)
 		for row in payroll["rows"]:
 			self.assertEqual(row["paid_amount"], 0.0)
+
+	def test_last_months_settlement_jes_posted_this_month_are_not_unattributed(self):
+		# November 2026: October was settled by tagged JEs dated in November
+		# (39,519) next to one untagged Desk entry (1,910). Only the untagged
+		# entry is money nothing explains.
+		context = self._compute(
+			gl={RENT_DOKKI: 0.0, self.SALARY: 41429.0},
+			settled_gl={self.SALARY: 39519.0},
+		)
+		payroll = context["payroll"]
+		self.assertEqual(payroll["unattributed_gl"], 1910.0)
+		# Explaining GL never credits anyone this month's pay.
+		self.assertEqual(payroll["paid"], 0.0)
+
+	def test_settlement_gl_and_salary_payments_both_explain_salary_gl(self):
+		salary_payment = _request(
+			name="JER-SAL",
+			expense_kind="Salary",
+			recurring_expense=None,
+			employee="HR-EMP-00001",
+			reason_account=self.SALARY,
+			amount=6750.0,
+		)
+		context = self._compute(
+			requests=[salary_payment],
+			gl={RENT_DOKKI: 0.0, self.SALARY: 6750.0 + 3000.0},
+			settled_gl={self.SALARY: 3000.0},
+		)
+		self.assertEqual(context["payroll"]["unattributed_gl"], 0.0)
 
 	def test_registry_gl_is_not_offered_to_the_payroll_reconciliation(self):
 		# Rent GL must not show up as unattributed salary.
