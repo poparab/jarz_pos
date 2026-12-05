@@ -1787,7 +1787,7 @@ class ReleaseTwoSchemaTest(unittest.TestCase):
 				spec["type"] == "array" and spec["items"]["type"] == "string"
 			)
 			self.assertTrue(ok, key)
-		self.assertLessEqual(len(header), 45)
+		self.assertLessEqual(len(header), 46)
 
 	def test_every_new_kind_is_in_the_enum_and_the_db_select(self):
 		import json
@@ -3062,7 +3062,7 @@ class V3SchemaTest(unittest.TestCase):
 		header = a.ASSISTANT_SCHEMA["properties"]["actions"]["items"]["properties"]["header"]["properties"]
 		self.assertEqual(header["ask_back"], {"type": "string"})
 		self.assertEqual(header["repeat_weekly"], {"type": "boolean"})
-		self.assertLessEqual(len(header), 45)
+		self.assertLessEqual(len(header), 46)
 		self.assertNotIn("anyOf", str(a.ASSISTANT_SCHEMA))
 
 	def test_kinds_are_in_enum_db_and_the_request_has_undone_by(self):

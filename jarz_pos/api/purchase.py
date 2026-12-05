@@ -687,6 +687,8 @@ def create_purchase_invoice(
 	taxes_template: str | None = None,
 	remarks: str | None = None,
 	idempotency_key: str | None = None,
+	discount_amount: float | None = None,
+	expected_total: float | None = None,
 ) -> dict[str, Any]:
 	"""Create and submit a Purchase Invoice with ``update_stock=1``.
 
@@ -712,6 +714,18 @@ def create_purchase_invoice(
 	``is_paid`` pays the invoice directly on the document (no separate Payment
 	Entry).  ``idempotency_key`` makes a retry safe: the same key returns the
 	invoice created the first time instead of buying the goods twice.
+
+	Both of these are optional and additive (old clients omit them):
+
+	``discount_amount`` is an invoice-level discount taken off the **Net Total**,
+	before tax (``apply_discount_on = "Net Total"``), so VAT is charged on the
+	discounted amount and ``paid_amount`` of an ``is_paid`` invoice follows the
+	discounted total. It must be ``0 <= discount < net total``.
+
+	``expected_total`` is the total printed on the supplier's bill. When the
+	calculated invoice total differs by more than ``max(1, 1%)`` the purchase is
+	refused before submit (the draft is removed, so the idempotency key is not
+	burned and a corrected retry with the same key is accepted).
 	"""
 	_ensure_manager_access()
 	if not supplier:
@@ -719,6 +733,11 @@ def create_purchase_invoice(
 	items = _coerce_rows(items)
 	if not items:
 		frappe.throw(_("At least one item is required"))
+	discount = float(discount_amount or 0)
+	if discount < 0:
+		frappe.throw(_("The discount cannot be negative"))
+	expected = float(expected_total or 0)
+	net_total = 0.0
 
 	# Idempotency: a double-tap on a slow connection used to create two
 	# invoices, double stock and double cash out. The key is stored on the
@@ -856,6 +875,19 @@ def create_purchase_invoice(
 			line["material_request_item"] = mr_item
 
 		pi.append("items", line)
+		net_total += qty * float(rate)
+
+	if discount:
+		if discount >= net_total:
+			frappe.throw(
+				_("The discount {0} must be less than the items total {1}").format(
+					f"{discount:g}", f"{net_total:g}"
+				)
+			)
+		# On Net Total (before tax): ERPNext spreads it over the lines, so the
+		# VAT below is charged on the discounted amount, as on the supplier's bill.
+		pi.apply_discount_on = "Net Total"
+		pi.discount_amount = discount
 
 	# Must run before the shipping row below: VAT is charged On Net Total, so
 	# it is computed from the item lines and not from the freight charge.
@@ -947,6 +979,23 @@ def create_purchase_invoice(
 		# from outstanding_amount during validate.
 
 	pi.insert(ignore_permissions=False)
+
+	if expected > 0:
+		computed = float(pi.get("rounded_total") or pi.get("grand_total") or 0)
+		if abs(computed - expected) > max(1.0, 0.01 * expected):
+			# Nothing may stay behind: a leftover draft carrying the idempotency
+			# key would make the corrected retry "deduplicate" onto it.
+			try:
+				frappe.delete_doc("Purchase Invoice", pi.name, force=1, ignore_permissions=True)
+			except Exception:
+				frappe.log_error(title="purchase: could not drop refused draft", message=str(pi.name))
+			frappe.throw(
+				_(
+					"The invoice total {0} does not match the bill total {1}. "
+					"Check the discount, the tax and the line prices."
+				).format(f"{computed:g}", f"{expected:g}")
+			)
+
 	pi.submit()
 
 	# Close the loop for whoever asked for these goods. Runs after submit so the
