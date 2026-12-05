@@ -842,7 +842,7 @@ def _material_locations(item_codes: list[str], selected: str | None, scoped_qty,
 				if p.get("warehouse") and p["warehouse"] not in branches:
 					branches[p["warehouse"]] = p["name"]
 		except Exception:
-			pass
+			_log_degraded_read("JARZ Reports - materials branch names read failed", frappe.get_traceback())
 		if selected and selected not in by_wh:
 			by_wh[selected] = {"warehouse": selected, "item_count": 0, "stock_value": 0.0}
 		rows = sorted(by_wh.values(), key=lambda e: (-e["stock_value"], e["warehouse"]))
@@ -851,6 +851,7 @@ def _material_locations(item_codes: list[str], selected: str | None, scoped_qty,
 			e["branch"] = branches.get(e["warehouse"])
 		return rows
 	except Exception:
+		_log_degraded_read("JARZ Reports - materials locations read failed", frappe.get_traceback())
 		if selected:
 			return [{"warehouse": selected, "branch": None, "item_count": 0, "stock_value": 0.0}]
 		return []
@@ -1005,6 +1006,12 @@ def get_materials_report(
 				)
 			}
 		except Exception:
+			# Logged, because an empty set silently hides every empty item
+			# this store is home to and "out of stock" would look clean.
+			_log_degraded_read(
+				"JARZ Reports - materials item defaults read failed",
+				f"warehouse={warehouse}: {frappe.get_traceback()}",
+			)
 			home_here = set()
 
 	raw_materials = []
@@ -1025,8 +1032,11 @@ def get_materials_report(
 		total = sum(wh_qty.values())
 		wh_value = item_value_map.get(code, {})
 		stock_value = round(sum(wh_value.values()), 2)
-		rate = None if usage_failed else round(used / _USAGE_DAYS, 3)
-		days_left = days_of_cover(on_hand=total, rate=rate) if rate else None
+		# Days left from the unrounded rate: a slow item (0.02 kg a month)
+		# would otherwise lose a third of its cover to the rounding.
+		raw_rate = None if usage_failed else used / _USAGE_DAYS
+		rate = None if raw_rate is None else round(raw_rate, 3)
+		days_left = days_of_cover(on_hand=total, rate=raw_rate) if raw_rate else None
 		if total <= 0:
 			status = "out"
 		elif days_left is not None and days_left < _USAGE_LOW_DAYS:
