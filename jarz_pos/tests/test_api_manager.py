@@ -1592,6 +1592,11 @@ class TestEmployeeOrderAmendmentPayment(unittest.TestCase):
 				if allocations is not None:
 					return list(allocations)
 				return [{"parent": row.get("name"), "allocated_amount": 150.0} for row in (pe_rows or [])]
+			# An employee order is on no delivery trip and carries no partner fee
+			# row; answering those lookups with Payment Entry rows would hand the
+			# amendment job's trip/partner carry a fake trip and a fake fee row.
+			if doctype in {"Delivery Trip Invoice", "Sales Partner Transactions"}:
+				return []
 			return list(pe_rows or [])
 
 		mf.get_all.side_effect = _get_all
