@@ -14,7 +14,7 @@ import frappe
 from frappe import _
 
 from jarz_pos.constants import QUERY_LIMITS, ROLES, STATUS, WS_EVENTS
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import normalize_woo_order_id, resolve_woo_order_id
 
 # Firebase Admin SDK for modern FCM V1 API
 try:
@@ -1680,7 +1680,7 @@ def _build_invoice_alert_payload(doc: Any) -> dict[str, Any]:
 	payload: dict[str, Any] = {
 		"invoice_id": invoice_id,
 		"name": invoice_id,
-		"woo_order_id": normalize_woo_order_id(getattr(doc, "woo_order_id", None)),
+		"woo_order_id": resolve_woo_order_id(invoice_id, getattr(doc, "woo_order_id", None)),
 		"customer_name": customer,
 		"grand_total": float(getattr(doc, "grand_total", 0) or 0),
 		"net_total": float(getattr(doc, "net_total", 0) or 0),

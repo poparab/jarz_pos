@@ -27,7 +27,7 @@ from frappe import _
 
 from jarz_pos.constants import ROLES
 from jarz_pos.tasks import get_unconfirmed_online_payment_alert_hours
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import get_woo_order_ids, normalize_woo_order_id
 
 
 def _ensure_escalation_access() -> None:
@@ -158,12 +158,16 @@ def list_unconfirmed_online_payment_escalations(pos_profile: str | None = None) 
 	)
 
 	orders = []
+	_woo_fallback = get_woo_order_ids(
+		[r.get("name") for r in rows if normalize_woo_order_id(r.get("woo_order_id")) is None]
+	)
 	for row in rows:
 		unconfirmed_since = row.get("custom_ofd_unconfirmed_since")
 		orders.append(
 			{
 				"invoice": row.get("name"),
-				"woo_order_id": normalize_woo_order_id(row.get("woo_order_id")),
+				"woo_order_id": normalize_woo_order_id(row.get("woo_order_id"))
+				or _woo_fallback.get(row.get("name")),
 				"customer": row.get("customer"),
 				"customer_name": row.get("customer_name"),
 				"branch": row.get("custom_kanban_profile") or row.get("pos_profile"),

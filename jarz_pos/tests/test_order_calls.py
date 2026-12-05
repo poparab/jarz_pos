@@ -162,7 +162,7 @@ class TestOrderCalls(unittest.TestCase):
 		self.assertEqual([c["direction"] for c in out], ["Incoming", "Outgoing"])
 		self.assertEqual(
 			set(out[0]),
-			{"name", "phone", "direction", "started_at", "duration_seconds", "answered", "source", "logged_by", "logged_by_name", "before_dispatch"},
+			{"name", "woo_order_id", "phone", "direction", "started_at", "duration_seconds", "answered", "source", "logged_by", "logged_by_name", "before_dispatch"},
 		)
 		self.assertFalse(out[0]["answered"])
 		with patch.object(oc, "_manager_scope", return_value=(True, set())):

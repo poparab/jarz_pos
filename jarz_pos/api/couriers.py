@@ -99,7 +99,7 @@ from jarz_pos.utils.courier_visibility import (
 	filter_available_couriers,
 	get_visible_pos_profiles,
 )
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import normalize_woo_order_id, resolve_woo_order_id
 
 # ---------------------------------------------------------------------------
 # Entry guards
@@ -1133,7 +1133,7 @@ def generate_settlement_preview(
 
 	return {
 		"invoice": inv.name,
-		"woo_order_id": normalize_woo_order_id(inv.get("woo_order_id")),
+		"woo_order_id": resolve_woo_order_id(inv.name, inv.get("woo_order_id")),
 		"party_type": party_type,
 		"party": party,
 		"mode": mode,

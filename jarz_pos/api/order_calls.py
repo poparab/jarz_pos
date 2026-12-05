@@ -30,6 +30,7 @@ from frappe import _
 from frappe.exceptions import UniqueValidationError
 from frappe.utils import cint, get_datetime, get_system_timezone, now_datetime
 
+from jarz_pos.utils.invoice_utils import get_woo_order_ids, resolve_woo_order_id
 from jarz_pos.api.ops_reports import (
 	_ALL_BRANCH_ROLES_LOWER,
 	_day_bounds,
@@ -577,11 +578,16 @@ def log_order_calls(calls=None):
 	touched_sorted = sorted(set(touched))
 	is_manager, _scope = _manager_scope()
 	summary = call_summary_map_for_user(touched_sorted) if is_manager else {}
+	woo_ids = get_woo_order_ids(touched_sorted) if is_manager else {}
 	return {
 		"logged": logged,
 		"duplicates": duplicates,
 		"rejected": rejected,
-		"invoices": {n: summary.get(n, _empty_summary()) for n in touched_sorted} if is_manager else {},
+		"invoices": {
+			n: {**summary.get(n, _empty_summary()), "woo_order_id": woo_ids.get(n)} for n in touched_sorted
+		}
+		if is_manager
+		else {},
 	}
 
 
@@ -614,9 +620,11 @@ def get_order_calls(invoice: str):
 		{"inv": invoice},
 		as_dict=True,
 	)
+	woo_order_id = resolve_woo_order_id(invoice)
 	return [
 		{
 			"name": r["name"],
+			"woo_order_id": woo_order_id,
 			"phone": r.get("phone"),
 			"direction": r.get("direction"),
 			"started_at": _iso(r.get("started_at")),
@@ -704,6 +712,11 @@ def get_device_calls(from_date=None, to_date=None, pos_profile=None, only_unmatc
 	# list returned is cut to the newest DEVICE_CALLS_LIMIT.
 	all_calls = calls
 	calls = calls[:DEVICE_CALLS_LIMIT]
+
+	# Woo order number per invoice the call is about (batched); null for POS-native.
+	call_woo_ids = get_woo_order_ids([n for g in calls for n in g["invoices"]])
+	for g in calls:
+		g["woo_order_ids"] = {n: call_woo_ids[n] for n in g["invoices"] if n in call_woo_ids}
 
 	cust = sorted({g["_customer"] for g in calls if g["_customer"]})
 	cust_names = (
@@ -825,6 +838,9 @@ def get_call_compliance(from_date=None, to_date=None, pos_profile=None):
 
 	branches: dict[str, dict] = {}
 	uncalled: list[dict] = []
+	woo_ids = get_woo_order_ids(
+		[r["invoice"] for r in rows if cint(r.get("called_n")) <= 0]
+	)
 	for r in rows:
 		key = r.get("pos_profile") or "(No Profile)"
 		b = branches.setdefault(key, {"pos_profile": key, "dispatched": 0, "called": 0, "reached": 0})
@@ -838,6 +854,7 @@ def get_call_compliance(from_date=None, to_date=None, pos_profile=None):
 			uncalled.append(
 				{
 					"invoice": r["invoice"],
+					"woo_order_id": woo_ids.get(r["invoice"]),
 					"pos_profile": key,
 					"customer": r.get("customer"),
 					"customer_name": r.get("customer_name"),

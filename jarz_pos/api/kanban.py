@@ -62,10 +62,14 @@ try:
 		format_invoice_data,
 		get_address_details,
 		normalize_woo_order_id,
+		get_woo_order_ids,
 		read_invoice_shipping_income,
 		sanitize_printable_text,
 	)
 except ImportError:
+	def get_woo_order_ids(invoice_names: Any) -> dict[str, int]:
+		return {}
+
 	# Fallback implementations if utils don't exist
 	def normalize_woo_order_id(value: Any) -> int | None:
 		try:
@@ -2226,6 +2230,11 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 			]
 		)
 		unsettled_customer_amounts = _get_unsettled_customer_amount_map([inv.name for inv in invoices])
+		# A credit note or re-issued invoice has no Woo id of its own; show the
+		# original order's number instead of the ERPNext name. One batched read.
+		woo_fallback_ids = get_woo_order_ids(
+			[inv.name for inv in invoices if not normalize_woo_order_id(inv.get("woo_order_id"))]
+		)
 
 		# Batch-fetch the shipping income each invoice actually carried. An invoice with
 		# no such row charged nothing — see read_invoice_shipping_income for why there is
@@ -2413,7 +2422,7 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 				"is_return": int(getattr(inv, "is_return", 0) or 0),
 				"return_status": card_return_status,
 				"returned_amount": card_returned_amount,
-				"woo_order_id": inv.get("woo_order_id") or None,
+				"woo_order_id": normalize_woo_order_id(inv.get("woo_order_id")) or woo_fallback_ids.get(inv.name),
 				"_state_timestamp": str(state_change_ts) if state_change_ts else None,
 			}
 			# The invoice's own pin snapshot beats the shared Address pin (a

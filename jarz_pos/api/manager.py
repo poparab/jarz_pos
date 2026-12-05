@@ -112,7 +112,7 @@ from jarz_pos.utils.access_control import (
 	get_user_pos_profiles,
 	get_users_for_pos_profiles,
 )
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import get_woo_order_ids, normalize_woo_order_id
 
 # Renders a Time column (a timedelta) as HH:MM:SS without treating 00:00 as unset.
 from jarz_pos.utils.posting_datetime import format_time_value
@@ -4533,11 +4533,15 @@ def get_manager_orders(
 	rows = rows[:limit]
 	# Normalize payload
 	invs: list[dict[str, Any]] = []
+	_woo_fallback = get_woo_order_ids(
+		[r.get("name") for r in rows if normalize_woo_order_id(r.get("woo_order_id")) is None]
+	)
 	for r in rows:
 		invs.append(
 			{
 				"name": r.get("name"),
-				"woo_order_id": normalize_woo_order_id(r.get("woo_order_id")),
+				"woo_order_id": normalize_woo_order_id(r.get("woo_order_id"))
+				or _woo_fallback.get(r.get("name")),
 				"customer": r.get("customer"),
 				"customer_name": r.get("customer_name") or r.get("customer"),
 				"posting_date": str(r.get("posting_date")),

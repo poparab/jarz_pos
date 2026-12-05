@@ -13,7 +13,7 @@ from frappe.exceptions import PermissionError as FrappePermissionError
 from frappe.exceptions import ValidationError as FrappeValidationError
 
 from jarz_pos.constants import ROLES
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import normalize_woo_order_id, resolve_woo_order_id
 
 RECEIPT_STATUS_UNCONFIRMED = "Unconfirmed"
 RECEIPT_STATUS_CONFIRMED = "Confirmed"
@@ -598,7 +598,7 @@ def _decorate_receipt_row(receipt: dict) -> dict:
 		invoice = frappe.get_doc("Sales Invoice", receipt["sales_invoice"])
 		receipt["customer_name"] = invoice.customer_name
 		receipt["invoice_id"] = invoice.name
-		receipt["woo_order_id"] = normalize_woo_order_id(invoice.get("woo_order_id"))
+		receipt["woo_order_id"] = resolve_woo_order_id(invoice.name, invoice.get("woo_order_id"))
 	except Exception:
 		receipt["customer_name"] = "Unknown"
 		receipt["invoice_id"] = receipt["sales_invoice"]

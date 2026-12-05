@@ -574,22 +574,57 @@ def get_woo_order_ids(invoice_names) -> dict[str, int]:
 	if not names:
 		return {}
 
+	# A credit note (return_against) or a re-issued invoice (amended_from) has
+	# woo_order_id 0 of its own; staff must still see the original's Woo number.
+	# Resolved at read time only -- never written onto the record.
+	out: dict[str, int] = {}
+	# origin name (as asked) -> invoice name currently being inspected
+	frontier: dict[str, str] = {n: n for n in set(names)}
 	try:
-		rows = frappe.get_all(
-			"Sales Invoice",
-			filters={"name": ["in", list(set(names))]},
-			fields=["name", "woo_order_id"],
-		)
+		for _hop in range(4):  # own row + up to 3 hops
+			if not frontier:
+				break
+			rows = frappe.get_all(
+				"Sales Invoice",
+				filters={"name": ["in", list(set(frontier.values()))]},
+				fields=["name", "woo_order_id", "return_against", "amended_from"],
+			)
+			by_name = {r.get("name"): r for r in rows}
+			next_frontier: dict[str, str] = {}
+			for origin, current in frontier.items():
+				row = by_name.get(current)
+				if not row:
+					continue
+				woo_id = normalize_woo_order_id(row.get("woo_order_id"))
+				if woo_id is not None:
+					out[origin] = woo_id
+					continue
+				parent = row.get("return_against") or row.get("amended_from")
+				if parent and parent != current:
+					next_frontier[origin] = parent
+			frontier = next_frontier
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "Jarz POS get_woo_order_ids failed")
-		return {}
-
-	out: dict[str, int] = {}
-	for row in rows:
-		woo_id = normalize_woo_order_id(row.get("woo_order_id"))
-		if woo_id is not None:
-			out[row.get("name")] = woo_id
 	return out
+
+
+def resolve_woo_order_id(invoice_name: str | None, own_value: Any = None) -> int | None:
+	"""Woo order id for one invoice, falling back through return_against/amended_from.
+
+	``own_value`` is the invoice's own ``woo_order_id`` when the caller already
+	has it, so normal rows cost no extra query.  Never raises.
+	"""
+	own = normalize_woo_order_id(own_value)
+	if own is not None:
+		return own
+	name = str(invoice_name or "").strip()
+	if not name:
+		return None
+	try:
+		return get_woo_order_ids([name]).get(name)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "Jarz POS resolve_woo_order_id failed")
+		return None
 
 
 def _derive_bundle_group_metadata(

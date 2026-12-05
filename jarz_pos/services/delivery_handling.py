@@ -55,7 +55,11 @@ from jarz_pos.utils.credit_utils import (
 	has_credit_terms_field,
 	is_credit_intent_doc,
 )
-from jarz_pos.utils.invoice_utils import get_woo_order_ids, normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import (
+	get_woo_order_ids,
+	normalize_woo_order_id,
+	resolve_woo_order_id,
+)
 
 # ---------------------------------------------------------------------------
 # Delivery Note Auto-Creation Helper
@@ -2499,6 +2503,9 @@ def list_unconfirmed_online_orders(pos_profile: str | None = None) -> dict:
 	)
 
 	orders = []
+	_woo_fallback = get_woo_order_ids(
+		[r.get("name") for r in rows if normalize_woo_order_id(r.get("woo_order_id")) is None]
+	)
 	for row in rows:
 		profile = row.get("custom_kanban_profile") or row.get("pos_profile")
 		party_type = row.get("custom_courier_party_type")
@@ -2509,7 +2516,8 @@ def list_unconfirmed_online_orders(pos_profile: str | None = None) -> dict:
 		orders.append(
 			{
 				"invoice": row.get("name"),
-				"woo_order_id": normalize_woo_order_id(row.get("woo_order_id")),
+				"woo_order_id": normalize_woo_order_id(row.get("woo_order_id"))
+				or _woo_fallback.get(row.get("name")),
 				"customer": row.get("customer"),
 				"customer_name": row.get("customer_name"),
 				"amount": float(row.get("grand_total") or 0),
@@ -3109,7 +3117,7 @@ def sales_partner_unpaid_out_for_delivery(
 			WS_EVENTS.SALES_PARTNER_COLLECT_PROMPT,
 			{
 				"invoice": inv.name,
-				"woo_order_id": normalize_woo_order_id(inv.get("woo_order_id")),
+				"woo_order_id": resolve_woo_order_id(inv.name, inv.get("woo_order_id")),
 				"sales_partner": sales_partner,
 				"amount": float(inv.grand_total or 0),
 				"outstanding": float(outstanding or 0),

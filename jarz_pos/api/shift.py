@@ -2177,6 +2177,7 @@ def _resolve_sheet_overdue(branch: str, start: Any, ref_end: Any, is_open: bool)
 				went_out[r["name"]] = r.get("at")
 
 		areas = _resolve_sheet_area_labels({r["territory"] for r, *_ in due if r.get("territory")})
+		woo_fallback = _sheet_woo_fallback([r for r, *_ in due])
 		out: list[dict[str, Any]] = []
 		for r, slot_start, slot_end, deadline in due:
 			left = went_out.get(r["name"]) or r.get("delivered_at")
@@ -2191,7 +2192,7 @@ def _resolve_sheet_overdue(branch: str, start: Any, ref_end: Any, is_open: bool)
 			out.append(
 				{
 					"name": r["name"],
-					"order_number": _sheet_order_number(r),
+					"order_number": _sheet_order_number(r, woo_fallback),
 					"customer_name": r.get("customer_name") or r.get("customer") or None,
 					"created_at": _sheet_iso(r.get("creation")),
 					"slot_start": _sheet_iso(slot_start),
@@ -2217,9 +2218,21 @@ def _resolve_sheet_overdue(branch: str, start: Any, ref_end: Any, is_open: bool)
 		return []
 
 
-def _sheet_order_number(row: dict[str, Any]) -> str:
+def _sheet_woo_fallback(rows: Any, name_key: str = "name") -> dict[str, int]:
+	"""Batch Woo ids (via return_against / amended_from) for rows with no Woo number of their own."""
+	from jarz_pos.utils.invoice_utils import get_woo_order_ids
+
+	names = [
+		r.get(name_key)
+		for r in rows
+		if not str(r.get("woo_order_number") or "").strip() and not cint(r.get("woo_order_id"))
+	]
+	return get_woo_order_ids(names) if names else {}
+
+
+def _sheet_order_number(row: dict[str, Any], woo_fallback: dict[str, int] | None = None) -> str:
 	woo_number = str(row.get("woo_order_number") or "").strip()
-	woo_id = cint(row.get("woo_order_id"))
+	woo_id = cint(row.get("woo_order_id")) or cint((woo_fallback or {}).get(row.get("name")))
 	return woo_number or (str(woo_id) if woo_id else str(row.get("name") or ""))
 
 
@@ -2280,6 +2293,16 @@ def _resolve_sheet_returns(branch: str, company: str | None, start: Any, end: An
 		except Exception:
 			cash_account = None
 		out = []
+		woo_fallback = _sheet_woo_fallback(
+			[
+				{
+					"name": r["orig_name"],
+					"woo_order_number": r.get("woo_order_number"),
+					"woo_order_id": r.get("woo_order_id"),
+				}
+				for r in notes.values()
+			]
+		)
 		for name, r in notes.items():
 			refund = refunds.get(name)
 			account = refund["account"] if refund else None
@@ -2293,7 +2316,8 @@ def _resolve_sheet_returns(branch: str, company: str | None, start: Any, end: An
 							"name": r["orig_name"],
 							"woo_order_number": r.get("woo_order_number"),
 							"woo_order_id": r.get("woo_order_id"),
-						}
+						},
+						woo_fallback,
 					),
 					"amount": abs(flt(r.get("grand_total"))),
 					"refund_amount": flt(refund["amount"], 2) if refund else 0.0,
@@ -2973,6 +2997,7 @@ def get_shift_sheet(opening_entry: str) -> dict[str, Any]:
 	courier_labels = _resolve_sheet_courier_labels(invoices)
 	methods = _resolve_sheet_payment_methods(invoices)
 	areas = _resolve_sheet_area_labels({inv["territory"] for inv in invoices if inv.get("territory")})
+	woo_fallback = _sheet_woo_fallback(invoices)
 
 	orders = []
 	sort_keys: dict[str, Any] = {}
@@ -3008,7 +3033,7 @@ def get_shift_sheet(opening_entry: str) -> dict[str, Any]:
 		if area and sub:
 			area = f"{area} - {sub}"
 		woo_number = str(inv.get("woo_order_number") or "").strip()
-		woo_id = cint(inv.get("woo_order_id"))
+		woo_id = cint(inv.get("woo_order_id")) or cint(woo_fallback.get(inv["name"]))
 		orders.append(
 			{
 				"name": inv["name"],

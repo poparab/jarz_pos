@@ -25,7 +25,7 @@ from jarz_pos.utils.courier_visibility import (
 	assert_courier_matches_pos_profile,
 	assert_invoices_share_pos_profile,
 )
-from jarz_pos.utils.invoice_utils import normalize_woo_order_id
+from jarz_pos.utils.invoice_utils import normalize_woo_order_id, resolve_woo_order_id
 
 
 def _publish_trip_event(event: str, payload: dict, trip, *, pos_profile: str | None = None) -> None:
@@ -855,7 +855,7 @@ def get_trip_details(trip_name: str):
 		invoices.append(
 			{
 				"invoice": row.invoice,
-				"woo_order_id": normalize_woo_order_id(si_data.get("woo_order_id")),
+				"woo_order_id": resolve_woo_order_id(row.invoice, si_data.get("woo_order_id")),
 				"customer_name": row.customer_name,
 				"territory": row.territory,
 				"sub_territory": row.sub_territory,
