@@ -1196,6 +1196,31 @@ def _contact_conflict_text(mobile_no, phone_forms, source_lead=None) -> str:
 	)
 
 
+#: The staff-customer group. Its members are created ONLY by
+#: ``services.employee_customers`` (one per Employee, linked through
+#: ``custom_employee``); the POS create path never makes one.
+_STAFF_CUSTOMER_GROUP = "Employee"
+
+
+def _resolve_customer_type_and_group(customer_type, customer_group) -> tuple[str, str]:
+	"""Type and group for a customer created through ``create_customer``.
+
+	Defaults keep retail behaviour (Individual / Individual). A request for the
+	staff group is filed as an ordinary retail customer instead: production
+	2026-12-05 had 36 walk-in customers that one cashier filed under "Employee"
+	from the POS form, which (a) made the oldest of them his staff customer,
+	so his staff orders were billed as "Friday moataz", and (b) silently dropped
+	every one of them from reorder follow-ups, which skip the Employee group.
+	"""
+	resolved_type = (customer_type or "").strip() or "Individual"
+	if resolved_type not in ("Individual", "Company"):
+		frappe.throw("customer_type must be 'Individual' or 'Company'")
+	resolved_group = (customer_group or "").strip() or "Individual"
+	if resolved_group == _STAFF_CUSTOMER_GROUP:
+		return "Individual", "Individual"
+	return resolved_type, resolved_group
+
+
 @frappe.whitelist()
 def create_customer(
 	customer_name,
@@ -1337,10 +1362,7 @@ def create_customer(
 
 		# Resolve customer type/group. Defaults preserve retail behavior; validate any
 		# caller-supplied overrides so an invalid value can't silently mis-classify.
-		resolved_type = (customer_type or "").strip() or "Individual"
-		if resolved_type not in ("Individual", "Company"):
-			frappe.throw("customer_type must be 'Individual' or 'Company'")
-		resolved_group = (customer_group or "").strip() or "Individual"
+		resolved_type, resolved_group = _resolve_customer_type_and_group(customer_type, customer_group)
 		if not frappe.db.exists("Customer Group", resolved_group):
 			frappe.throw(f"Customer Group '{resolved_group}' does not exist")
 
