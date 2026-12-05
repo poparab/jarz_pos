@@ -5676,6 +5676,28 @@ def _endpoint_unit(n: int, ln: dict[str, Any], qty: float) -> tuple[float, str |
 	return qty, got["uom"], 1.0
 
 
+BILL_TERM_KEYS = ("vat", "discount_on_document")
+
+
+def _fill_bill_terms(data: dict[str, Any], doc: Any) -> None:
+	"""Restore the bill's VAT and discount when the app sent the draft back without them.
+
+	App builds older than these two fields rebuild the draft from the keys they know, so both
+	are dropped on confirm: the lines then took the default 14% VAT and no discount, and the
+	total check refused every untaxed bill. The server's own draft still has them. A client
+	that sends a key (even "" / null) has decided it, and is left alone.
+	"""
+	missing = [k for k in BILL_TERM_KEYS if k not in data]
+	if not missing:
+		return
+	stored = _loads(getattr(doc, "draft_json", None))
+	if not isinstance(stored, dict):
+		return
+	for key in missing:
+		if key in stored:
+			data[key] = stored[key]
+
+
 def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if not draft.get("supplier"):
 		_invalid(_("Choose the supplier"))
@@ -6966,6 +6988,7 @@ def _confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	frappe.db.savepoint(CONFIRM_SAVEPOINT)
 	try:
 		if doc.kind == "purchase_invoice":
+			_fill_bill_terms(data, doc)
 			done = _confirm_purchase(doc.name, data)
 		elif doc.kind == "expense":
 			done = _confirm_expense(data)

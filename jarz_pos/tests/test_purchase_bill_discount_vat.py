@@ -288,5 +288,42 @@ class TestConfirmPurchase(unittest.TestCase):
 		self.assertEqual((kw["discount_amount"], kw["expected_total"]), (None, None))
 
 
+class TestOldAppDropsBillTerms(unittest.TestCase):
+	"""An app build without the two fields sends the draft back without them; the server's draft has them."""
+
+	STORED = '{"vat": "none", "discount_on_document": 90, "total_on_document": 4740}'
+
+	def doc(self, stored=STORED):
+		return SimpleNamespace(draft_json=stored)
+
+	def test_missing_keys_come_from_the_stored_draft(self):
+		data = {"supplier": "Milkana", "total_on_document": 4740}
+		a._fill_bill_terms(data, self.doc())
+		self.assertEqual((data["vat"], data["discount_on_document"]), ("none", 90))
+
+	def test_keys_the_client_sent_are_its_decision(self):
+		data = {"vat": "", "discount_on_document": None}
+		a._fill_bill_terms(data, self.doc())
+		self.assertEqual((data["vat"], data["discount_on_document"]), ("", None))
+
+	def test_only_the_missing_key_is_filled(self):
+		data = {"vat": "yes"}
+		a._fill_bill_terms(data, self.doc())
+		self.assertEqual((data["vat"], data["discount_on_document"]), ("yes", 90))
+
+	def test_a_request_drafted_before_the_fields_existed_stays_as_before(self):
+		data = {"supplier": "Milkana"}
+		a._fill_bill_terms(data, self.doc('{"supplier": "Milkana"}'))
+		self.assertNotIn("vat", data)
+		a._fill_bill_terms(data, self.doc(None))
+		self.assertNotIn("discount_on_document", data)
+
+	def test_old_app_confirm_of_the_production_bill_books_4740(self):
+		data = {"total_on_document": 4740}
+		a._fill_bill_terms(data, self.doc())
+		self.assertEqual(data["total_on_document"] + 0, 4740)
+		self.assertEqual(4830 - data["discount_on_document"], data["total_on_document"])
+
+
 if __name__ == "__main__":
 	unittest.main()
