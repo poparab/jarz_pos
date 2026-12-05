@@ -3918,12 +3918,34 @@ def get_manager_dashboard_summary(company: str | None = None) -> dict[str, Any]:
 		row["courier_balance"] = courier_bal
 		row["combined_balance"] = flt(flt(row.get("balance")) + courier_bal)
 
+	# Today's orders that have not gone out yet, as they will settle with the
+	# payment method already on them (cash in, courier fee out). Additive too.
+	try:
+		from jarz_pos.services.branch_cash_projection import project_today_cash
+
+		projected = project_today_cash([row["name"] for row in balances])
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "manager dashboard: today's cash projection")
+		projected = {}
+	today_total = 0.0
+	for row in balances:
+		proj = projected.get(row["name"]) or {}
+		today_net = flt(proj.get("net"))
+		row["today_pending_orders"] = int(proj.get("orders") or 0)
+		row["today_pending_cash_in"] = flt(proj.get("cash_in"))
+		row["today_pending_courier_fees"] = flt(proj.get("courier_fees"))
+		row["today_pending_net"] = today_net
+		row["expected_end_of_day"] = flt(flt(row["combined_balance"]) + today_net)
+		today_total += today_net
+
 	return {
 		"success": True,
 		"branches": balances,
 		"total_balance": total,
 		"total_courier_balance": courier_total,
 		"total_combined_balance": flt(total + courier_total),
+		"total_today_pending_net": flt(today_total),
+		"total_expected_end_of_day": flt(total + courier_total + today_total),
 	}
 
 
