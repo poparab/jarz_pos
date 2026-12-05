@@ -483,6 +483,66 @@ class TestDeliverySlotsAPI(unittest.TestCase):
 		self.assertNotIn("Friday", labels[: labels.index("Tomorrow")])
 		self.assertTrue(slots[1]["is_default"])
 
+	def test_slots_reach_ten_days_ahead_with_distinct_day_labels(self):
+		"""Customers book up to 10 days out: day +10 is offered, and each day groups alone.
+
+		Both POS pickers group slots by ``day_label``; a bare weekday name would
+		merge this Monday with next Monday, so 7+ days out carry the date.
+		"""
+		from types import SimpleNamespace
+		from unittest import mock
+
+		from jarz_pos.api import delivery_slots
+
+		config = SimpleNamespace(
+			name="TT",
+			slot_hours=1,
+			slot_minutes=30,
+			has_custom_last_slot=1,
+			last_slot_hours=1,
+			last_slot_minutes=0,
+			anchor_last_slot_to_closing=1,
+		)
+		timings = [
+			SimpleNamespace(
+				day=day,
+				opening_time=datetime.timedelta(hours=13),
+				closing_time=datetime.timedelta(hours=1),
+				same_day="Next Day",
+				get=lambda key, default=None: "Next Day" if key == "same_day" else default,
+			)
+			for day in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+		]
+		# Saturday 2030-01-05, 10:00 - before opening, so today is whole.
+		now = datetime.datetime(2030, 1, 5, 10, 0)
+
+		with (
+			mock.patch("jarz_pos.utils.validation_utils.assert_pos_profile_enabled"),
+			mock.patch.object(delivery_slots.frappe, "get_value", return_value=config),
+			mock.patch.object(delivery_slots.frappe, "get_all", return_value=timings),
+			mock.patch.object(delivery_slots.frappe.utils, "now_datetime", return_value=now),
+		):
+			slots = delivery_slots.get_available_delivery_slots("Test POS Profile")
+
+		business_days = sorted({s["business_date"] for s in slots})
+		self.assertEqual(business_days[0], "2030-01-05")
+		self.assertEqual(business_days[-1], "2030-01-15")  # today + 10
+		self.assertEqual(len(business_days), 11)
+		# 8 slots per 13:00-01:00 day (13:00 ... 22:00-23:30, then 00:00-01:00).
+		self.assertEqual(len(slots), 11 * 8)
+
+		labels_by_day = {}
+		for s in slots:
+			labels_by_day.setdefault(s["business_date"], set()).add(s["day_label"])
+		self.assertTrue(all(len(v) == 1 for v in labels_by_day.values()))
+		day_labels = [next(iter(labels_by_day[d])) for d in business_days]
+		self.assertEqual(len(set(day_labels)), 11, day_labels)
+		self.assertEqual(day_labels[:3], ["Today", "Tomorrow", "Monday"])
+		self.assertEqual(day_labels[6], "Friday")
+		self.assertEqual(day_labels[7], "Saturday 12 Jan")
+		self.assertEqual(day_labels[9], "Monday 14 Jan")
+		self.assertEqual(day_labels[10], "Tuesday 15 Jan")
+
 	def test_an_ended_day_offers_nothing(self):
 		self.assertEqual(self._today_slots(self._at(1, 0, days=1)), [])
 

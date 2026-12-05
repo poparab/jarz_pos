@@ -14,6 +14,12 @@ import frappe
 
 from jarz_pos.constants import TIMING_MODES
 
+#: How far ahead the POS offers delivery slots: today plus this many days.
+#: Customers book up to 10 days ahead (the longest lead seen in practice), so
+#: a 10-day-out order must still find a real slot. Was 5 (today + 4) until
+#: 2026-12-05.
+DELIVERY_DAYS_AHEAD = 10
+
 # ──────────────────────────────────────────────────────────────────────────
 # Logging
 # ──────────────────────────────────────────────────────────────────────────
@@ -79,7 +85,8 @@ def _get_logger() -> logging.Logger:
 @frappe.whitelist()
 def get_available_delivery_slots(pos_profile_name: str) -> list[dict[str, Any]]:
 	"""
-	Get available delivery time slots for the next 5 days based on POS Profile Timetable
+	Get available delivery time slots for today and the next ``DELIVERY_DAYS_AHEAD``
+	days based on POS Profile Timetable
 
 	Args:
 	    pos_profile_name (str): POS Profile name to get timetable for
@@ -226,7 +233,7 @@ def get_available_delivery_slots(pos_profile_name: str) -> list[dict[str, Any]]:
 			day_config,
 		)
 
-		# Generate slots for next 5 days
+		# Generate slots for today and the next DELIVERY_DAYS_AHEAD days
 		slots = []
 		current_datetime = frappe.utils.now_datetime()
 		logger.debug("Current datetime: %s", current_datetime)
@@ -246,7 +253,8 @@ def get_available_delivery_slots(pos_profile_name: str) -> list[dict[str, Any]]:
 		# 00:00-01:00 slot of yesterday's 13:00-01:00 day is still running and
 		# must be offered as the current slot. Everything else of yesterday has
 		# ended and is filtered out against the clock.
-		for day_offset in range(-1, 5):  # yesterday's tail + next 5 days
+		# yesterday's tail + today + the next DELIVERY_DAYS_AHEAD days
+		for day_offset in range(-1, DELIVERY_DAYS_AHEAD + 1):
 			target_date = current_datetime.date() + timedelta(days=day_offset)
 			day_name = target_date.strftime("%A")  # Monday, Tuesday, etc.
 
@@ -283,8 +291,9 @@ def get_available_delivery_slots(pos_profile_name: str) -> list[dict[str, Any]]:
 			same_day = matching_day_config["same_day"]
 
 			logger.debug(
-				"Day %s of 5: %s (%s) hours %s - %s (same_day: %s)",
+				"Day %s of %s: %s (%s) hours %s - %s (same_day: %s)",
 				day_offset + 1,
+				DELIVERY_DAYS_AHEAD + 1,
 				day_name,
 				target_date,
 				opening_time,
@@ -566,6 +575,10 @@ def _get_day_label(target_date: datetime.date) -> str:
 	container clock need not share the site timezone; if it runs behind (UTC vs
 	Cairo), ``datetime.now()`` still says yesterday just after midnight and
 	labels the running after-midnight slot "Tomorrow".
+
+	From 7 days out a weekday name repeats one already on the list (this
+	Monday vs next Monday), and both POS pickers group slots by this label, so
+	those days carry the date too: "Monday 14 Dec".
 	"""
 	today = frappe.utils.now_datetime().date()
 
@@ -573,6 +586,8 @@ def _get_day_label(target_date: datetime.date) -> str:
 		return "Today"
 	elif target_date == today + timedelta(days=1):
 		return "Tomorrow"
+	elif target_date >= today + timedelta(days=7):
+		return f"{target_date.strftime('%A')} {target_date.day} {target_date.strftime('%b')}"
 	else:
 		return target_date.strftime("%A")  # Monday, Tuesday, etc.
 
