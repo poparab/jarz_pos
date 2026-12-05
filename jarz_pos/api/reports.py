@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, getdate, nowdate
+from frappe.utils import add_days, cint, getdate, nowdate
 
 from jarz_pos.constants import ROLES
 
@@ -699,7 +699,194 @@ def get_final_products_report(branch: str | None = None) -> dict[str, Any]:
 	}
 
 
-def _materials_payload(raw_materials, sub_assemblies, consumables, filters_echo) -> dict[str, Any]:
+# ── Materials & Consumables ─────────────────────────────────────────────
+
+#: The categories the report is cut into, in display order: each root Item
+#: Group with everything beneath it, and the legacy bucket it still feeds (an
+#: older app reads only the three buckets).
+_MATERIAL_CATEGORIES = (
+	("Raw Material", "raw_materials"),
+	("Packaging", "raw_materials"),
+	("Labels", "raw_materials"),
+	("Sub Assemblies", "sub_assemblies"),
+	("Consumable", "consumables"),
+)
+
+#: Usage per day reads the stock that went OUT over the last
+#: ``_USAGE_DAYS`` whole days (ending yesterday). A row whose stock covers
+#: fewer than ``_USAGE_LOW_DAYS`` days at that rate is "running low".
+_USAGE_DAYS = 30
+_USAGE_LOW_DAYS = 7
+
+#: Stock Entry purposes that only MOVE stock between stores. Company-wide they
+#: are not usage (the stock is still ours, one shelf over); for a single store
+#: they are exactly how it drains, so they count there.
+_TRANSFER_PURPOSES = (
+	"Material Transfer",
+	"Material Transfer for Manufacture",
+	"Send to Subcontractor",
+)
+
+
+def _truthy(value: Any) -> bool:
+	if isinstance(value, bool):
+		return value
+	return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_materials_warehouse(branch: str | None, warehouse: str | None) -> str | None:
+	"""The one store the report reads, or None for every store.
+
+	``warehouse`` is any stock warehouse (factory store, consumables store, a
+	branch); ``branch`` is the older POS Profile filter. Both may be sent only
+	when they name the same store.
+	"""
+	warehouse = (warehouse or "").strip() or None
+	branch_wh = branch_warehouse(branch)
+	if not warehouse:
+		return branch_wh
+	row = frappe.db.get_value("Warehouse", warehouse, ["name", "is_group"], as_dict=True)
+	if not row:
+		frappe.throw(_("Warehouse {0} does not exist.").format(warehouse), frappe.ValidationError)
+	if row.get("is_group"):
+		frappe.throw(
+			_("Warehouse {0} is a group; pick one of the stores under it.").format(warehouse),
+			frappe.ValidationError,
+		)
+	if branch_wh and branch_wh != warehouse:
+		frappe.throw(
+			_("Branch {0} and warehouse {1} name different stores.").format(branch, warehouse),
+			frappe.ValidationError,
+		)
+	return warehouse
+
+
+def _material_usage(item_codes: list[str], warehouse: str | None, days: int) -> dict[str, float] | None:
+	"""Quantity of each item that went OUT over the last ``days`` whole days.
+
+	Counted: Stock Entries (manufacture, material issue, ...), Sales Invoices
+	and Delivery Notes. Not counted: count corrections (Stock Reconciliation)
+	and purchase returns. Company-wide, transfers between our own stores are
+	skipped too; for one store they are its outflow and count.
+
+	Fail-soft: ``None`` when the read fails, so the report still loads and the
+	app shows usage as unknown rather than as zero.
+	"""
+	codes = sorted({str(c) for c in item_codes or [] if c})
+	if not codes or days <= 0:
+		return {}
+	try:
+		today = getdate(nowdate())
+		params: dict[str, Any] = {
+			"from_date": add_days(today, -days),
+			"to_date": add_days(today, -1),
+			"codes": tuple(codes),
+			"transfers": _TRANSFER_PURPOSES,
+		}
+		if warehouse:
+			scope = "AND sle.warehouse = %(warehouse)s"
+			params["warehouse"] = warehouse
+		else:
+			scope = "AND (sle.voucher_type != 'Stock Entry' OR IFNULL(se.purpose, '') NOT IN %(transfers)s)"
+		rows = frappe.db.sql(
+			f"""
+			SELECT sle.item_code AS item_code, SUM(-sle.actual_qty) AS qty
+			FROM `tabStock Ledger Entry` sle
+			LEFT JOIN `tabStock Entry` se
+			  ON sle.voucher_type = 'Stock Entry' AND se.name = sle.voucher_no
+			WHERE COALESCE(sle.is_cancelled, 0) = 0
+			  AND sle.actual_qty < 0
+			  AND sle.voucher_type IN ('Stock Entry', 'Sales Invoice', 'Delivery Note')
+			  AND sle.posting_date BETWEEN %(from_date)s AND %(to_date)s
+			  AND sle.item_code IN %(codes)s
+			  {scope}
+			GROUP BY sle.item_code
+			""",
+			params,
+			as_dict=True,
+		)
+		return {str(r["item_code"]): float(r.get("qty") or 0) for r in rows or []}
+	except Exception:
+		try:
+			tb = frappe.get_traceback()
+		except Exception:
+			tb = ""
+		_log_degraded_read(
+			"JARZ Reports - materials usage read failed",
+			f"warehouse={warehouse} days={days}\n{tb}",
+		)
+		return None
+
+
+def _material_locations(item_codes: list[str], selected: str | None, scoped_qty, scoped_value):
+	"""Every store holding any of these items: ``[{warehouse, branch, item_count, stock_value}]``.
+
+	Always company-wide, whichever store is selected, so the app can offer the
+	full list as the location filter. Branch stores carry their POS Profile
+	name. Fail-soft: on a failed read the list holds only the selected store.
+	"""
+	try:
+		if selected:
+			qty_map, value_map = _bin_maps(item_codes, None)
+		else:
+			qty_map, value_map = scoped_qty, scoped_value
+		by_wh: dict[str, dict[str, Any]] = {}
+		for code, wh_qty in qty_map.items():
+			for wh in wh_qty:
+				entry = by_wh.setdefault(wh, {"warehouse": wh, "item_count": 0, "stock_value": 0.0})
+				entry["item_count"] += 1
+				entry["stock_value"] += float(value_map.get(code, {}).get(wh, 0.0))
+		branches: dict[str, str] = {}
+		try:
+			for p in frappe.get_all("POS Profile", filters={"disabled": 0}, fields=["name", "warehouse"]):
+				if p.get("warehouse") and p["warehouse"] not in branches:
+					branches[p["warehouse"]] = p["name"]
+		except Exception:
+			pass
+		if selected and selected not in by_wh:
+			by_wh[selected] = {"warehouse": selected, "item_count": 0, "stock_value": 0.0}
+		rows = sorted(by_wh.values(), key=lambda e: (-e["stock_value"], e["warehouse"]))
+		for e in rows:
+			e["stock_value"] = round(e["stock_value"], 2)
+			e["branch"] = branches.get(e["warehouse"])
+		return rows
+	except Exception:
+		if selected:
+			return [{"warehouse": selected, "branch": None, "item_count": 0, "stock_value": 0.0}]
+		return []
+
+
+def _category_summary(rows: list[dict[str, Any]], order: list[str]) -> list[dict[str, Any]]:
+	"""Per category: item count, qty, value, and how many rows are low or out."""
+	summary = []
+	for key in order:
+		in_cat = [r for r in rows if r.get("category") == key]
+		if not in_cat:
+			continue
+		totals = _totals(in_cat)
+		summary.append(
+			{
+				"key": key,
+				"item_count": len(in_cat),
+				"qty": totals["qty"],
+				"stock_value": totals["stock_value"],
+				"low_count": sum(1 for r in in_cat if r.get("status") == "low"),
+				"out_count": sum(1 for r in in_cat if r.get("status") == "out"),
+			}
+		)
+	return summary
+
+
+def _materials_payload(
+	raw_materials,
+	sub_assemblies,
+	consumables,
+	filters_echo,
+	*,
+	categories=None,
+	locations=None,
+	usage_failed: bool = False,
+) -> dict[str, Any]:
 	bucket_totals = {
 		"raw_materials": _totals(raw_materials),
 		"sub_assemblies": _totals(sub_assemblies),
@@ -712,58 +899,72 @@ def _materials_payload(raw_materials, sub_assemblies, consumables, filters_echo)
 		"bucket_totals": bucket_totals,
 		"totals": _totals(raw_materials + sub_assemblies + consumables),
 		"filters": filters_echo,
+		"categories": categories or [],
+		"locations": locations or [],
+		"usage": {"days": _USAGE_DAYS, "low_days": _USAGE_LOW_DAYS, "failed": usage_failed},
 	}
 
 
 @frappe.whitelist()
-def get_materials_report(branch: str | None = None) -> dict[str, Any]:
+def get_materials_report(
+	branch: str | None = None,
+	warehouse: str | None = None,
+	include_zero: Any = None,
+) -> dict[str, Any]:
 	"""
-	Return stock balances for the material, sub-assembly and consumable item
-	groups — each expanded to its descendants, so the report follows the Item
-	Group tree rather than a fixed list of leaf names.
+	Stock of the material, sub-assembly and consumable item groups — each
+	expanded to its descendants, so the report follows the Item Group tree
+	rather than a fixed list of leaf names.
 
-	``branch`` (optional POS Profile): only that branch's warehouse is read.
-	Each row carries ``stock_value`` (sum of ``Bin.stock_value``) and
-	``warehouse_value``; ``bucket_totals`` gives ``{"qty", "stock_value"}`` per
-	bucket and ``totals`` the grand total (qty mixes UOMs — use the value).
+	Filters (all optional):
+	- ``warehouse``: any stock warehouse (factory store, consumables store, a
+	  branch store...). ``branch`` (a POS Profile) is the older spelling of the
+	  same filter and still works.
+	- ``include_zero``: also list stock items with nothing on the shelf —
+	  every catalogue item company-wide, or for one store the items whose
+	  default store it is or that it used this month — so "what are we out
+	  of" can be answered.
 
-	Response shape:
-	{
-	    "raw_materials": [
-	        {
-	            "item_code": "RM-001",
-	            "item_name": "...",
-	            "item_group": "Raw Material",
-	            "stock_uom": "Kg",
-	            "warehouse_qty": {"WH-A": 100.0},
-	            "total_qty": 100.0,
-	            "warehouse_count": 1
-	        },
-	        ...
-	    ],
-	    "sub_assemblies": [ ... ],
-	    "consumables": [ ... ]
-	}
+	Each row carries ``category`` (its root group: Raw Material, Packaging,
+	Labels, Sub Assemblies, Consumable), ``stock_value``, ``valuation_rate``,
+	``usage_per_day`` and ``days_left`` (from the stock that went out over the
+	last ``usage.days`` days; None when nothing went out or the read failed)
+	and ``status``: ``out`` (<= 0), ``low`` (covers < ``usage.low_days``) or
+	``ok``.
+
+	``categories`` summarises each category; ``locations`` lists every store
+	holding these items, company-wide, for the location filter. The three
+	legacy buckets (``raw_materials`` holds Raw Material + Packaging + Labels)
+	and their totals are unchanged for older apps.
 	"""
 	_ensure_materials_report_access()
 	branch = (branch or "").strip() or None
-	warehouse = branch_warehouse(branch)
-	filters_echo = {"branch": branch, "warehouse": warehouse}
+	warehouse = _resolve_materials_warehouse(branch, warehouse)
+	include_zero = _truthy(include_zero)
+	filters_echo = {"branch": branch, "warehouse": warehouse, "include_zero": include_zero}
 
 	# Previously a literal ["Raw Material", "Sub Assembly", "Consumable"]. The
 	# middle name never matched anything — the group is "Sub Assemblies", plural
 	# — so the sub-assemblies bucket was empty on every site since this shipped.
-	material_groups = _expand_item_groups(_MATERIAL_ROOTS)
-	sub_assembly_groups = _expand_item_groups(_SUB_ASSEMBLY_ROOTS)
-	consumable_groups = _expand_item_groups(_CONSUMABLE_ROOTS)
-	target_groups = material_groups + sub_assembly_groups + consumable_groups
+	group_category: dict[str, str] = {}
+	group_bucket: dict[str, str] = {}
+	category_order: list[str] = []
+	for root, bucket in _MATERIAL_CATEGORIES:
+		for name in _expand_item_groups((root,)):
+			if name in group_category:
+				continue
+			group_category[name] = root
+			group_bucket[name] = bucket
+			if root not in category_order:
+				category_order.append(root)
+	target_groups = list(group_category)
 	if not target_groups:
 		return _materials_payload([], [], [], filters_echo)
 
 	items = frappe.get_all(
 		"Item",
 		filters={"item_group": ["in", target_groups], "disabled": 0, "has_variants": 0},
-		fields=["name as item_code", "item_name", "item_group", "stock_uom"],
+		fields=["name as item_code", "item_name", "item_group", "stock_uom", "is_stock_item"],
 		order_by="item_group asc, item_name asc",
 	)
 
@@ -781,32 +982,79 @@ def get_materials_report(branch: str | None = None) -> dict[str, Any]:
 	# tab you opened.
 	item_wh_map, item_value_map = _bin_maps(item_codes, warehouse)
 
+	usage = _material_usage(item_codes, warehouse, _USAGE_DAYS)
+	usage_failed = usage is None
+	usage = usage or {}
+
+	# For one store, an empty shelf is only news for an item that lives there
+	# (its Item Default store) or that it used this month: a branch is not
+	# "out of" a factory-only raw material, and an old empty Bin left behind
+	# when consumables moved to their own store is history, not a shortage.
+	home_here: set[str] = set()
+	if include_zero and warehouse:
+		try:
+			home_here = {
+				str(r[0])
+				for r in frappe.db.sql(
+					"""
+					SELECT DISTINCT parent FROM `tabItem Default`
+					WHERE parenttype = 'Item' AND default_warehouse = %(warehouse)s
+					  AND parent IN %(codes)s
+					""",
+					{"warehouse": warehouse, "codes": tuple(item_codes)},
+				)
+			}
+		except Exception:
+			home_here = set()
+
 	raw_materials = []
 	sub_assemblies = []
 	consumables = []
-	sub_assembly_set = set(sub_assembly_groups)
-	consumable_set = set(consumable_groups)
+	all_rows = []
 
 	for it in items:
-		wh_qty = item_wh_map.get(it["item_code"], {})
+		code = it["item_code"]
+		wh_qty = item_wh_map.get(code, {})
+		used = round(usage.get(code, 0.0), 3)
 		if not wh_qty:
-			continue
+			# Non-stock items (water from the tap...) never have a shelf.
+			if not include_zero or not cint(it.get("is_stock_item", 1)):
+				continue
+			if warehouse and code not in home_here and used <= 0:
+				continue
 		total = sum(wh_qty.values())
-		wh_value = item_value_map.get(it["item_code"], {})
+		wh_value = item_value_map.get(code, {})
+		stock_value = round(sum(wh_value.values()), 2)
+		rate = None if usage_failed else round(used / _USAGE_DAYS, 3)
+		days_left = days_of_cover(on_hand=total, rate=rate) if rate else None
+		if total <= 0:
+			status = "out"
+		elif days_left is not None and days_left < _USAGE_LOW_DAYS:
+			status = "low"
+		else:
+			status = "ok"
 		entry = {
-			"item_code": it["item_code"],
+			"item_code": code,
 			"item_name": it["item_name"],
 			"item_group": it["item_group"],
+			"category": group_category.get(it["item_group"], it["item_group"]),
 			"stock_uom": it["stock_uom"],
 			"warehouse_qty": wh_qty,
 			"total_qty": total,
 			"warehouse_count": len(wh_qty),
 			"warehouse_value": {wh: round(v, 2) for wh, v in wh_value.items()},
-			"stock_value": round(sum(wh_value.values()), 2),
+			"stock_value": stock_value,
+			"valuation_rate": round(stock_value / total, 4) if total > 0 else None,
+			"usage_qty": None if usage_failed else used,
+			"usage_per_day": rate,
+			"days_left": days_left,
+			"status": status,
 		}
-		if it["item_group"] in sub_assembly_set:
+		all_rows.append(entry)
+		bucket = group_bucket.get(it["item_group"], "raw_materials")
+		if bucket == "sub_assemblies":
 			sub_assemblies.append(entry)
-		elif it["item_group"] in consumable_set:
+		elif bucket == "consumables":
 			consumables.append(entry)
 		else:
 			raw_materials.append(entry)
@@ -814,4 +1062,12 @@ def get_materials_report(branch: str | None = None) -> dict[str, Any]:
 	# Sort consumables: items in more warehouses first
 	consumables.sort(key=lambda x: (-x["warehouse_count"], x["item_name"]))
 
-	return _materials_payload(raw_materials, sub_assemblies, consumables, filters_echo)
+	return _materials_payload(
+		raw_materials,
+		sub_assemblies,
+		consumables,
+		filters_echo,
+		categories=_category_summary(all_rows, category_order),
+		locations=_material_locations(item_codes, warehouse, item_wh_map, item_value_map),
+		usage_failed=usage_failed,
+	)

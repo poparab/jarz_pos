@@ -1025,3 +1025,227 @@ class TestFinalProductsReservations(unittest.TestCase):
 			patch("jarz_pos.api.reports.frappe.get_traceback", side_effect=broken),
 		):
 			self.assertEqual(({}, [], True), reports._open_order_reservations(["ITEM-M"], None))
+
+
+_FAILED = object()
+
+
+class TestMaterialsReportFilters(unittest.TestCase):
+	"""Categories, locations, usage and the warehouse / include_zero filters."""
+
+	TREE = {
+		"Raw Material": (10, 11),
+		"Packaging": (12, 13),
+		"Labels": (14, 15),
+		"Sub Assemblies": (16, 17),
+		"Consumable": (20, 21),
+	}
+	ITEMS = [
+		{"item_code": "RM-1", "item_name": "flour", "item_group": "Raw Material", "stock_uom": "Kg"},
+		{"item_code": "RM-2", "item_name": "sugar", "item_group": "Raw Material", "stock_uom": "Kg"},
+		{"item_code": "LB-1", "item_name": "Lotus label", "item_group": "Labels", "stock_uom": "Nos"},
+		{"item_code": "PK-1", "item_name": "Jar 330", "item_group": "Packaging", "stock_uom": "Nos"},
+		{"item_code": "CN-1", "item_name": "Tissue", "item_group": "Consumable", "stock_uom": "Nos"},
+		{
+			"item_code": "RM-W",
+			"item_name": "Water (tap)",
+			"item_group": "Raw Material",
+			"stock_uom": "Litre",
+			"is_stock_item": 0,
+		},
+	]
+	#: Item Default store per item.
+	HOMES = {"RM-1": "Raw Material - J", "PK-1": "Raw Material - J", "CN-1": "Consumables - J"}
+	BINS = [
+		{"item_code": "RM-1", "warehouse": "Raw Material - J", "actual_qty": 100, "stock_value": 2000},
+		{"item_code": "LB-1", "warehouse": "Raw Material - J", "actual_qty": 50, "stock_value": 60},
+		{"item_code": "LB-1", "warehouse": "Dokki - J", "actual_qty": -5, "stock_value": -6},
+		{"item_code": "PK-1", "warehouse": "Raw Material - J", "actual_qty": 0, "stock_value": 0},
+		{"item_code": "CN-1", "warehouse": "Consumables - J", "actual_qty": 40, "stock_value": 240},
+		# An empty bin left behind when consumables moved to their own store.
+		{"item_code": "CN-1", "warehouse": "Raw Material - J", "actual_qty": 0, "stock_value": 0},
+	]
+	WAREHOUSES = {
+		"Raw Material - J": {"name": "Raw Material - J", "is_group": 0},
+		"All Warehouses - J": {"name": "All Warehouses - J", "is_group": 1},
+	}
+
+	def _run(self, usage=None, **kwargs):
+		from jarz_pos.api import reports
+
+		tree, bins, whs = self.TREE, self.BINS, self.WAREHOUSES
+		calls = {"usage": []}
+
+		def fake_get_value(doctype, name, fields, as_dict=False):
+			if doctype == "Item Group":
+				b = tree.get(name)
+				return {"lft": b[0], "rgt": b[1]} if b else None
+			if doctype == "Warehouse":
+				return whs.get(name)
+			if doctype == "POS Profile":
+				return {"Dokki": "Dokki - J"}.get(name)
+			raise AssertionError(doctype)
+
+		def fake_get_all(doctype, **kw):
+			f = kw.get("filters") or {}
+			if doctype == "Item Group":
+				return [{"name": n} for n, b in tree.items() if b[0] == f["lft"][1]]
+			if doctype == "Item":
+				return list(self.ITEMS)
+			if doctype == "Bin":
+				rows = bins
+				if "warehouse" in f:
+					rows = [b for b in rows if b["warehouse"] == f["warehouse"]]
+				if "actual_qty" in f:
+					rows = [b for b in rows if b["actual_qty"] != 0]
+				return [dict(b) for b in rows]
+			if doctype == "POS Profile":
+				return [{"name": "Dokki", "warehouse": "Dokki - J"}]
+			raise AssertionError(doctype)
+
+		def fake_sql(query, params=None, *a, **k):
+			if "tabItem Default" in query:
+				return [(c,) for c, wh in self.HOMES.items() if wh == params["warehouse"]]
+			raise AssertionError(query)
+
+		def fake_usage(codes, warehouse, days):
+			calls["usage"].append(warehouse)
+			if usage is _FAILED:
+				return None
+			return usage if usage is not None else {}
+
+		with (
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
+			patch(
+				"jarz_pos.api.reports.frappe.db",
+				SimpleNamespace(get_value=fake_get_value, sql=fake_sql),
+			),
+			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
+			patch("jarz_pos.api.reports._material_usage", side_effect=fake_usage),
+		):
+			result = reports.get_materials_report(**kwargs)
+		return result, calls
+
+	@staticmethod
+	def _rows(result):
+		return {
+			r["item_code"]: r
+			for bucket in ("raw_materials", "sub_assemblies", "consumables")
+			for r in result[bucket]
+		}
+
+	def test_rows_carry_their_root_category(self):
+		result, _ = self._run()
+		rows = self._rows(result)
+		self.assertEqual("Labels", rows["LB-1"]["category"])
+		self.assertEqual("Raw Material", rows["RM-1"]["category"])
+		self.assertEqual("Consumable", rows["CN-1"]["category"])
+		# Labels still feed the legacy raw_materials bucket for older apps.
+		self.assertIn("LB-1", {r["item_code"] for r in result["raw_materials"]})
+		self.assertEqual(
+			["Raw Material", "Labels", "Consumable"], [c["key"] for c in result["categories"]]
+		)
+
+	def test_zero_rows_only_on_request(self):
+		result, _ = self._run()
+		self.assertNotIn("RM-2", self._rows(result))
+		self.assertNotIn("PK-1", self._rows(result))
+
+		result, _ = self._run(include_zero="1")
+		rows = self._rows(result)
+		self.assertEqual("out", rows["RM-2"]["status"])
+		self.assertEqual(0, rows["RM-2"]["total_qty"])
+		# A non-stock item never has a shelf, so it is never "out".
+		self.assertNotIn("RM-W", rows)
+		self.assertTrue(result["filters"]["include_zero"])
+		raw = next(c for c in result["categories"] if c["key"] == "Raw Material")
+		self.assertEqual(1, raw["out_count"])
+
+	def test_usage_gives_days_left_and_low_status(self):
+		# flour: 100 on hand, 600 used in 30 days = 20/day = 5 days left -> low.
+		# Lotus label: 45 on hand, 30 used = 1/day = 45 days -> ok.
+		result, _ = self._run(usage={"RM-1": 600, "LB-1": 30})
+		rows = self._rows(result)
+		self.assertEqual(20.0, rows["RM-1"]["usage_per_day"])
+		self.assertEqual(5.0, rows["RM-1"]["days_left"])
+		self.assertEqual("low", rows["RM-1"]["status"])
+		self.assertEqual("ok", rows["LB-1"]["status"])
+		self.assertEqual(45, rows["LB-1"]["total_qty"])
+		# Nothing used: no rate, no days left, not "low".
+		self.assertIsNone(rows["CN-1"]["days_left"])
+		self.assertEqual(0.0, rows["CN-1"]["usage_per_day"])
+		self.assertEqual(20.0, rows["RM-1"]["valuation_rate"])
+		self.assertEqual({"days": 30, "low_days": 7, "failed": False}, result["usage"])
+
+	def test_failed_usage_read_is_unknown_not_zero(self):
+		from jarz_pos.api import reports
+
+		def broken_sql(*a, **k):
+			raise RuntimeError("db down")
+
+		broken = MagicMock(side_effect=RuntimeError("log down"))
+		with (
+			patch("jarz_pos.api.reports.frappe.db", SimpleNamespace(sql=broken_sql)),
+			patch("jarz_pos.api.reports.frappe.log_error", broken),
+			patch("jarz_pos.api.reports.frappe.logger", broken),
+			patch("jarz_pos.api.reports.frappe.get_traceback", broken),
+			patch("jarz_pos.api.reports.nowdate", return_value="2026-12-05"),
+		):
+			self.assertIsNone(reports._material_usage(["RM-1"], None, 30))
+
+		result, _ = self._run(usage=_FAILED)
+		self.assertTrue(result["usage"]["failed"])
+		row = self._rows(result)["RM-1"]
+		self.assertIsNone(row["usage_per_day"])
+		self.assertIsNone(row["days_left"])
+		self.assertEqual("ok", row["status"])
+
+	def test_warehouse_filter_reads_one_store_and_keeps_every_location(self):
+		result, calls = self._run(warehouse="Raw Material - J", include_zero=1)
+		rows = self._rows(result)
+		self.assertEqual({"Raw Material - J"}, {wh for r in rows.values() for wh in r["warehouse_qty"]})
+		self.assertEqual(50, rows["LB-1"]["total_qty"])
+		# PK-1 lives here and is empty -> out. CN-1 only left an old empty bin
+		# here (it lives in Consumables - J) -> not listed; RM-2 never lived here.
+		self.assertEqual("out", rows["PK-1"]["status"])
+		self.assertNotIn("CN-1", rows)
+		self.assertNotIn("RM-2", rows)
+		self.assertEqual(["Raw Material - J"], calls["usage"])
+		# The location list is company-wide whatever is selected.
+		locs = {loc["warehouse"]: loc for loc in result["locations"]}
+		self.assertEqual({"Raw Material - J", "Dokki - J", "Consumables - J"}, set(locs))
+		self.assertEqual("Dokki", locs["Dokki - J"]["branch"])
+		self.assertEqual(2060.0, locs["Raw Material - J"]["stock_value"])
+		self.assertEqual("Raw Material - J", result["locations"][0]["warehouse"])
+		self.assertEqual("Raw Material - J", result["filters"]["warehouse"])
+
+	def test_store_lists_an_empty_item_it_used_this_month(self):
+		result, _ = self._run(warehouse="Raw Material - J", include_zero=1, usage={"RM-2": 30})
+		rows = self._rows(result)
+		self.assertEqual("out", rows["RM-2"]["status"])
+		self.assertEqual(0.0, rows["RM-2"]["days_left"])
+
+	def test_legacy_branch_filter_still_works(self):
+		result, calls = self._run(branch="Dokki")
+		rows = self._rows(result)
+		self.assertEqual(["LB-1"], list(rows))
+		self.assertEqual(-5, rows["LB-1"]["total_qty"])
+		self.assertEqual("out", rows["LB-1"]["status"])
+		self.assertEqual(["Dokki - J"], calls["usage"])
+
+	def test_bad_warehouse_is_refused(self):
+		import frappe
+
+		def throw(msg, exc=frappe.ValidationError, *a, **k):
+			raise exc(msg)
+
+		with patch("jarz_pos.api.reports.frappe.throw", side_effect=throw):
+			self._bad_warehouse_cases(frappe)
+
+	def _bad_warehouse_cases(self, frappe):
+		with self.assertRaises(frappe.ValidationError):
+			self._run(warehouse="Nowhere - J")
+		with self.assertRaises(frappe.ValidationError):
+			self._run(warehouse="All Warehouses - J")
+		with self.assertRaises(frappe.ValidationError):
+			self._run(branch="Dokki", warehouse="Raw Material - J")
