@@ -54,6 +54,8 @@ from frappe.utils import add_days, get_datetime, getdate, now_datetime
 
 COOKIE = "jarz_device"
 COOKIE_YEARS = 5
+#: Header the Jarz Staff app sends (a stable per-install id) instead of the cookie.
+DEVICE_HEADER = "X-Jarz-Device"
 
 EMPLOYEE_DEVICE_FIELD = "custom_checkin_device"
 EMPLOYEE_REGISTERED_ON_FIELD = "custom_checkin_device_registered_on"
@@ -134,6 +136,15 @@ def classify(
 	return None
 
 
+def _header_token(request) -> str | None:
+	"""The ``X-Jarz-Device`` install id sent by the Jarz Staff app, if well formed."""
+	try:
+		raw = (request.headers.get(DEVICE_HEADER) or "").strip()
+	except Exception:
+		return None
+	return raw if raw and _TOKEN_RE.match(raw) else None
+
+
 def _read_or_issue_token(request) -> str | None:
 	"""The browser's token, minting (and re-setting, to slide expiry) as needed.
 
@@ -146,6 +157,14 @@ def _read_or_issue_token(request) -> str | None:
 			token = raw
 	except Exception:
 		token = None
+
+	if not token:
+		# Jarz Staff app: a native client has no stable cookie jar, so it sends
+		# its install id as a header. Used only when there is no cookie (the
+		# browser path is untouched) and never turned into a cookie.
+		token = _header_token(request)
+		if token:
+			return token
 
 	manager = getattr(frappe.local, "cookie_manager", None)
 	if manager is None:

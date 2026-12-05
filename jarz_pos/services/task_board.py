@@ -959,11 +959,59 @@ def get_board_users() -> list[dict[str, str]]:
 	return users
 
 
+def get_staff_users() -> list[dict[str, str]]:
+	"""Enabled users behind an Active Employee, as ``[{user, full_name}]``.
+
+	Added with the Jarz Staff app (feature ``staff-app``): a cashier, courier or
+	factory worker has no board role but carries their own phone app, so a
+	manager may now hand them a card. Board users are NOT repeated here.
+	"""
+	cache = _cache()
+	if "staff_users" in cache:
+		return cache["staff_users"]
+	board = {row["user"] for row in get_board_users()}
+	try:
+		rows = frappe.db.sql(
+			"""
+            SELECT DISTINCT u.name AS user, u.full_name
+            FROM `tabEmployee` e
+            INNER JOIN `tabUser` u ON u.name = e.user_id
+            WHERE e.status = 'Active'
+              AND IFNULL(e.user_id, '') != ''
+              AND u.enabled = 1
+              AND u.name NOT IN ('Guest', 'Administrator')
+            """,
+			as_dict=True,
+		)
+	except Exception:
+		try:
+			frappe.log_error(
+				frappe.get_traceback(), "task_board: staff user lookup failed", defer_insert=True
+			)
+		except Exception:
+			pass
+		rows = []
+	users = [
+		{"user": r["user"], "full_name": r.get("full_name") or r["user"]}
+		for r in rows or []
+		if r.get("user") and r["user"] not in board
+	]
+	users.sort(key=lambda r: (str(r["full_name"]).lower(), r["user"]))
+	cache["staff_users"] = users
+	return users
+
+
 def is_assignable(user: str | None) -> bool:
-	"""May *user* be put on a card or a subtask? (enabled board user)"""
+	"""May *user* be put on a card or a subtask?
+
+	An enabled board user, or (since the Jarz Staff app) an enabled user with an
+	Active linked Employee. Who may *create or edit* cards is unchanged.
+	"""
 	if not user:
 		return False
-	return any(row["user"] == user for row in get_board_users())
+	if any(row["user"] == user for row in get_board_users()):
+		return True
+	return any(row["user"] == user for row in get_staff_users())
 
 
 def visibility_sql(viewer: Viewer, table: str = "`tabJarz Task`") -> str:

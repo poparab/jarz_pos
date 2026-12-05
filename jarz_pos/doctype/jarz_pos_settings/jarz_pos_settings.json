@@ -118,6 +118,7 @@
   "roster_courier_overtime_multiplier",
   "roster_default_overtime_multiplier",
   "attendance_late_grace_minutes",
+  "enable_staff_checkin_reminders",
   "weekly_count_section",
   "weekly_count_approvers"
  ],
@@ -869,6 +870,13 @@
    "description": "Minutes after a shift's start time before an arrival is reported as late on the attendance screen. NOT the HRMS Shift Type 'late entry grace period', which Desk only exposes once auto-attendance is enabled and which is unset on every shift here. Reporting only: nothing is written to any Attendance or payroll record. 0 means no grace at all."
   },
   {
+   "fieldname": "enable_staff_checkin_reminders",
+   "fieldtype": "Check",
+   "label": "Staff Check-in Reminders",
+   "default": "0",
+   "description": "Every 10 minutes: remind a rostered employee on the Jarz Staff app who has not checked in 15 minutes after shift start (and tell the branch POS devices), escalate to the branch line managers at 45 minutes, and remind to check out 30 minutes after shift end. Each reminder is sent once per employee, day and kind."
+  },
+  {
    "fieldname": "weekly_count_section",
    "fieldtype": "Section Break",
    "label": "Weekly Branch Count"
@@ -884,7 +892,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-14 12:00:00.000000",
+ "modified": "2026-12-05 05:10:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

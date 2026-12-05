@@ -10,6 +10,12 @@ from jarz_pos.services import checkin_location
 
 class EmployeeCheckin(HRMSEmployeeCheckin):
 	def validate_distance_from_shift_location(self):
+		# Courier remote check-out: a flagged employee's Check Out outside the
+		# radius is accepted and recorded as remote. Check In never gets here.
+		if checkin_location.is_remote_checkout_candidate(self) and checkin_location.apply_remote_checkout(
+			self, self._rostered_shift_location()
+		):
+			return
 		# An any-branch employee gets HRMS's rule widened, not replaced: only a
 		# press too far from the rostered branch is re-measured against every
 		# branch. Everybody else keeps HRMS's rule untouched.

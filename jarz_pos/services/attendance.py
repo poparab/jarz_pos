@@ -1106,8 +1106,12 @@ def build_grid(
 	shift_location: str | None = None,
 	employee: str | None = None,
 	today: date_cls | None = None,
+	unrestricted: bool = False,
 ) -> dict[str, Any]:
 	"""Every employee in scope, with one cell per day of the range.
+
+	``unrestricted`` skips the caller's branch scope. Only for a person reading
+	their OWN row (Jarz Staff app); never pass it for a request-supplied employee.
 
 	The roster half mirrors ``roster_service.get_month`` deliberately: same
 	readable-status filter, same "an employee belongs to whichever branches
@@ -1118,7 +1122,7 @@ def build_grid(
 	end = getdate(end)
 	_refuse_long_range(start, end, MAX_GRID_DAYS)
 	today = getdate(today) if today else getdate()
-	allowed = allowed_shift_locations()
+	allowed = None if unrestricted else allowed_shift_locations()
 
 	assignment_filters: dict[str, Any] = {
 		"docstatus": 1,

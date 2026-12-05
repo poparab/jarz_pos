@@ -546,6 +546,16 @@ jobs:
             # boundaries, that the rewrite never raises on its own failures, and
             # that a Shared Device is never approved.
             test_checkin_log_type
+            # Jarz Staff app check-in (staff_checkin): every refusal maps to a
+            # stable code the Arabic UI can show, the X-Jarz-Device header is the
+            # device identity when there is no cookie, a flagged courier's OUT is
+            # accepted anywhere while its IN never is, and staff push tokens never
+            # receive POS order alarms.
+            test_staff_checkin
+            # Jarz Staff self-service: the employee is always the session user
+            # (never a client-supplied id), advance approval runs the real Payment
+            # Entry path, day-off approval writes the roster, no self-approval.
+            test_staff_self_service
             # Module history (Stock Transfer, Cash Transfer, Inventory Count,
             # Shift). Two reasons this must be in CI: the cash transfer history
             # has no marker to filter on and recognises a transfer purely by

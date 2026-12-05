@@ -1303,6 +1303,26 @@ def create_employee_advance_request(payload: str | None = None, **kwargs) -> dic
 	_ensure_can_request()
 	_ensure_hrms()
 
+	data = _parse_filters(payload)
+	data.update(kwargs)
+	return create_advance_draft(data)
+
+
+def create_advance_draft(
+	data: dict[str, Any],
+	*,
+	require_paying_account: bool = True,
+	requested_by: str | None = None,
+) -> dict[str, Any]:
+	"""Create the DRAFT Employee Advance (shared by managers and the Staff app).
+
+	The caller has already passed its own role gate. ``require_paying_account``
+	is False only for an employee's own request (Jarz Staff app): the approver
+	picks the drawer at approval time (``approve_employee_advance(paying_account=)``).
+	``requested_by`` defaults to the session user.
+	"""
+	_ensure_hrms()
+
 	# The SCHEMA precondition comes first, ahead of every input check. Without
 	# the column that records which drawer to pay from, the approve step has no
 	# idea where the cash would come from, so a request created now would be
@@ -1318,9 +1338,6 @@ def create_employee_advance_request(payload: str | None = None, **kwargs) -> dic
 				"create it, then try again."
 			)
 		)
-
-	data = _parse_filters(payload)
-	data.update(kwargs)
 
 	employee = str(data.get("employee") or "").strip()
 	purpose = str(data.get("purpose") or "").strip()
@@ -1341,7 +1358,7 @@ def create_employee_advance_request(payload: str | None = None, **kwargs) -> dic
 		missing.append(_("Amount"))
 	if not purpose:
 		missing.append(_("Purpose"))
-	if not paying_account:
+	if not paying_account and require_paying_account:
 		missing.append(_("Paying account"))
 	if missing:
 		frappe.throw(_("Missing required field(s): {0}.").format(", ".join(missing)))
@@ -1356,7 +1373,8 @@ def create_employee_advance_request(payload: str | None = None, **kwargs) -> dic
 
 	employee_row = _validate_employee(employee)
 	company = str(employee_row.get("company") or "") or _default_company()
-	_validate_paying_account(company, paying_account)
+	if paying_account:
+		_validate_paying_account(company, paying_account)
 
 	pos_profile = str(data.get("pos_profile") or "").strip()
 	if pos_profile and not frappe.db.exists("POS Profile", pos_profile):
@@ -1438,9 +1456,9 @@ def create_employee_advance_request(payload: str | None = None, **kwargs) -> dic
 	)
 
 	stamps = {
-		F_PAYING_ACCOUNT: paying_account,
+		F_PAYING_ACCOUNT: paying_account or None,
 		F_POS_PROFILE: pos_profile or None,
-		F_REQUESTED_BY: frappe.session.user,
+		F_REQUESTED_BY: requested_by or frappe.session.user,
 		# None on a date-only request, which leaves the Time field empty rather
 		# than claiming midnight.
 		F_POSTING_TIME: posting_time,
@@ -1555,7 +1573,7 @@ def _build_and_submit_payment_entry(advance: Any, paying_account: str) -> Any:
 
 
 @frappe.whitelist(allow_guest=False)
-def approve_employee_advance(name: str) -> dict[str, Any]:
+def approve_employee_advance(name: str, paying_account: str | None = None) -> dict[str, Any]:
 	"""Approve a draft advance, submit it, and pay it out in the same request.
 
 	"Approved" and "paid" are one step on purpose. The manager approves with the
@@ -1578,14 +1596,21 @@ def approve_employee_advance(name: str) -> dict[str, Any]:
 			)
 		)
 
+	# The approver may name the drawer here (an employee's own request from the
+	# Staff app is filed without one); otherwise the draft's own account is used.
+	chosen_account = str(paying_account or "").strip()
 	paying_account = (
 		str(doc.get(F_PAYING_ACCOUNT) or "").strip() if _advance_has_field(F_PAYING_ACCOUNT) else ""
 	)
+	if chosen_account:
+		paying_account = chosen_account
+		if _advance_has_field(F_PAYING_ACCOUNT):
+			doc.set(F_PAYING_ACCOUNT, chosen_account)
 	if not paying_account:
 		frappe.throw(
 			_(
-				"Advance {0} has no paying account, so there is nothing to pay it "
-				"from. Reject it and file the request again."
+				"Advance {0} has no paying account. Approve it from the Jarz Staff "
+				"app, where the paying account is picked."
 			).format(name)
 		)
 	company = str(doc.company or "") or _default_company()

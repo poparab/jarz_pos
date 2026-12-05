@@ -225,6 +225,9 @@ after_migrate = [
 	# custom_log_type_note). After ensure_roster_setup: it anchors on
 	# custom_roster_checkin_exempt.
 	"jarz_pos.setup.checkin_device_setup.ensure_checkin_device_fields",
+	# Jarz Staff app: Employee.custom_checkout_anywhere (courier remote check-out)
+	# and the two Employee Checkin columns that record it. Never raises.
+	"jarz_pos.setup.staff_checkin_setup.ensure_staff_checkin_fields",
 	# Task Board: seed the full-access list with the owner account, only while
 	# the list is empty and only if that User exists. Create-only, never raises.
 	"jarz_pos.setup.task_board_setup.ensure_task_board_settings",
@@ -717,6 +720,13 @@ scheduler_events = {
 		# jarz_pos.services.chat_alerts.
 		"* * * * *": [
 			"jarz_pos.services.chat_alerts.check_waiting",
+		],
+		# Jarz Staff app: check-in / check-out reminders (employee, branch POS
+		# devices, line managers). Off until Jarz POS Settings > Staff Check-in
+		# Reminders is ticked; once per (employee, day, kind); never raises. See
+		# jarz_pos.services.staff_checkin_reminders.
+		"*/10 * * * *": [
+			"jarz_pos.services.staff_checkin_reminders.run_staff_checkin_reminders",
 		],
 		# Recurring checklists: generate today's checkpoints, push "due within
 		# the hour" to the floor, overdue / missed to line managers + managers,

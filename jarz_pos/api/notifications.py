@@ -1012,6 +1012,17 @@ def _prune_duplicate_mobile_device_rows(rows: Sequence[dict[str, Any]], keep_nam
 
 _DEVICE_UPDATE_CHANNEL_OVERRIDES = ("Fast", "Normal")
 
+#: Values of ``Jarz Mobile Device.app`` a client may register with.
+MOBILE_DEVICE_APPS = ("pos", "studio", "staff")
+STAFF_APP = "staff"
+
+
+def _user_has_active_employee(user: str) -> bool:
+	"""Jarz Staff devices are for people with an Active linked Employee only."""
+	from jarz_pos.utils.employee_link import resolve_employee_for_user
+
+	return bool(resolve_employee_for_user(user))
+
 
 def _inherit_update_channel_override(
 	rows: Sequence[dict[str, Any]], keep_name: str, user: str, payload: dict[str, Any]
@@ -1092,8 +1103,14 @@ def register_mobile_device(
 	device_name: str | None = None,
 	app_version: str | None = None,
 	pos_profiles: str | None = None,
+	app: str | None = None,
 ) -> dict[str, Any]:
-	"""Register or refresh an FCM token for the signed-in user."""
+	"""Register or refresh an FCM token for the signed-in user.
+
+	``app`` tags the token with the app that registered it ("pos", "studio" or
+	"staff"; blank = legacy POS). Jarz Staff tokens are excluded from every POS
+	push (see ``_get_token_targets_for_users``).
+	"""
 
 	token = (token or "").strip()
 	if not token:
@@ -1106,6 +1123,13 @@ def register_mobile_device(
 	if not user or user == "Guest":
 		frappe.throw("Authentication required to register device")
 
+	app_tag = (app or "").strip().lower()
+	if app_tag:
+		if app_tag not in MOBILE_DEVICE_APPS:
+			frappe.throw(_("Unknown app: {0}").format(app_tag))
+		if app_tag == "staff" and not _user_has_active_employee(user):
+			frappe.throw(_("Your account is not linked to an active employee."))
+
 	try:
 		payload = {
 			"token": token,
@@ -1116,6 +1140,8 @@ def register_mobile_device(
 			"enabled": 1,
 			"pos_profiles": _normalise_pos_profile_payload(pos_profiles),
 		}
+		if app_tag:
+			payload["app"] = app_tag
 
 		doc = _upsert_mobile_device(payload)
 
@@ -1132,6 +1158,7 @@ def register_device_token(
 	device_name: str | None = None,
 	app_version: str | None = None,
 	pos_profiles: str | None = None,
+	app: str | None = None,
 ) -> dict[str, Any]:
 	"""Backward-compatible alias for older mobile and startup callers."""
 
@@ -1141,6 +1168,7 @@ def register_device_token(
 		device_name=device_name,
 		app_version=app_version,
 		pos_profiles=pos_profiles,
+		app=app,
 	)
 
 
@@ -2589,6 +2617,7 @@ def _chunk(items: Sequence[str], size: int) -> Iterable[Sequence[str]]:
 
 def _get_token_targets_for_users(
 	users: Sequence[str],
+	apps: Sequence[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
 	"""Return the enabled tokens for *users*, and each one's platform.
 
@@ -2599,14 +2628,20 @@ def _get_token_targets_for_users(
 	inside Sales Invoice.on_submit. Reading both columns at once also removes
 	the orphan case entirely: every token here provably has a row, because this
 	is the query the tokens came from.
+
+	``apps`` (e.g. ``("staff",)`` or ``("pos", "")``) restricts the lookup to
+	devices registered by those apps; "" means untagged legacy rows. The default
+	``None`` is every device EXCEPT Jarz Staff ones, so no existing POS, courier
+	or Studio push ever reaches an employee's personal phone.
 	"""
 	if not users:
 		return [], {}
 
+	app_column = _mobile_device_has_app_column()
 	rows = frappe.get_all(
 		"Jarz Mobile Device",
 		filters={"user": ["in", list(users)], "enabled": 1},
-		fields=["token", "platform"],
+		fields=["token", "platform", "app"] if app_column else ["token", "platform"],
 		# Deterministic, so a duplicate row for one token cannot resolve to a
 		# different platform run to run.
 		order_by="modified desc",
@@ -2620,10 +2655,24 @@ def _get_token_targets_for_users(
 		token = row.get("token")
 		if not token or token in seen:
 			continue
+		tag = (row.get("app") or "") if app_column else ""
+		if apps is None:
+			if tag == STAFF_APP:
+				continue
+		elif tag not in apps:
+			continue
 		seen.add(token)
 		deduped.append(token)
 		platforms[token] = row.get("platform") or ""
 	return deduped, platforms
+
+
+def _mobile_device_has_app_column() -> bool:
+	"""False before the ``app`` field has been migrated in (stay on the old query)."""
+	try:
+		return bool(frappe.get_meta("Jarz Mobile Device").has_field("app"))
+	except Exception:
+		return False
 
 
 def _get_tokens_for_users(users: Sequence[str]) -> list[str]:
@@ -3294,7 +3343,9 @@ def send_task_notification(
 				"success_count": 0,
 				"failure_count": 0,
 			}
-		if not tokens and not vapid_subs:
+		staff_result = _deliver_to_staff_app(cleaned, title, body, "task", f"/tasks/{name}", name)
+		staff_ok = bool(staff_result.get("success_count"))
+		if not tokens and not vapid_subs and not staff_ok:
 			_log_notification_gap(
 				"Task notification reached no device",
 				(
@@ -3309,8 +3360,12 @@ def send_task_notification(
 			{
 				"ok": bool(fcm_result.get("ok")) or bool(vapid_result.get("ok")),
 				"status": fcm_result.get("status"),
-				"success_count": fcm_result.get("success_count", 0) + vapid_result.get("success_count", 0),
-				"failure_count": fcm_result.get("failure_count", 0) + vapid_result.get("failure_count", 0),
+				"success_count": fcm_result.get("success_count", 0)
+				+ vapid_result.get("success_count", 0)
+				+ staff_result.get("success_count", 0),
+				"failure_count": fcm_result.get("failure_count", 0)
+				+ vapid_result.get("failure_count", 0)
+				+ staff_result.get("failure_count", 0),
 			}
 		)
 		return result
@@ -3322,6 +3377,26 @@ def send_task_notification(
 		result["ok"] = False
 		result["status"] = "failed_exception"
 		return result
+
+
+def _deliver_to_staff_app(
+	users: Sequence[str], title: str, body: str, kind: str, route: str, key: str = ""
+) -> dict[str, Any]:
+	"""Also push to the recipients' Jarz Staff devices (``app='staff'``).
+
+	The POS token lookup excludes staff-app rows by design, so a staff-only
+	assignee would otherwise never hear about a task or checklist. Staff rows
+	and POS rows are disjoint sets, so no token is sent twice. Best effort:
+	never raises.
+	"""
+	try:
+		from jarz_pos.services.staff_push import deliver_staff_push
+
+		return deliver_staff_push(
+			users, title, body, {"kind": kind, "route": route, "key": key}, apps=("staff",)
+		)
+	except Exception:
+		return {"ok": False, "status": "failed_exception", "success_count": 0, "failure_count": 0}
 
 
 # ── Recurring checklists ──────────────────────────────────────────────────────
@@ -3454,7 +3529,11 @@ def send_checklist_notification(
 				"success_count": 0,
 				"failure_count": 0,
 			}
-		if not tokens and not vapid_subs:
+		staff_result = _deliver_to_staff_app(
+			cleaned, _safe_str(title), _safe_str(body), "checklist", "/checklists", _safe_str(key)
+		)
+		staff_ok = bool(staff_result.get("success_count"))
+		if not tokens and not vapid_subs and not staff_ok:
 			_log_notification_gap(
 				"Checklist notification reached no device",
 				(
@@ -3467,8 +3546,12 @@ def send_checklist_notification(
 			{
 				"ok": bool(fcm_result.get("ok")) or bool(vapid_result.get("ok")),
 				"status": fcm_result.get("status"),
-				"success_count": fcm_result.get("success_count", 0) + vapid_result.get("success_count", 0),
-				"failure_count": fcm_result.get("failure_count", 0) + vapid_result.get("failure_count", 0),
+				"success_count": fcm_result.get("success_count", 0)
+				+ vapid_result.get("success_count", 0)
+				+ staff_result.get("success_count", 0),
+				"failure_count": fcm_result.get("failure_count", 0)
+				+ vapid_result.get("failure_count", 0)
+				+ staff_result.get("failure_count", 0),
 			}
 		)
 		return result
@@ -3731,11 +3814,16 @@ def notification_health() -> dict[str, Any]:
 	devices = frappe.get_all(
 		"Jarz Mobile Device",
 		filters={"enabled": 1},
-		fields=["user", "platform", "last_seen"],
+		fields=["user", "platform", "last_seen", "app"],
 		limit_page_length=0,
 	)
 	live: dict[str, list[dict[str, Any]]] = {}
+	staff_app_devices = 0
 	for row in devices:
+		if (row.get("app") or "").strip().lower() == "staff":
+			# Jarz Staff phones never receive POS alerts: not POS coverage.
+			staff_app_devices += 1
+			continue
 		last_seen = row.get("last_seen")
 		age_days = None
 		if last_seen:
@@ -3800,6 +3888,7 @@ def notification_health() -> dict[str, Any]:
 		"generated_at": now.isoformat(),
 		"stale_after_days": stale_after_days,
 		"enabled_devices_total": sum(len(v) for v in live.values()),
+		"staff_app_devices": staff_app_devices,
 		"profiles": profiles_out,
 		# health_check_firebase() also returns resolved/raw/candidate paths for
 		# the service-account file. Those are server filesystem details and have

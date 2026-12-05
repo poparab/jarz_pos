@@ -15,7 +15,8 @@
   "pos_profiles",
   "last_seen",
   "enabled",
-  "update_channel"
+  "update_channel",
+  "app"
  ],
  "fields": [
   {
@@ -82,11 +83,20 @@
    "label": "Update channel",
    "options": "Auto\nFast\nNormal",
    "permlevel": 1
+  },
+  {
+   "description": "Which app registered this token. Blank = legacy POS. Jarz Staff tokens (staff) never receive POS order or approval pushes.",
+   "fieldname": "app",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "App",
+   "options": "\npos\nstudio\nstaff"
   }
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-14 12:00:00",
+ "modified": "2026-12-05 05:10:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Mobile Device",

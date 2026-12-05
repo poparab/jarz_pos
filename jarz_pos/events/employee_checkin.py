@@ -328,6 +328,8 @@ def _enforce_location(doc, shift_location: str | None) -> None:
 
 	if not shift_location:
 		return
+	if checkin_location.apply_remote_checkout(doc, shift_location):
+		return
 	if checkin_location.is_any_branch(doc.employee):
 		checkin_location.widen_rostered_check(doc, shift_location)
 		return

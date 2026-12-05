@@ -149,3 +149,90 @@ def enforce_any_branch(doc) -> str | None:
 		title=_("Too Far From Branch"),
 		exc=CheckinRadiusExceededError,
 	)
+
+
+# ---------------------------------------------------------------------------
+# Courier remote check-out (Employee.custom_checkout_anywhere)
+# ---------------------------------------------------------------------------
+
+#: Employee Check. A flagged employee's Check Out is accepted outside every
+#: geofence; Check In is never widened.
+CHECKOUT_ANYWHERE_FIELD = "custom_checkout_anywhere"
+REMOTE_CHECKOUT_FIELD = "custom_remote_checkout"
+CHECKOUT_DISTANCE_FIELD = "custom_checkout_distance_m"
+
+
+def may_checkout_anywhere(employee: str | None) -> bool:
+	"""Whether this employee may check out outside the geofence. Never raises."""
+	if not employee:
+		return False
+	try:
+		if not frappe.get_meta("Employee").get_field(CHECKOUT_ANYWHERE_FIELD):
+			return False
+		return bool(frappe.db.get_value("Employee", employee, CHECKOUT_ANYWHERE_FIELD))
+	except Exception:
+		return False
+
+
+def is_remote_checkout_candidate(doc) -> bool:
+	"""Cheap pre-check: an OUT press of an employee flagged to check out anywhere."""
+	try:
+		return (doc.get("log_type") or "").upper() == "OUT" and may_checkout_anywhere(doc.get("employee"))
+	except Exception:
+		return False
+
+
+def apply_remote_checkout(doc, shift_location: str | None) -> bool:
+	"""Waive the radius for a flagged employee's Check Out. True = skip the radius rule.
+
+	Only ``log_type == "OUT"`` of a flagged employee is touched (a stale Check
+	Out that ``checkin_log_type`` rewrote to IN arrives here as IN and is
+	geofenced as usual). The distance to the rostered branch (else the nearest
+	measurable one) is stored; the press is flagged remote only when it is
+	outside the radius. Missing coordinates fall through to the normal rule, so
+	"coordinates required" still applies.
+	"""
+	try:
+		if (doc.get("log_type") or "").upper() != "OUT" or not may_checkout_anywhere(doc.employee):
+			return False
+		if not frappe.db.get_single_value("HR Settings", "allow_geolocation_tracking"):
+			return False
+		if not (doc.get("latitude") or doc.get("longitude")):
+			return False
+		if not frappe.get_meta("Employee Checkin").has_field(REMOTE_CHECKOUT_FIELD):
+			return False
+
+		from hrms.hr.utils import get_distance_between_coordinates
+
+		candidates: list[dict[str, Any]] = []
+		if shift_location:
+			row = frappe.db.get_value(
+				"Shift Location",
+				shift_location,
+				["checkin_radius", "latitude", "longitude"],
+				as_dict=True,
+			)
+			if row:
+				candidates.append(dict(row, name=shift_location))
+		if not candidates:
+			candidates = measurable_locations()
+		best: tuple[float, float] | None = None  # (distance, radius)
+		for row in candidates:
+			distance = get_distance_between_coordinates(
+				row["latitude"], row["longitude"], doc.latitude, doc.longitude
+			)
+			if best is None or distance < best[0]:
+				best = (distance, row.get("checkin_radius") or 0)
+		if best is None:
+			return False
+
+		doc.set(CHECKOUT_DISTANCE_FIELD, round(best[0], 1))
+		radius = best[1]
+		if radius <= 0 or best[0] <= radius:
+			# Measurable and inside (or an unmeasured location): the ordinary
+			# rule applies and passes; nothing remote about it.
+			return False
+		doc.set(REMOTE_CHECKOUT_FIELD, 1)
+		return True
+	except Exception:
+		return False

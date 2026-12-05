@@ -533,10 +533,21 @@ def get_board_context() -> dict[str, Any]:
 			"can_view_overview": viewer.can_view_overview,
 			"me": _user_ref(user, {**_names([user]), **names}, viewer.managers),
 			"users": [_user_ref(row["user"], names, viewer.managers) for row in board_users],
+			# Staff-app people (Active Employee, no board role) a card may be handed to.
+			"staff_users": _staff_user_refs(viewer),
 			"branches": branches,
 		}
 	)
 	return base
+
+
+def _staff_user_refs(viewer: tb.Viewer) -> list[dict[str, Any]]:
+	try:
+		rows = tb.get_staff_users()
+		names = {row["user"]: row["full_name"] for row in rows}
+		return [_user_ref(row["user"], names, viewer.managers) for row in rows]
+	except Exception:
+		return []
 
 
 _BOARD_VIEWS = ("all", "mine", "created", "review")
