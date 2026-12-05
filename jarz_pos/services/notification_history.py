@@ -33,6 +33,94 @@ _REFERENCE_KEYS = (
 )
 
 
+# One table for the category filter: (key, exact types, type prefixes), in display
+# order. Anything matching none of them is "other".
+CATEGORY_TABLE: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+	("orders", ("new_invoice", "invoice_accepted", "invoice_cancelled"), ("invoice_", "courier")),
+	(
+		"stock",
+		(
+			"ofd_negative_stock", "negative_stock_reminder", "label_stock_alert",
+			"stock_handover", "branch_count_approval", "branch_count_rejected",
+		),
+		(),
+	),  # fmt: skip
+	("approvals", ("expense_approval_required", "settlement_reminder"), ()),
+	(
+		"shift",
+		("shift_started", "shift_ended", "shift_close_reminder", "shift_force_closed_open_items"),
+		("shift_",),
+	),
+	("tasks", ("task_notification", "checklist_notification", "followup_daily"), ()),
+	("chat", ("chat_waiting",), ()),
+)
+OTHER_CATEGORY = "other"
+CATEGORY_ORDER = tuple(c[0] for c in CATEGORY_TABLE) + (OTHER_CATEGORY,)
+
+
+def category_for(ntype: str | None) -> str:
+	t = (ntype or "").strip()
+	for key, exact, prefixes in CATEGORY_TABLE:
+		if t in exact or any(t.startswith(p) for p in prefixes):
+			return key
+	return OTHER_CATEGORY
+
+
+def category_sql(category: str) -> tuple[str, list[str]]:
+	"""SQL condition + params selecting rows of ``category`` ("other" = none of the table)."""
+	cat = (category or "").strip()
+	if cat == OTHER_CATEGORY:
+		parts, params = [], []
+		for _key, exact, prefixes in CATEGORY_TABLE:
+			if exact:
+				parts.append(f"IFNULL(notification_type,'') NOT IN ({', '.join(['%s'] * len(exact))})")
+				params.extend(exact)
+			for p in prefixes:
+				parts.append("LEFT(IFNULL(notification_type,''), %s) <> %s")
+				params.extend([str(len(p)), p])
+		return "(" + " AND ".join(parts) + ")", params
+	for key, exact, prefixes in CATEGORY_TABLE:
+		if key == cat:
+			parts, params = [], []
+			if exact:
+				parts.append(f"notification_type IN ({', '.join(['%s'] * len(exact))})")
+				params.extend(exact)
+			for p in prefixes:
+				parts.append("LEFT(notification_type, %s) = %s")
+				params.extend([str(len(p)), p])
+			return "(" + " OR ".join(parts) + ")", params
+	return "1=0", []
+
+
+def history_key_for(data_payload: dict[str, Any]) -> str:
+	"""The key a push is recorded under; ``history_key`` in the payload wins."""
+	existing = str((data_payload or {}).get("history_key") or "").strip()
+	if existing:
+		return existing[:140]
+	data = {str(k): ("" if v is None else v) for k, v in (data_payload or {}).items()}
+	nid = str(data.get("notification_id") or "").strip()
+	ref = str(data.get("invoice_id") or data.get("reference") or data.get("reference_name") or "").strip()
+	if nid or ref:
+		return build_key(data, "", "")
+	title, body = _content(data_payload)
+	return build_key(data, title, body)
+
+
+def with_history_key(data_payload: dict[str, Any]) -> dict[str, Any]:
+	"""A COPY of the payload carrying ``history_key``; the original on any problem."""
+	try:
+		if not isinstance(data_payload, dict):
+			return data_payload
+		key = history_key_for(data_payload)
+		if not key or not isinstance(key, str):
+			return data_payload
+		out = dict(data_payload)
+		out["history_key"] = key
+		return out
+	except Exception:
+		return data_payload
+
+
 def _skip_in_tests() -> bool:
 	"""Skip while tests run (CI runs against the live staging site) unless opted in."""
 	try:
@@ -145,7 +233,7 @@ def _record(user_apps: dict[str, str], data_payload: dict[str, Any], title: str,
 	if not user_apps:
 		return 0
 	data = {str(k): ("" if v is None else v) for k, v in (data_payload or {}).items()}
-	key = build_key(data, title, body)
+	key = str(data.get("history_key") or "").strip()[:140] or build_key(data, title, body)
 	ref_dt, ref_name = _reference(data)
 	now = frappe.utils.now_datetime()
 	payload_json = json.dumps(data, default=str, ensure_ascii=False)

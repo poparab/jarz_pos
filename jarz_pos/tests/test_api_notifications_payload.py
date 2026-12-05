@@ -493,7 +493,8 @@ class TestNotificationPayloadContract(unittest.TestCase):
 		self.assertTrue(result["ok"])
 		self.assertEqual(result["status"], "sent")
 		self.assertEqual(result["success_count"], 1)
-		self.assertEqual(message_kwargs["data"], data_payload)
+		# history_key is added by the sender wrapper; everything else is as given.
+		self.assertEqual({k: v for k, v in message_kwargs["data"].items() if k != "history_key"}, data_payload)
 		self.assertEqual(message_kwargs["android"].priority, "high")
 		self.assertIn("notification", message_kwargs)
 		self.assertEqual(message_kwargs["notification"].title, "New Order: Walk-in")

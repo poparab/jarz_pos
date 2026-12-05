@@ -1968,9 +1968,20 @@ def _disable_vapid_subscription(endpoint: str) -> None:
 
 def _send_vapid_notifications(subscriptions: Sequence[str], data_payload: dict[str, Any]) -> dict[str, Any]:
 	"""Send VAPID web push, then record it in the users' notification history."""
+	data_payload = _with_history_key(data_payload)
 	result = _send_vapid_notifications_impl(subscriptions, data_payload)
 	_record_notification_history("vapid", subscriptions, data_payload)
 	return result
+
+
+def _with_history_key(data_payload: dict[str, Any]) -> dict[str, Any]:
+	"""Copy of the payload with ``history_key`` (so a tray tap can mark the row read)."""
+	try:
+		from jarz_pos.services import notification_history
+
+		return notification_history.with_history_key(data_payload)
+	except Exception:
+		return data_payload
 
 
 def _record_notification_history(channel: str, targets: Sequence[str], data_payload: dict[str, Any]) -> None:
@@ -2035,6 +2046,7 @@ def _send_vapid_notifications_impl(subscriptions: Sequence[str], data_payload: d
 			"body": body,
 			"invoice_id": data_payload.get("invoice_id", ""),
 			"notification_id": data_payload.get("notification_id", ""),
+			"history_key": data_payload.get("history_key", ""),
 			"pos_profile": data_payload.get("pos_profile", ""),
 			# Settlement reminders: the service worker tags and links by shop.
 			"customer": data_payload.get("customer", ""),
@@ -2479,6 +2491,7 @@ def _send_fcm_notifications(
 	platforms: dict[str, str] | None = None,
 ) -> dict[str, Any]:
 	"""Send FCM push, then record it in the users' notification history."""
+	data_payload = _with_history_key(data_payload)
 	result = _send_fcm_notifications_impl(tokens, data_payload, platforms)
 	_record_notification_history("fcm", tokens, data_payload)
 	return result
