@@ -98,3 +98,6 @@ jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names
 # Stock handover one person, one side (owner, 2 Dec 2026): the JARZ Side Tester role that may switch the
 # Stock Transfer screen to act as one side for testing. Created only, assigned to nobody. Idempotent.
 jarz_pos.Patches.v1_9.create_side_tester_role
+# Owner loans (owner, 5 Dec 2026): the two liability ledgers (short / long term) the owner's own-pocket payments are
+# booked to, the Jarz POS Settings links to them, and the recorders (Abdelrahman, Reem). Create-only; recorders only while the list is empty. Idempotent.
+jarz_pos.Patches.v1_9.create_owner_loan_accounts

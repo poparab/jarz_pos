@@ -524,6 +524,47 @@ def ensure_posting_time_fields() -> None:
 		_log(f"ensure_posting_time_fields failed: {e}")
 
 
+#: What an owner-loan Journal Entry is. Written only by
+#: ``jarz_pos.services.owner_loans``; the statement and the cancel guard read it.
+OWNER_LOAN_KIND_FIELD = "custom_jarz_owner_loan_kind"
+#: The FIRST option is blank on purpose: Frappe gives a new document the first option of
+#: every Select as its value, which would stamp "Purchase" on every Journal Entry in the
+#: company, not only the ones this feature posts.
+OWNER_LOAN_KINDS = "\nPurchase\nSupplier Payment\nRepayment\nDeposit\nMove"
+
+
+def ensure_journal_entry_owner_loan_kind_field() -> None:
+	"""Ensure ``custom_jarz_owner_loan_kind`` exists on Journal Entry.
+
+	Seeded in ``before_migrate`` rather than by a fixture, for the same reason as
+	:func:`ensure_posting_time_fields`: fixtures sync at the END of a migrate,
+	while the code that writes the field is already serving requests.
+
+	``read_only`` + ``no_copy``: it is provenance stamped by code, not data an
+	operator should type, and an amended or duplicated entry must not inherit
+	the claim that it is an owner-loan movement. Created with the entry, so it
+	needs no ``allow_on_submit``.
+	"""
+	try:
+		if not frappe:
+			return
+		_ensure_custom_field(
+			dt="Journal Entry",
+			fieldname=OWNER_LOAN_KIND_FIELD,
+			label="Owner Loan Kind",
+			fieldtype="Select",
+			options=OWNER_LOAN_KINDS,
+			insert_after="custom_jarz_posting_time",
+			description="Set by the owner-loans feature on the entries it posts.",
+			read_only=1,
+			no_copy=1,
+			print_hide=1,
+			translatable=0,
+		)
+	except Exception as e:  # pragma: no cover - defensive, matches siblings
+		_log(f"ensure_journal_entry_owner_loan_kind_field failed: {e}")
+
+
 def ensure_tracking_fields() -> None:
 	"""Ensure the customer-tracking token exists on Sales Invoice.
 

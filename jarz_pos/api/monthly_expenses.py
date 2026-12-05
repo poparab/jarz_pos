@@ -51,6 +51,7 @@ from jarz_pos.api.expenses import (
 	_serialize_expense,
 	_serialize_payment_sources,
 	cancel_expense,
+	owner_loan_payment_sources,
 )
 from jarz_pos.api.recurring_expenses import (
 	FREQUENCY_MONTHS,
@@ -66,6 +67,7 @@ from jarz_pos.doctype.jarz_employee_penalty.jarz_employee_penalty import (
 	PENALTY_UNITS,
 	convert_penalty,
 )
+from jarz_pos.services import owner_loans
 
 # The two jarz-owned settlement columns on ``Employee Advance``, seeded by
 # ``jarz_pos.setup.employee_link_setup``. Imported, never re-spelled: the
@@ -2296,7 +2298,11 @@ def get_monthly_expenses(month: str | None = None, company: str | None = None) -
 	# `_serialize_payment_sources` names the bucket `category`; the contract's
 	# picker reads `type`. Aliased rather than forked so the ad-hoc expense
 	# screen and this one keep listing exactly the same accounts and balances.
-	payment_sources = _serialize_payment_sources(_cashlike_accounts(company))
+	# A recorder also gets the two "paid by the owner" accounts (category
+	# owner_loan); for anyone else the list is exactly what it was.
+	payment_sources = _serialize_payment_sources(
+		[*_cashlike_accounts(company), *owner_loan_payment_sources(company)]
+	)
 	for source in payment_sources:
 		source["type"] = source.get("category")
 
@@ -2387,6 +2393,12 @@ def _resolve_paying_account(paying_account: str | None, company: str) -> str:
 		_log("monthly_expenses: paying account whitelist")
 		allowed = set()
 	if row["name"] not in allowed:
+		# Paid by the owner: an owner-loan ledger is a valid source for a recorder
+		# and for nobody else (managers included). Read and write agree: the read
+		# path only offers these accounts to a recorder.
+		if owner_loans.is_owner_loan_account(row["name"]):
+			owner_loans.require_recorder()
+			return row["name"]
 		frappe.throw(
 			_(
 				"{0} is not a valid source of money. A payment must be credited to "
@@ -2426,6 +2438,18 @@ def _lock_row(doctype: str, name: str | None) -> None:
 	frappe.db.get_value(doctype, name, "name", ignore=True, for_update=True)
 
 
+def _payment_source_type(account: str) -> str:
+	"""``Owner Loan`` for an owner-loan ledger, else ``Account``.
+
+	A label only: who may use the account was decided in
+	``_resolve_paying_account``, which fails closed. This one fails soft.
+	"""
+	try:
+		return owner_loans.PAYMENT_SOURCE_TYPE if owner_loans.is_owner_loan_account(account) else "Account"
+	except Exception:
+		return "Account"
+
+
 def _create_payment(
 	*,
 	company: str,
@@ -2461,7 +2485,7 @@ def _create_payment(
 			"amount": flt(amount),
 			"reason_account": reason_account,
 			"paying_account": paying_account,
-			"payment_source_type": "Account",
+			"payment_source_type": _payment_source_type(paying_account),
 			"payment_source_label": payment_label,
 			"requires_approval": 0,
 			"remarks": remarks,

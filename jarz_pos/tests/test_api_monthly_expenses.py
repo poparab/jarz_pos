@@ -1416,6 +1416,10 @@ class TestResolvePayingAccount(unittest.TestCase):
 				"_cashlike_accounts",
 				return_value=[_Source(a) for a in cashlike],
 			),
+			# no owner-loan account is configured here (owner-loan sources have their own tests)
+			patch.object(
+				monthly_expenses, "owner_loans", MagicMock(is_owner_loan_account=lambda account: False)
+			),
 		):
 			try:
 				resolved = monthly_expenses._resolve_paying_account(account, "JARZ")

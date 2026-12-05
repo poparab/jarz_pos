@@ -5370,3 +5370,221 @@ class V5ReviewConfirmTest(unittest.TestCase):
 		sent = fn.call_args.kwargs["lines"][0]
 		self.assertEqual((sent["item_qty"], sent["bom_name"]), (36.0, "BOM-JAR-001"))
 		self.assertEqual((draft["lines"][0]["uom"], draft["lines"][0]["qty"]), ("Nos", 36.0))
+
+
+# ── owner loans (feature owner-loans) ──────────────────────────────────────
+
+
+OWNER_OPTIONS = [
+	{"value": "owner_loan:short", "term": "short", "account": "Owner Loan - Short Term - J", "label_en": "Paid by Abdelrahman (short-term loan)", "label_ar": "مدفوع من عبدالرحمن (قرض قصير الأجل)", "balance": 100.0},
+	{"value": "owner_loan:long", "term": "long", "account": "Owner Loan - Long Term - J", "label_en": "Paid by Abdelrahman (long-term loan)", "label_ar": "مدفوع من عبدالرحمن (قرض طويل الأجل)", "balance": 0.0},
+]
+OWNER_INFO = {"lender_en": "Abdelrahman", "lender_ar": "عبدالرحمن", "is_lender": True, "options": OWNER_OPTIONS}
+OWNER_SOURCES = [
+	{"account": "Owner Loan - Short Term - J", "label": "Paid by Abdelrahman (short-term loan)", "category": "owner_loan"},
+	{"account": "Owner Loan - Long Term - J", "label": "Paid by Abdelrahman (long-term loan)", "category": "owner_loan"},
+]
+
+
+class OwnerLoanSchemaTest(unittest.TestCase):
+	def test_options_are_enum_values_only(self):
+		self.assertEqual(a.OWNER_LOAN_OPTIONS, ("owner_loan:short", "owner_loan:long"))
+		self.assertEqual(a._PAY["enum"], ["", "cash", "instapay", "owner_loan:short", "owner_loan:long"])
+
+	def test_no_new_schema_field(self):
+		# the structured-output grammar is near its size limit: the header keeps exactly its fields
+		header = a._ITEM["properties"]["header"]["properties"]
+		self.assertIn("payment_option", header)
+		self.assertFalse([k for k in header if "owner" in k or "loan" in k])
+
+	def test_prompt_carries_the_rule_and_the_wording(self):
+		self.assertIn("34. Owner loan", a.SYSTEM_PROMPT)
+		for needle in ("owner_loan:short", "owner_loan:long", "من جيبي", "عبدالرحمن دفعها", "ask_back", "OWNER LOAN"):
+			self.assertIn(needle, a.SYSTEM_PROMPT)
+
+
+class OwnerLoanContextTest(unittest.TestCase):
+	def test_context_block_names_lender_and_whether_the_user_is_him(self):
+		text = a.build_context_text(ctx(owner_loan=OWNER_INFO, owner_loan_options=OWNER_OPTIONS))
+		self.assertIn("OWNER LOAN: lender = Abdelrahman / عبدالرحمن; the current user IS the lender.", text)
+		self.assertIn("owner_loan:short = Paid by Abdelrahman (short-term loan)", text)
+		text = a.build_context_text(ctx(owner_loan={**OWNER_INFO, "is_lender": False}))
+		self.assertIn("the current user is NOT the lender", text)
+
+	def test_no_block_for_a_user_who_is_not_a_recorder(self):
+		self.assertNotIn("OWNER LOAN", a.build_context_text(ctx()))
+		self.assertNotIn("OWNER LOAN", a.build_context_text(ctx(owner_loan={})))
+
+	def test_no_block_when_no_kind_can_use_it(self):
+		kinds = {k: False for k in ctx()["kinds"]}
+		self.assertNotIn("OWNER LOAN", a.build_context_text(ctx(kinds=kinds, owner_loan=OWNER_INFO)))
+
+	def test_owner_loan_context_for_a_recorder(self):
+		svc = a.owner_loans_svc
+		with (
+			mock.patch.object(svc, "is_recorder", return_value=True),
+			mock.patch.object(svc, "lender_names", return_value=("Abdelrahman", "عبدالرحمن")),
+			mock.patch.object(svc, "is_lender", return_value=False),
+			mock.patch.object(svc, "payment_options", return_value=OWNER_OPTIONS),
+		):
+			info = a.owner_loan_context("reem@x")
+		self.assertEqual(info, {"lender_en": "Abdelrahman", "lender_ar": "عبدالرحمن", "is_lender": False, "options": OWNER_OPTIONS})
+
+	def test_owner_loan_context_is_empty_for_a_manager_who_is_not_listed(self):
+		svc = a.owner_loans_svc
+		with mock.patch.object(svc, "is_recorder", return_value=False), mock.patch.object(svc, "payment_options") as opts:
+			self.assertEqual(a.owner_loan_context("manager@x"), {})
+		opts.assert_not_called()
+
+	def test_owner_loan_context_fails_closed(self):
+		svc = a.owner_loans_svc
+		with mock.patch.object(svc, "is_recorder", side_effect=RuntimeError("db down")), mock.patch.object(a, "_log_lookup"):
+			self.assertEqual(a.owner_loan_context("abdel@x"), {})
+
+	def test_bootstrap_carries_the_options_next_to_the_expense_sources(self):
+		fake = types.ModuleType("jarz_pos.api.expenses")
+		fake._current_user_pos_profile_names = lambda: ["Nasr City"]
+		with (
+			mock.patch.dict(sys.modules, {"jarz_pos.api.expenses": fake}),
+			mock.patch.object(frappe, "get_roles", return_value=["Sales User"], create=True),
+			mock.patch.object(a, "user_profiles", return_value={"Nasr City": "Nasr City - J"}),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch("jarz_pos.api.expenses", fake, create=True),
+			mock.patch.object(a, "owner_loan_context", return_value=OWNER_INFO),
+		):
+			out = a.bootstrap("abdel@x")
+		self.assertEqual(out["owner_loan_options"], OWNER_OPTIONS)
+		with (
+			mock.patch.dict(sys.modules, {"jarz_pos.api.expenses": fake}),
+			mock.patch.object(frappe, "get_roles", return_value=["Sales User"], create=True),
+			mock.patch.object(a, "user_profiles", return_value={"Nasr City": "Nasr City - J"}),
+			mock.patch.object(a, "today", return_value=TODAY),
+			mock.patch("jarz_pos.api.expenses", fake, create=True),
+			mock.patch.object(a, "owner_loan_context", return_value={}),
+		):
+			self.assertEqual(a.bootstrap("staff@x")["owner_loan_options"], [])
+
+
+class OwnerLoanPostprocessTest(unittest.TestCase):
+	recorder = {"owner_loan": OWNER_INFO, "owner_loan_options": OWNER_OPTIONS}
+
+	def test_a_recorder_keeps_the_option_on_a_paid_purchase(self):
+		d = a.postprocess(purchase_raw(payment_option="owner_loan:long"), ctx(**self.recorder))["draft"]
+		self.assertEqual((d["is_paid"], d["payment_option"]), (1, "owner_loan:long"))
+
+	def test_a_non_recorder_is_dropped_with_a_warning_and_never_defaults_to_cash(self):
+		out = a.postprocess(purchase_raw(payment_option="owner_loan:short"), ctx())
+		d = out["draft"]
+		self.assertEqual((d["is_paid"], d["payment_option"]), (1, ""))
+		self.assertTrue(any("owner's own money" in w for w in out["warnings"]))
+
+	def test_an_unpaid_bill_never_carries_the_option(self):
+		d = a.postprocess(purchase_raw(is_paid=False, payment_option="owner_loan:short"), ctx(**self.recorder))["draft"]
+		self.assertIsNone(d["payment_option"])
+
+	def test_plain_options_are_unchanged(self):
+		self.assertEqual(a.postprocess(purchase_raw(payment_option="instapay"), ctx())["draft"]["payment_option"], "instapay")
+		self.assertEqual(a.postprocess(purchase_raw(payment_option=""), ctx())["draft"]["payment_option"], "cash")
+
+	def test_supplier_payment_for_a_recorder(self):
+		d = a.postprocess(payment_raw(payment_option="owner_loan:short"), ctx(**self.recorder))["draft"]
+		self.assertEqual(d["payment_option"], "owner_loan:short")
+
+	def test_supplier_payment_for_a_non_recorder_is_dropped(self):
+		out = a.postprocess(payment_raw(payment_option="owner_loan:long"), ctx())
+		self.assertEqual(out["draft"]["payment_option"], "")
+		self.assertTrue(any("owner's own money" in w for w in out["warnings"]))
+
+	def test_a_sales_order_never_reads_the_option(self):
+		self.assertEqual(a._payment_option("owner_loan:short", ctx(), [])[0], None)
+
+	def test_expense_source_for_a_staff_recorder_is_kept(self):
+		raw = {
+			"kind": "expense",
+			"expense": {"amount": 50, "reason_account": "Rent - J", "paying_account": "Owner Loan - Short Term - J", "expense_date": "", "remarks": "", "period_from": "", "period_to": ""},
+		}
+		d = a.postprocess(raw, ctx(payment_sources=[*ctx()["payment_sources"], *OWNER_SOURCES]))["draft"]
+		self.assertEqual(d["paying_account"], "Owner Loan - Short Term - J")
+
+	def test_expense_source_is_dropped_when_the_user_is_not_offered_it(self):
+		raw = {
+			"kind": "expense",
+			"expense": {"amount": 50, "reason_account": "Rent - J", "paying_account": "Owner Loan - Short Term - J", "expense_date": "", "remarks": "", "period_from": "", "period_to": ""},
+		}
+		out = a.postprocess(raw, ctx(is_manager=True))
+		self.assertIsNone(out["draft"]["paying_account"])
+		self.assertTrue(any("Owner Loan - Short Term - J" in w for w in out["warnings"]))
+
+
+class OwnerLoanConfirmTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def test_purchase_confirm_passes_the_option_to_the_endpoint(self):
+		doc = FakeDoc("purchase_invoice")
+		fn = mock.Mock(return_value={"success": True, "purchase_invoice": "PINV-1", "journal_entry": "ACC-JV-1"})
+		draft = {
+			"supplier": "SUP-1",
+			"posting_date": TODAY,
+			"is_paid": 1,
+			"payment_option": "owner_loan:long",
+			"lines": [{"source_text": "لبن", "item_code": "MILK", "qty": 10, "uom": "Carton", "rate": 30}],
+		}
+		with mock.patch.object(a.owner_loans_svc, "require_recorder"):
+			out, _l = self.run_confirm(doc, draft, {("purchase", "create_purchase_invoice"): fn})
+		kw = fn.call_args.kwargs
+		self.assertEqual((kw["is_paid"], kw["payment_option"], kw["idempotency_key"]), (1, "owner_loan:long", doc.name))
+		self.assertEqual(out["result_name"], "PINV-1")
+
+	def test_purchase_confirm_refuses_a_non_recorder_before_the_endpoint(self):
+		doc = FakeDoc("purchase_invoice")
+		fn = mock.Mock()
+		draft = {"supplier": "SUP-1", "is_paid": 1, "payment_option": "owner_loan:short", "lines": [{"item_code": "MILK", "qty": 1, "uom": "Carton", "rate": 3}]}
+		with mock.patch.object(a.owner_loans_svc, "require_recorder", side_effect=Thrown("recorders only")), self.assertRaises(Thrown):
+			self.run_confirm(doc, draft, {("purchase", "create_purchase_invoice"): fn})
+		fn.assert_not_called()
+		self.assertNotEqual(doc.status, "Confirmed")
+
+	def test_a_paid_purchase_whose_option_was_dropped_is_not_posted(self):
+		doc = FakeDoc("purchase_invoice")
+		fn = mock.Mock()
+		draft = {"supplier": "SUP-1", "is_paid": 1, "payment_option": "", "lines": [{"item_code": "MILK", "qty": 1, "uom": "Carton", "rate": 3}]}
+		with self.assertRaises(Thrown):
+			self.run_confirm(doc, draft, {("purchase", "create_purchase_invoice"): fn})
+		fn.assert_not_called()
+
+	def pay(self, doc, draft, fn, invoices=INVOICES):
+		with mock.patch.object(a, "outstanding_invoices", return_value=invoices):
+			return self.run_confirm(doc, draft, {("purchase", "pay_purchase_invoice"): fn})
+
+	def test_supplier_payment_by_the_owner_is_a_journal_entry(self):
+		doc = FakeDoc("supplier_payment")
+		fn = mock.Mock(side_effect=[{"payment_entry": None, "journal_entry": "ACC-JV-1"}, {"payment_entry": None, "journal_entry": "ACC-JV-2"}])
+		draft = {"supplier": "SUP-1", "amount": 5000, "payment_option": "owner_loan:short", "posting_date": TODAY}
+		with mock.patch.object(a.owner_loans_svc, "require_recorder"):
+			out, _l = self.pay(doc, draft, fn)
+		self.assertEqual([c.kwargs["payment_option"] for c in fn.call_args_list], ["owner_loan:short", "owner_loan:short"])
+		self.assertEqual((out["result_doctype"], out["result_name"]), ("Journal Entry", "ACC-JV-1"))
+		self.assertIn("ACC-JV-2", out["message"])
+		self.assertEqual(doc.status, "Confirmed")
+
+	def test_supplier_payment_by_a_non_recorder_never_reaches_the_endpoint(self):
+		doc = FakeDoc("supplier_payment")
+		fn = mock.Mock()
+		draft = {"supplier": "SUP-1", "amount": 500, "payment_option": "owner_loan:long"}
+		with mock.patch.object(a.owner_loans_svc, "require_recorder", side_effect=Thrown("recorders only")), self.assertRaises(Thrown):
+			self.pay(doc, draft, fn)
+		fn.assert_not_called()
+
+	def test_a_plain_supplier_payment_is_still_a_payment_entry(self):
+		doc = FakeDoc("supplier_payment")
+		fn = mock.Mock(return_value={"payment_entry": "ACC-PAY-1"})
+		out, _l = self.pay(doc, {"supplier": "SUP-1", "amount": 1500, "payment_option": "cash"}, fn)
+		self.assertEqual(out["result_doctype"], "Payment Entry")
+		self.assertEqual(out["result_name"], "ACC-PAY-1")
+
+	def test_an_unknown_option_is_still_refused(self):
+		doc = FakeDoc("supplier_payment")
+		fn = mock.Mock()
+		with self.assertRaises(Thrown):
+			self.pay(doc, {"supplier": "SUP-1", "amount": 10, "payment_option": "owner_loan:medium"}, fn)
+		fn.assert_not_called()

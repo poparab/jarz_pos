@@ -171,11 +171,20 @@ class CapTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+	def setUp(self):
+		# Nobody in these cases is an owner-loan recorder (that gate has its own tests below).
+		patcher = mock.patch.object(ask.owner_loans, "is_recorder", return_value=False)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
 	def tools(self, a):
 		return [n for n in ask.TOOL_NAMES if a.allows(n)]
 
-	def test_manager_gets_everything(self):
-		self.assertEqual(self.tools(access(MANAGER)), list(ask.TOOL_NAMES))
+	def test_manager_gets_everything_but_the_owner_loans(self):
+		# A role, even JARZ Manager, never opens get_owner_loans: only the listed recorders do.
+		self.assertEqual(
+			self.tools(access(MANAGER)), [n for n in ask.TOOL_NAMES if n != "get_owner_loans"]
+		)
 
 	def test_line_manager(self):
 		got = self.tools(access(LINE, profiles={"Dokki": "Dokki - J"}))
@@ -576,7 +585,8 @@ class LoopTests(unittest.TestCase):
 		self.assertEqual(call["max_tokens"], 6000)
 		self.assertEqual(call["extra_body"], {"output_config": {"effort": "medium"}})
 		self.assertNotIn("thinking", call)
-		self.assertEqual({t["name"] for t in call["tools"]}, set(ask.TOOL_NAMES))
+		# a manager is offered every tool except the owner-loan one (only the listed recorders get that)
+		self.assertEqual({t["name"] for t in call["tools"]}, set(ask.TOOL_NAMES) - {"get_owner_loans"})
 		for tool in call["tools"]:
 			self.assertEqual(tool["input_schema"]["type"], "object")
 
@@ -2114,3 +2124,77 @@ class V7TaskTests(unittest.TestCase):
 		self.assertIn("get_task_detail", text)
 		self.assertIn("4", ask.summarize_call("get_tasks", {}, {"total": 4, "overdue": 1}))
 		self.assertNotIn("\n", ask.summarize_call("get_task_detail", {}, {"title": "x", "status": "Done"}))
+
+
+# ── owner loans (feature owner-loans) ──────────────────────────────────────
+
+
+class OwnerLoansToolTests(unittest.TestCase):
+	"""``get_owner_loans`` is for the listed recorders only: no role opens it."""
+
+	def test_a_manager_who_is_not_a_recorder_is_not_offered_it(self):
+		with mock.patch.object(ask.owner_loans, "is_recorder", return_value=False):
+			a = access(MANAGER)
+			self.assertFalse(a.allows("get_owner_loans"))
+			self.assertEqual(ask.run_tool(a, "get_owner_loans", {}), {"error": "not allowed"})
+
+	def test_a_recorder_is_offered_it_and_the_gate_asks_about_that_user(self):
+		with mock.patch.object(ask.owner_loans, "is_recorder", return_value=True) as gate:
+			a = access(NOBODY)
+			self.assertTrue(a.allows("get_owner_loans"))
+		gate.assert_called_with("someone@example.com")
+
+	def test_the_gate_fails_closed(self):
+		with (
+			mock.patch.object(ask.owner_loans, "is_recorder", side_effect=RuntimeError("db down")),
+			mock.patch.object(ask, "_log"),
+		):
+			self.assertFalse(access(MANAGER).allows("get_owner_loans"))
+
+	def test_a_blocked_call_never_runs_the_tool(self):
+		with (
+			mock.patch.object(ask.owner_loans, "is_recorder", return_value=False),
+			mock.patch.dict(ask.TOOL_FUNCS, {"get_owner_loans": mock.Mock(side_effect=AssertionError("ran"))}),
+		):
+			self.assertEqual(ask.run_tool(access(MANAGER), "get_owner_loans", {}), {"error": "not allowed"})
+
+	def test_the_tool_returns_balances_and_the_latest_rows(self):
+		rows = [
+			{"posting_date": "2026-12-05", "term": "short", "kind": "repayment", "borrowed": 0.0, "repaid": 400.0, "remarks": "back"},
+			{"posting_date": "2026-12-04", "term": "long", "kind": "purchase", "borrowed": 114.0, "repaid": 0.0, "remarks": "milk"},
+		]
+		options = [
+			{"term": "short", "balance": 600.0},
+			{"term": "long", "balance": 114.0},
+		]
+		with (
+			mock.patch.object(ask.owner_loans, "is_recorder", return_value=True),
+			mock.patch.object(ask.owner_loans, "require_recorder"),
+			mock.patch.object(ask.owner_loans, "lender_names", return_value=("Abdelrahman", "عبدالرحمن")),
+			mock.patch.object(ask.owner_loans, "payment_options", return_value=options),
+			mock.patch("jarz_pos.api.owner_loans.statement_rows", return_value=(rows, 12)),
+		):
+			out = ask.run_tool(access(NOBODY), "get_owner_loans", {})
+		self.assertEqual(
+			(out["lender"], out["short_term_owed"], out["long_term_owed"], out["total_owed"]),
+			("Abdelrahman", 600.0, 114.0, 714.0),
+		)
+		self.assertEqual(out["movements_total"], 12)
+		self.assertEqual(out["recent"][0], {"date": "2026-12-05", "term": "short", "kind": "repayment", "borrowed": 0.0, "repaid": 400.0, "note": "back"})
+
+	def test_the_tool_itself_refuses_a_non_recorder_even_if_called_directly(self):
+		with (
+			mock.patch.object(ask.owner_loans, "require_recorder", side_effect=frappe.PermissionError),
+			mock.patch("jarz_pos.api.owner_loans.statement_rows") as rows,
+		):
+			with self.assertRaises(frappe.PermissionError):
+				ask.tool_get_owner_loans(access(MANAGER), {})
+		rows.assert_not_called()
+
+	def test_it_is_defined_and_summarised_in_both_languages(self):
+		self.assertIn("get_owner_loans", ask.TOOL_DEFS)
+		self.assertIn("get_owner_loans", ask.TOOL_FUNCS)
+		self.assertEqual(ask.TOOL_NAMES[-1], "calculate")
+		result = {"lender": "Abdelrahman", "total_owed": 714.0}
+		self.assertIn("714", ask.summarize_call("get_owner_loans", {}, result))
+		self.assertIn("714", ask._summarize_call_en("get_owner_loans", {}, result))

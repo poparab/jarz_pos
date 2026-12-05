@@ -109,6 +109,10 @@ before_migrate = [
 	# Field whose name differs from the fixture's, so seeding first would only
 	# hand it something to delete.
 	"jarz_pos.utils.cleanup.ensure_posting_time_fields",
+	# Journal Entry owner-loan kind (Purchase / Supplier Payment / Repayment /
+	# Deposit / Move). Before_migrate for the same reason as the line above: the
+	# code that stamps it is serving before fixtures sync.
+	"jarz_pos.utils.cleanup.ensure_journal_entry_owner_loan_kind_field",
 	# Account flag that makes the Expenses screen ask which period a bill
 	# covers (paid ads). Before fixtures for the same reason as the line above.
 	"jarz_pos.utils.cleanup.ensure_account_requires_period_field",

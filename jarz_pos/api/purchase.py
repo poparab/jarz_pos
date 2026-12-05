@@ -6,6 +6,7 @@ import frappe
 from frappe import _
 
 from jarz_pos.constants import PAYMENT_MODES, PRICE_LISTS, ROLES
+from jarz_pos.services import owner_loans
 from jarz_pos.utils.posting_datetime import (
 	apply_ledger_posting_datetime,
 	apply_stock_posting_datetime,
@@ -726,8 +727,19 @@ def create_purchase_invoice(
 	calculated invoice total differs by more than ``max(1, 1%)`` the purchase is
 	refused before submit (the draft is removed, so the idempotency key is not
 	burned and a corrected retry with the same key is accepted).
+
+	``payment_option`` ``owner_loan:short`` / ``owner_loan:long`` (with ``is_paid``)
+	means the owner paid it from his own pocket. Only an owner-loan recorder may
+	say so (PermissionError for anyone else, managers included, before anything is
+	read or written). The invoice is submitted UNPAID and then settled by a Journal
+	Entry against it (Dr the payable / Cr the owner-loan account), in the same
+	request: if the entry fails the whole call fails, so there is never a purchase
+	half-paid. The response carries ``journal_entry``.
 	"""
 	_ensure_manager_access()
+	owner_term = owner_loans.term_from_option(payment_option)
+	if owner_term:
+		owner_loans.require_recorder()
 	if not supplier:
 		frappe.throw(_("Supplier is required"))
 	items = _coerce_rows(items)
@@ -755,6 +767,9 @@ def create_purchase_invoice(
 				"success": True,
 				"purchase_invoice": existing["name"],
 				"payment_entry": None,
+				"journal_entry": owner_loans.journal_entry_for_invoice(existing["name"])
+				if owner_term and int(is_paid or 0)
+				else None,
 				"status": existing.get("status"),
 				"outstanding_amount": existing.get("outstanding_amount"),
 				"deduplicated": True,
@@ -924,7 +939,10 @@ def create_purchase_invoice(
 	# Same fix as above: the old `except Exception` caught the "no account
 	# resolved" throw, left is_paid unset, and submitted the invoice as an open
 	# payable — after the operator had already handed over the cash.
-	if int(is_paid or 0):
+	#
+	# Not for an owner-loan purchase: that invoice stays UNPAID (is_paid = 0, set
+	# explicitly above) and is settled by a Journal Entry after submit, below.
+	if int(is_paid or 0) and not owner_term:
 		opt_raw = (payment_option or "cash").strip()
 		opt_lower = opt_raw.lower()
 		mop: str | None = None
@@ -998,6 +1016,19 @@ def create_purchase_invoice(
 
 	pi.submit()
 
+	journal_entry: str | None = None
+	if owner_term and int(is_paid or 0):
+		# Settle the just-submitted invoice with the owner's money. No try/except:
+		# any failure propagates and the request rolls back with the invoice.
+		pi.reload()
+		owed_now = float(pi.outstanding_amount or 0)
+		if owed_now > 0:
+			je = owner_loans.settle_purchase_invoice(
+				pi, owner_term, owed_now, posting_date, kind=owner_loans.KIND_PURCHASE
+			)
+			journal_entry = je.name
+			pi.reload()
+
 	# Close the loop for whoever asked for these goods. Runs after submit so the
 	# request lines already carry the received_qty ERPNext just wrote.
 	linked_request_items = [
@@ -1012,6 +1043,7 @@ def create_purchase_invoice(
 		"success": True,
 		"purchase_invoice": pi.name,
 		"payment_entry": None,
+		"journal_entry": journal_entry,
 		"status": pi.status,
 		"outstanding_amount": pi.outstanding_amount,
 		"deduplicated": False,
@@ -1453,10 +1485,23 @@ def pay_purchase_invoice(
 
 	The counterpart to buying on supplier terms: `create_purchase_invoice` with
 	``is_paid=0`` leaves a payable, and this is how it gets cleared later.
+
+	``payment_option`` ``owner_loan:short`` / ``owner_loan:long``: the owner paid
+	it from his own pocket. Recorders only (PermissionError for anyone else); a
+	Journal Entry for ``amount`` against the invoice (Dr the payable / Cr the
+	owner-loan account) replaces the Payment Entry, and the response carries
+	``journal_entry`` with ``payment_entry`` None.
 	"""
 	_ensure_manager_access()
+	owner_term = owner_loans.term_from_option(payment_option)
+	if owner_term:
+		owner_loans.require_recorder()
 	if not purchase_invoice:
 		frappe.throw(_("Purchase Invoice is required"))
+
+	if owner_term:
+		# Two simultaneous owner payments must not both see the same outstanding.
+		frappe.db.get_value("Purchase Invoice", purchase_invoice, "name", for_update=True)
 
 	pi = frappe.get_doc("Purchase Invoice", purchase_invoice)
 	if pi.docstatus != 1:
@@ -1470,6 +1515,20 @@ def pay_purchase_invoice(
 		frappe.throw(_("Payment amount must be greater than zero."))
 	if pay_amount - outstanding > 0.005:
 		frappe.throw(_("Payment of {0} exceeds the outstanding {1}.").format(pay_amount, outstanding))
+
+	if owner_term:
+		je = owner_loans.settle_purchase_invoice(
+			pi, owner_term, pay_amount, posting_date, kind=owner_loans.KIND_SUPPLIER_PAYMENT
+		)
+		pi.reload()
+		return {
+			"success": True,
+			"payment_entry": None,
+			"journal_entry": je.name,
+			"purchase_invoice": pi.name,
+			"status": pi.status,
+			"outstanding_amount": pi.outstanding_amount,
+		}
 
 	account = _resolve_payment_account(payment_option, pi.company)
 	mode = _resolve_payment_mode(payment_option, pi.company)
@@ -1497,6 +1556,7 @@ def pay_purchase_invoice(
 	return {
 		"success": True,
 		"payment_entry": pe.name,
+		"journal_entry": None,
 		"purchase_invoice": pi.name,
 		"status": pi.status,
 		"outstanding_amount": pi.outstanding_amount,
@@ -1650,6 +1710,9 @@ def _resolve_custody_option(payment_option: str | None, company: str | None) -> 
 
 
 def _resolve_payment_account(payment_option: str | None, company: str) -> str:
+	if str(payment_option or "").strip().lower().startswith(owner_loans.OPTION_PREFIX):
+		# An owner-loan option has no cash account; falling through would pay it from the till.
+		frappe.throw(_("An owner-loan payment cannot be posted this way."))
 	opt_raw = (payment_option or "cash").strip()
 	opt_lower = opt_raw.lower()
 	account: str | None = None

@@ -931,6 +931,16 @@ jobs:
             # customers, active/inactive split, per-customer public-code limit,
             # used-code rows, and a query count that does not grow per customer.
             test_promo_lookup
+            # Owner loans (feature owner-loans): money the owner pays from his own
+            # pocket. Mocked, no site: the recorder gate (a System Manager / JARZ
+            # Manager who is not listed is refused on every entry point, and a
+            # lookup error refuses too), repay / move never take a term below zero
+            # and read the balance under a lock, cancel only repayments / deposits
+            # / moves, an owner-paid purchase is submitted unpaid and settled by a
+            # Journal Entry that references the invoice, the expense and monthly
+            # expense routing, and the statement's kinds. The real-database
+            # accounting test inside it runs only with JARZ_REAL_DB_TESTS=1.
+            test_api_owner_loans
           )
           rc=0
           for m in "${MODULES[@]}"; do

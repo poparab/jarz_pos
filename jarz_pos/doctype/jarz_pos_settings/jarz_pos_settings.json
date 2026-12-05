@@ -123,7 +123,15 @@
   "weekly_count_approvers",
   "shift_close_gates_section",
   "disable_shift_close_gates",
-  "owner_alert_recipients"
+  "owner_alert_recipients",
+  "owner_loans_section",
+  "owner_loan_lender_name",
+  "owner_loan_lender_name_ar",
+  "owner_loan_lender_user",
+  "column_break_owner_loans",
+  "owner_loan_short_term_account",
+  "owner_loan_long_term_account",
+  "owner_loan_recorders"
  ],
  "fields": [
   {
@@ -909,12 +917,64 @@
    "fieldtype": "Table",
    "label": "Owner Alert Recipients",
    "options": "Jarz Weekly Count Approver"
+  },
+  {
+   "description": "The owner pays company purchases and expenses from his own pocket and is paid back later. The company owes him that money: a liability, kept on the two accounts below. Only the people listed here can record, see or settle owner loans (not even a System Manager unless listed).",
+   "fieldname": "owner_loans_section",
+   "fieldtype": "Section Break",
+   "label": "Owner loans"
+  },
+  {
+   "default": "Abdelrahman",
+   "description": "Shown in English to the people who record owner loans.",
+   "fieldname": "owner_loan_lender_name",
+   "fieldtype": "Data",
+   "label": "Lender Name"
+  },
+  {
+   "default": "عبدالرحمن",
+   "description": "Shown in Arabic to the people who record owner loans.",
+   "fieldname": "owner_loan_lender_name_ar",
+   "fieldtype": "Data",
+   "label": "Lender Name (Arabic)"
+  },
+  {
+   "description": "The lender's own login. The assistant uses it to tell \"from my pocket\" said by the lender (an owner loan) from the same words said by anyone else.",
+   "fieldname": "owner_loan_lender_user",
+   "fieldtype": "Link",
+   "label": "Lender User",
+   "options": "User"
+  },
+  {
+   "fieldname": "column_break_owner_loans",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Liability account for money the owner lent that he will want back as soon as there is cash. Created by the owner-loans patch.",
+   "fieldname": "owner_loan_short_term_account",
+   "fieldtype": "Link",
+   "label": "Short-term Owner Loan Account",
+   "options": "Account"
+  },
+  {
+   "description": "Liability account for money the owner lent that he will take back some day. Created by the owner-loans patch.",
+   "fieldname": "owner_loan_long_term_account",
+   "fieldtype": "Link",
+   "label": "Long-term Owner Loan Account",
+   "options": "Account"
+  },
+  {
+   "description": "Who may record, see and settle owner loans. Seeded with the owner and Reem. Nobody else, whatever their role.",
+   "fieldname": "owner_loan_recorders",
+   "fieldtype": "Table",
+   "label": "Owner Loan Recorders",
+   "options": "Jarz Weekly Count Approver"
   }
  ],
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-05 12:00:00.000000",
+ "modified": "2026-12-05 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

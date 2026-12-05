@@ -28,6 +28,7 @@ from jarz_pos.services import assistant_lang as lang_mod
 from jarz_pos.services import assistant_shortage as shortage
 from jarz_pos.services import assistant_tasks as tasks_mod
 from jarz_pos.services import assistant_units as units
+from jarz_pos.services import owner_loans as owner_loans_svc
 
 pick = lang_mod.pick
 REQUEST ="Jarz Assistant Request"
@@ -72,6 +73,9 @@ QUESTION_KINDS = ("stock_question", "business_question", "ask")
 ALL_KINDS = (*ACTION_KINDS, *QUESTION_KINDS, "unsupported")
 CONFIDENCE = ("high", "medium", "low")
 PAYMENT_OPTIONS = ("cash", "instapay")
+#: "The owner paid it from his own pocket", short or long term. Only an owner-loan recorder may use them;
+#: they are enum values only (no new schema field) and every other user gets them dropped with a warning.
+OWNER_LOAN_OPTIONS = tuple(owner_loans_svc.OPTIONS)
 ALIAS_KINDS = ("purchase_invoice", "production", "inventory_count", "purchase_request", "stock_transfer")
 ANSWER_KINDS = (*QUESTION_KINDS, "unsupported")
 #: Targets that commit inside their own call, so a request cannot be rolled back after them: those
@@ -137,7 +141,7 @@ def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
 # made the real API refuse the schema ("The compiled grammar is too large"), which
 # mocked tests cannot see. The model fills only the header fields its kind uses
 # ("" / 0 / false for the rest); ``unflatten`` rebuilds the per-kind section.
-_PAY = {"type": "string", "enum": ["", *PAYMENT_OPTIONS]}
+_PAY = {"type": "string", "enum": ["", *PAYMENT_OPTIONS, *OWNER_LOAN_OPTIONS]}
 
 _ITEM = _obj(
 	{
@@ -571,8 +575,8 @@ a discount per line with a net line amount, use those net amounts and leave `dis
 4. Dates are YYYY-MM-DD; use "" when not stated. "امبارح" = yesterday, "النهاردة" = today, "بكرة" = tomorrow. \
 A weekday name ("الأحد", "يوم الجمعة") is the NEXT such day: read it from the DAYS list of the context, never \
 compute it yourself. A month name or number alone ("شهر 12") is `month`.
-5. A bill that is already paid ("كاش", "دفعنا", "مدفوعة") has is_paid true and payment_option cash or \
-instapay; an unpaid / on-account bill has is_paid false and payment_option "".
+5. A bill that is already paid ("كاش", "دفعنا", "مدفوعة") has is_paid true and payment_option cash, instapay \
+or an owner loan (rule 34); an unpaid / on-account bill has is_paid false and payment_option "".
 6. `confidence` per line: high only when the line is clear AND matched; low when you are unsure of the match \
 or the numbers.
 7. Photos: read every line of the bill, top to bottom; skip totals, tax and discount rows as lines, but \
@@ -586,7 +590,7 @@ mango items) and, when a place was named, its warehouse copied from USER POS PRO
 10. purchase_request: one line per item with qty and uom as in rule 2; `date` is the day it is needed \
 by, "" when not said.
 11. supplier_payment: `supplier` is copied from SUPPLIERS WITH OUTSTANDING (name | supplier_name | owed); \
-`amount` is the total paid in EGP; `payment_option` is cash or instapay, "" when not said.
+`amount` is the total paid in EGP; `payment_option` is cash, instapay or an owner loan (rule 34), "" when not said.
 12. stock_transfer: `from_warehouse` and `to_warehouse` are copied from TRANSFER FROM / TRANSFER TO (the \
 warehouse column), "" when not said or not in the list; items come from TRANSFER ITEMS; qty is in the unit said \
 (`uom`), the server sends stock units.
@@ -654,6 +658,13 @@ English: match an English phrase ("40 medium mango", "2 batches of sponge", "hal
 catalog exactly as an Arabic one. English amounts: half 0.5, a quarter 0.25, one and a half 1.5, a dozen is a \
 UNIT (qty 1, uom dozen).
 33. One task for a person: when the note lists several things and says they are ONE task for someone ("اعمل دول تاسك واحدة لكريم" / "make this one task for Kareem"), return ONE `task` action: `ref` / `ref_text` = THAT person (never the speaker), one subtask line per listed thing, and a `title` that SUMMARISES the list ("تجهيزات تصوير ريلز المانجو" / "Mango reel shoot prep"), never a copy of the first item. The subtasks belong to the same person.
+34. Owner loan: only when OWNER LOAN is in the context. It means the lender paid it from his own pocket. For a \
+purchase_invoice (is_paid true) or supplier_payment set payment_option owner_loan:short, or owner_loan:long when \
+the user says he will take it back later ("هاخدها بعدين", "مش مستعجل", "على المدى الطويل", "قرض", long term); for an \
+expense or monthly_payment copy the owner-loan row of PAYMENT SOURCES / MONTHLY PAYMENT SOURCES (same short/long \
+choice). It applies when the LENDER says "من جيبي", "دفعتها من فلوسي", "سلفة مني", "paid from my pocket", or anyone \
+says the lender paid ("عبدالرحمن دفعها", "من فلوس عبدالرحمن", "من جيب عبدالرحمن"). Another person saying "من جيبي" \
+means their own money, not an owner loan: leave it out and set ask_back. Never use it without OWNER LOAN.
 """
 
 DEFAULT_CAPABILITIES_AR = {
@@ -1119,6 +1130,7 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 			lines += [
 				f"{o['account']} | {o.get('label')} | {o.get('category')}" for o in ctx["payment_sources"]
 			]
+	lines += _owner_loan_lines(ctx)
 	lines += _release2_context(ctx)
 	lines += _v3_context(ctx)
 	lines += _v4_context(ctx)
@@ -1129,6 +1141,24 @@ def build_context_text(ctx: dict[str, Any]) -> str:
 			for a in ctx["aliases"]
 		]
 	return "\n".join(lines)
+
+
+def _owner_loan_lines(ctx: dict[str, Any]) -> list[str]:
+	"""The OWNER LOAN block: who the lender is, whether the current user is him, and the two options.
+
+	Present only for an owner-loan recorder and only when a kind that can use it is allowed, so the
+	model never sees the option (and rule 34 never applies) for anyone else.
+	"""
+	info = ctx.get("owner_loan") or {}
+	kinds = ctx.get("kinds") or {}
+	if not info or not any(kinds.get(k) for k in ("purchase_invoice", "supplier_payment", "expense", "monthly_payment")):
+		return []
+	who = "IS" if info.get("is_lender") else "is NOT"
+	options = ", ".join(f"{o['value']} = {o.get('label_en')}" for o in info.get("options") or [])
+	return [
+		f"\nOWNER LOAN: lender = {info.get('lender_en')} / {info.get('lender_ar')}; the current user {who} the lender.",
+		f"payment_option values: {options}",
+	]
 
 
 _WEEKDAYS = (
@@ -1607,7 +1637,9 @@ def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 		if existing:
 			warnings.append(f"Supplier bill {bill_no} already has Purchase Invoice {existing}")
 	is_paid = 1 if sec.get("is_paid") else 0
-	option = sec.get("payment_option") if sec.get("payment_option") in PAYMENT_OPTIONS else None
+	option, dropped = _payment_option(sec.get("payment_option"), ctx, warnings)
+	if dropped and is_paid:
+		option = ""  # no silent cash: the card says how it was asked, the user picks
 	return {
 		"supplier": supplier,
 		"supplier_name": suppliers.get(supplier) if supplier else None,
@@ -1616,13 +1648,31 @@ def _purchase(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> 
 		"bill_date": _date(sec.get("bill_date")),
 		"posting_date": _date(sec.get("posting_date")) or ctx["today"],
 		"is_paid": is_paid,
-		"payment_option": (option or "cash") if is_paid else None,
+		"payment_option": ("cash" if option is None else option) if is_paid else None,
 		"remarks": _text(sec.get("remarks")),
 		"total_on_document": total,
 		"discount_on_document": discount,
 		"vat": vat,
 		"lines": lines,
 	}
+
+
+def _payment_option(value: Any, ctx: dict[str, Any], warnings: list[str]) -> tuple[str | None, bool]:
+	"""``(option, dropped)`` for a purchase / supplier-payment ``payment_option``.
+
+	cash / instapay pass. ``owner_loan:short|long`` passes only when this user's context offers it
+	(``owner_loan_options``, filled for an owner-loan recorder alone); otherwise it is dropped with a
+	warning and ``dropped`` is true, so the caller never posts it and never swaps in cash silently.
+	"""
+	if value in PAYMENT_OPTIONS:
+		return value, False
+	if value in OWNER_LOAN_OPTIONS:
+		allowed = {o.get("value") for o in ctx.get("owner_loan_options") or []}
+		if value in allowed:
+			return value, False
+		warnings.append("Paying from the owner's own money is not available to you: choose cash or instapay")
+		return None, True
+	return None, False
 
 
 def _expense(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
@@ -1947,7 +1997,7 @@ def _paying_account(value: Any, ctx: dict[str, Any], warnings: list[str]) -> str
 	if not source:
 		warnings.append(f"Payment source '{account}' is not one of your payment sources")
 		return None
-	if not ctx.get("is_manager") and source.get("category") != "custody":
+	if not ctx.get("is_manager") and source.get("category") not in ("custody", owner_loans_svc.SOURCE_CATEGORY):
 		return None
 	return account
 
@@ -2040,7 +2090,8 @@ def _supplier_payment(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[s
 	elif supplier and amount > total + 0.005:
 		warnings.append(f"The amount {amount:g} is more than the outstanding {total:g}")
 	shares = allocate_oldest_first(invoices, amount)
-	option = sec.get("payment_option") if sec.get("payment_option") in PAYMENT_OPTIONS else "cash"
+	option, dropped = _payment_option(sec.get("payment_option"), ctx, warnings)
+	option = "" if dropped else (option or "cash")
 	return {
 		"supplier": supplier,
 		"supplier_name": suppliers.get(supplier) if supplier else None,
@@ -3724,12 +3775,40 @@ def can_create_task(user: str, roles: set[str]) -> bool:
 		return bool(set(roles) & set(ROLES.TASK_MANAGER))
 
 
+def owner_loan_context(user: str) -> dict[str, Any]:
+	"""``{lender_en, lender_ar, is_lender, options}`` for an owner-loan recorder, ``{}`` for everyone else.
+
+	``options`` is the app's ``payment_options`` list (value, term, account, label_en, label_ar, balance).
+	Fails closed: any error answers ``{}``, which hides the owner-loan options and rule 34 from the model.
+	"""
+	try:
+		if not owner_loans_svc.is_recorder(user):
+			return {}
+		lender_en, lender_ar = owner_loans_svc.lender_names()
+		return {
+			"lender_en": lender_en,
+			"lender_ar": lender_ar,
+			"is_lender": owner_loans_svc.is_lender(user),
+			"options": owner_loans_svc.payment_options(),
+		}
+	except Exception as exc:
+		try:
+			_log_lookup("owner loans", exc)
+		except Exception:  # logging must never turn "no owner loans" into a failed note
+			pass
+		return {}
+
+
 def monthly_sources() -> list[dict[str, Any]]:
 	"""The paying accounts ``get_monthly_expenses`` offers (``payment_sources``), as ``{account, label, label_ar}``."""
 	from jarz_pos.api import expenses
 
 	try:
-		rows = expenses._serialize_payment_sources(expenses._cashlike_accounts(expenses._default_company()))
+		company = expenses._default_company()
+		# a recorder also pays from the owner's pocket; for anyone else this adds nothing
+		rows = expenses._serialize_payment_sources(
+			[*expenses._cashlike_accounts(company), *expenses.owner_loan_payment_sources(company)]
+		)
 	except Exception as exc:
 		_log_lookup("monthly sources", exc)
 		return []
@@ -4699,6 +4778,8 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 		"bom_items": {},
 		"reasons": {},
 		"payment_sources": [],
+		"owner_loan": {},
+		"owner_loan_options": [],
 		"transfer": transfer if kinds["stock_transfer"] else {"from": [], "to": []},
 		"transfer_items": {},
 		"aliases": [],
@@ -4798,6 +4879,9 @@ def load_context(user: str, pos_profile: str | None) -> dict[str, Any]:
 			r["account"]: r for r in expenses._indirect_expense_accounts(expenses._default_company())
 		}
 		ctx["payment_sources"] = expense_payment_sources(is_manager)
+	if kinds["purchase_invoice"] or kinds["supplier_payment"] or kinds["expense"] or kinds["monthly_payment"]:
+		ctx["owner_loan"] = owner_loan_context(user)
+		ctx["owner_loan_options"] = ctx["owner_loan"].get("options") or []
 	if kinds["monthly_payment"]:
 		ctx["monthly_board"] = make_monthly_board()
 		ctx["monthly_sources"] = monthly_sources()
@@ -4860,6 +4944,8 @@ def bootstrap(user: str) -> dict[str, Any]:
 			expense_payment_sources(ROLES.JARZ_MANAGER in roles) if kinds["expense"] else []
 		),
 		"monthly_payment_sources": monthly_sources() if kinds["monthly_payment"] else [],
+		# "Paid by the owner" for the draft cards: a recorder's two options with balances, [] for everyone else
+		"owner_loan_options": owner_loan_context(user).get("options") or [],
 		"roster": {
 			"shift_types": roster.get("shift_types") or [],
 			"off_types": roster.get("off_types") or [],
@@ -5701,6 +5787,12 @@ def _fill_bill_terms(data: dict[str, Any], doc: Any) -> None:
 def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if not draft.get("supplier"):
 		_invalid(_("Choose the supplier"))
+	if draft.get("is_paid") and "payment_option" in draft and not draft.get("payment_option"):
+		# a paid bill whose option was dropped (owner loan asked by a non-recorder): never default to cash here
+		_invalid(_("Choose how it was paid"))
+	option = draft.get("payment_option")
+	if draft.get("is_paid") and option in OWNER_LOAN_OPTIONS:
+		owner_loans_svc.require_recorder()
 	lines = _need_lines(draft, "qty")
 	untaxed = draft.get("vat") == "none"
 	items = []
@@ -5949,8 +6041,11 @@ def _confirm_payment(draft: dict[str, Any]) -> dict[str, Any]:
 	if amount <= 0:
 		_invalid(_("Enter the amount"))
 	option = draft.get("payment_option")
-	if option not in PAYMENT_OPTIONS:
+	if option not in (*PAYMENT_OPTIONS, *OWNER_LOAN_OPTIONS):
 		_invalid(_("Choose cash or instapay"))
+	if option in OWNER_LOAN_OPTIONS:
+		# the endpoint re-checks; refusing here keeps a non-recorder's draft from reaching it at all
+		owner_loans_svc.require_recorder()
 	invoices = outstanding_invoices(supplier)
 	total = round(sum(i["outstanding"] for i in invoices), 2)
 	if total <= 0:
@@ -5972,17 +6067,20 @@ def _confirm_payment(draft: dict[str, Any]) -> dict[str, Any]:
 			{
 				"purchase_invoice": inv["name"],
 				"payment_entry": (res or {}).get("payment_entry"),
+				"journal_entry": (res or {}).get("journal_entry"),
 				"amount": share,
 			}
 		)
-	names = [p["payment_entry"] for p in payments if p["payment_entry"]]
+	# an owner-loan payment is a Journal Entry against the invoice, not a Payment Entry
+	doctype, key = ("Journal Entry", "journal_entry") if option in OWNER_LOAN_OPTIONS else ("Payment Entry", "payment_entry")
+	names = [p[key] for p in payments if p[key]]
 	if not names:
 		raise AssistantConfirmError("No payment was created")
 	return {
-		"doctype": "Payment Entry",
+		"doctype": doctype,
 		"name": names[0],
 		"result": {"payments": payments},
-		"message": "Payment Entry " + ", ".join(names),
+		"message": f"{doctype} " + ", ".join(names),
 	}
 
 

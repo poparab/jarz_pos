@@ -527,6 +527,10 @@ class TestCreateExpenseCustody(unittest.TestCase):
 		with ExitStack() as stack:
 			stack.enter_context(patch.object(expenses, "frappe", mock_frappe))
 			stack.enter_context(patch.object(expenses, "cash_custody", custody))
+			# no owner-loan account is configured in these cases (the owner-loan routing has its own tests)
+			stack.enter_context(
+				patch.object(expenses, "owner_loans", MagicMock(is_owner_loan_account=lambda account: False))
+			)
 			stack.enter_context(patch.object(expenses, "_is_manager", return_value=is_manager))
 			stack.enter_context(patch.object(expenses, "_default_company", return_value="Jarz"))
 			stack.enter_context(

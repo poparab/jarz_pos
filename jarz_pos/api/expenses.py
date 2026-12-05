@@ -11,7 +11,7 @@ from frappe.utils import flt, formatdate, getdate, now_datetime
 
 from jarz_pos.api.pos import get_pos_profiles
 from jarz_pos.constants import ACCOUNTS, ROLES, STATUS
-from jarz_pos.services import cash_custody
+from jarz_pos.services import cash_custody, owner_loans
 from jarz_pos.utils.posting_datetime import split_posting_datetime
 
 
@@ -597,6 +597,33 @@ def _normalize_payment_filter(payment_ids: Iterable[str] | None) -> list[str]:
 	return accounts
 
 
+def owner_loan_payment_sources(company: str) -> list[PaymentSource]:
+	"""The two "paid by the owner" sources, for a recorder only (``category`` owner_loan).
+
+	Display only, so it fails soft to "no rows" (a site not migrated yet, a harness
+	without a site) - the same stance as ``_custody_account_map``. Every money
+	decision on these accounts goes through ``services.owner_loans`` directly and
+	fails closed. ``balance`` is the amount the company owes the owner, positive.
+	"""
+	try:
+		if not owner_loans.is_recorder():
+			return []
+		rows = owner_loans.source_accounts(company)
+	except Exception:
+		return []
+	return [
+		PaymentSource(
+			account=row["account"],
+			label=row["label"],
+			category=owner_loans.SOURCE_CATEGORY,
+			balance=row["balance"],
+			label_en=row["label_en"],
+			label_ar=row["label_ar"],
+		)
+		for row in rows
+	]
+
+
 def payment_sources_for_caller(company: str, is_manager: bool) -> tuple[list[dict[str, Any]], str | None]:
 	"""The paying sources the expense screen offers the caller, and their own custody account.
 
@@ -636,6 +663,10 @@ def payment_sources_for_caller(company: str, is_manager: bool) -> tuple[list[dic
 					label_ar=labels["label_ar"],
 				)
 			)
+
+	# Paid by the owner from his own pocket: a recorder (Abdelrahman, Reem) gets the
+	# two loan accounts as ordinary sources, whatever else they may spend from.
+	payment_sources.extend(owner_loan_payment_sources(company))
 
 	serialized_sources = _serialize_payment_sources(payment_sources)
 	return serialized_sources, custody_account
@@ -738,7 +769,22 @@ def create_expense(payload: str | None = None, **kwargs):
 	# fail-CLOSED service calls, because it decides where money comes from.
 	custody_holder: str | None = None
 
-	if is_manager:
+	# Paid by the owner: the paying account is one of the two owner-loan ledgers.
+	# Only a recorder may name it - managers included - so this is decided before
+	# (and independently of) the manager / staff split below, and fails closed.
+	requested_account = str(data.get("paying_account") or data.get("payment_account") or "").strip()
+	owner_loan_account = bool(requested_account) and owner_loans.is_owner_loan_account(requested_account)
+
+	if owner_loan_account:
+		owner_loans.require_recorder()
+		paying_account = requested_account
+		payment_type = owner_loans.PAYMENT_SOURCE_TYPE
+		payment_label = (
+			data.get("payment_label")
+			or frappe.db.get_value("Account", paying_account, "account_name")
+			or paying_account
+		)
+	elif is_manager:
 		paying_account = data.get("paying_account") or data.get("payment_account")
 		payment_type = data.get("payment_source_type") or data.get("category") or "Account"
 		if not paying_account:

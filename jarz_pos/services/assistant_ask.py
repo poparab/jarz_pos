@@ -30,6 +30,7 @@ from typing import Any
 import frappe
 
 from jarz_pos.services import assistant_lang as lang_mod
+from jarz_pos.services import owner_loans
 
 MAX_ROUNDS = 8
 CALL_TIMEOUT_SECONDS = 45.0
@@ -67,6 +68,7 @@ TOOL_NAMES = (
 	"convert_units",
 	"get_tasks",
 	"get_task_detail",
+	"get_owner_loans",
 	"calculate",
 )
 
@@ -308,6 +310,18 @@ class Access:
 		)
 
 	@property
+	def owner_loans(self) -> bool:
+		"""The owner-loan recorders only (Jarz POS Settings), by their login: no role opens this.
+
+		Fails closed: a lookup error means "not allowed", never "allowed".
+		"""
+		try:
+			return owner_loans.is_recorder(self.user)
+		except Exception as exc:
+			_log("owner loans gate", exc)
+			return False
+
+	@property
 	def team(self) -> bool:
 		"""``roster_service.has_roster_access`` and the courier board: admin or line-manager tier."""
 		from jarz_pos.constants import ROLES
@@ -418,6 +432,8 @@ class Access:
 			return self.cash
 		if tool == "get_supplier_balance":
 			return self.owed
+		if tool == "get_owner_loans":
+			return self.owner_loans
 		if tool == "get_production":
 			return self.production
 		return False
@@ -2165,6 +2181,38 @@ def tool_get_task_detail(access: Access, args: dict[str, Any]) -> dict[str, Any]
 	}
 
 
+def tool_get_owner_loans(access: Access, args: dict[str, Any]) -> dict[str, Any]:
+	"""What the company owes the owner (short / long term) and the latest movements. Recorders only."""
+	from jarz_pos.api import owner_loans as owner_loans_api
+
+	owner_loans.require_recorder(access.user)
+	lender_en, _ar = owner_loans.lender_names()
+	by_term = {o["term"]: o for o in owner_loans.payment_options()}
+	short = _num((by_term.get("short") or {}).get("balance"))
+	long_ = _num((by_term.get("long") or {}).get("balance"))
+	rows, total = owner_loans_api.statement_rows(limit=10)
+	return {
+		"lender": lender_en,
+		"short_term_owed": round(short, 2),
+		"long_term_owed": round(long_, 2),
+		"total_owed": round(short + long_, 2),
+		"currency": "EGP",
+		"recent": [
+			{
+				"date": r.get("posting_date"),
+				"term": r.get("term"),
+				"kind": r.get("kind"),
+				"borrowed": r.get("borrowed"),
+				"repaid": r.get("repaid"),
+				"note": r.get("remarks"),
+			}
+			for r in rows
+		],
+		"movements_total": total,
+		"note": "owed = what the company owes the owner; borrowed adds to it, repaid reduces it",
+	}
+
+
 def tool_calculate(access: Access, args: dict[str, Any]) -> dict[str, Any]:
 	return calculate(args.get("expression"))
 
@@ -2188,6 +2236,7 @@ TOOL_FUNCS = {
 	"convert_units": tool_convert_units,
 	"get_tasks": tool_get_tasks,
 	"get_task_detail": tool_get_task_detail,
+	"get_owner_loans": tool_get_owner_loans,
 	"calculate": tool_calculate,
 }
 
@@ -2347,6 +2396,13 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
 		),
 		"input_schema": _schema({"name": _STR}, ["name"]),
 	},
+	"get_owner_loans": {
+		"description": (
+			"What the company owes the owner for money he paid from his own pocket: the short-term and "
+			"long-term balances, the total, and the latest movements. Only the owner-loan recorders can use it."
+		),
+		"input_schema": _schema({}),
+	},
 	"calculate": {
 		"description": (
 			"Exact arithmetic. Use it for EVERY calculation. Supports + - * / // % ** ( ) and "
@@ -2426,6 +2482,8 @@ def _summarize_call_en(name: str, args: dict[str, Any], result: dict[str, Any]) 
 		return f"Tasks: {int(_num(result.get('total')))} ({int(_num(result.get('overdue')))} overdue)"
 	if name == "get_task_detail":
 		return f"Task {result.get('title') or args.get('name')}: {result.get('status') or '-'}"
+	if name == "get_owner_loans":
+		return f"Owed to {result.get('lender') or 'the owner'}: {_fmt(result.get('total_owed'))} EGP"
 	if name == "calculate":
 		return f"{result.get('expression')} = {result.get('result')}"
 	return name
@@ -2476,6 +2534,8 @@ def summarize_call(name: str, args: Any, result: dict[str, Any]) -> str:
 		return f"التاسكات: {int(_num(result.get('total')))} ({int(_num(result.get('overdue')))} متأخرة)"
 	if name == "get_task_detail":
 		return f"تاسك {result.get('title') or args.get('name')}: {result.get('status') or '-'}"
+	if name == "get_owner_loans":
+		return f"مستحق لـ {result.get('lender') or 'المالك'}: {_fmt(result.get('total_owed'))} ج.م"
 	if name == "calculate":
 		return f"{result.get('expression')} = {result.get('result')}"
 	return name

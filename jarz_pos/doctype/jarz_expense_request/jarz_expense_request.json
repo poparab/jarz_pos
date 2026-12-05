@@ -152,7 +152,7 @@
    "fieldname": "payment_source_type",
    "fieldtype": "Select",
    "label": "Payment Source Type",
-   "options": "POS Profile\nCash\nMobile Wallet\nBank\nAccount\nCustody",
+   "options": "POS Profile\nCash\nMobile Wallet\nBank\nAccount\nCustody\nOwner Loan",
    "read_only": 1
   },
   {
