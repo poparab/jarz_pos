@@ -74,6 +74,20 @@ def _no_employee() -> dict[str, Any]:
 	return refuse("NO_EMPLOYEE", "Your account is not linked to an active employee.")
 
 
+def day_off_ready() -> bool:
+	"""False between a code deploy and `bench migrate` (and on CI, which never migrates):
+	the Jarz Day Off Request table does not exist yet, so reads degrade to "none" and
+	writes refuse instead of raising."""
+	try:
+		return bool(frappe.db.table_exists(DAY_OFF_REQUEST))
+	except Exception:
+		return False
+
+
+def _day_off_not_ready() -> dict[str, Any]:
+	return refuse("NOT_READY", "Day-off requests are not available yet. Please try again later.")
+
+
 def _me() -> dict[str, Any] | None:
 	return resolve_employee_for_user(frappe.session.user)
 
@@ -249,7 +263,7 @@ def get_staff_bootstrap() -> dict[str, Any]:
 			"tasks": bool(me),
 			"checklists": bool(me),
 			"advances": bool(me) and hrms,
-			"day_off": bool(me),
+			"day_off": bool(me) and day_off_ready(),
 		},
 	}
 	if not me:
@@ -771,6 +785,8 @@ def request_day_off(
 	me = _me()
 	if not me:
 		return _no_employee()
+	if not day_off_ready():
+		return _day_off_not_ready()
 	start, end = _parse_date(from_date), _parse_date(to_date)
 	if not start or not end:
 		return refuse("BAD_DATE", "from_date and to_date must be valid dates (YYYY-MM-DD).")
@@ -826,6 +842,8 @@ def request_day_off(
 
 
 def _cancel_day_off(name: str, me: dict[str, Any]) -> dict[str, Any]:
+	if not day_off_ready():
+		return _day_off_not_ready()
 	if not frappe.db.exists(DAY_OFF_REQUEST, name):
 		return refuse("NOT_FOUND", "Request not found.")
 	frappe.db.sql("SELECT name FROM `tabJarz Day Off Request` WHERE name = %s FOR UPDATE", (name,))
@@ -859,12 +877,16 @@ def get_my_requests() -> dict[str, Any]:
 		return _no_employee()
 	info = _employee_info([me["employee"]]).get(me["employee"])
 	adv_rows = _advance_rows({"employee": me["employee"], "docstatus": ["in", [0, 1]]})
-	off_rows = frappe.get_all(
-		DAY_OFF_REQUEST,
-		filters={"employee": me["employee"]},
-		fields=_DAY_OFF_FIELDS,
-		order_by="creation desc",
-		limit_page_length=LIST_LIMIT,
+	off_rows = (
+		frappe.get_all(
+			DAY_OFF_REQUEST,
+			filters={"employee": me["employee"]},
+			fields=_DAY_OFF_FIELDS,
+			order_by="creation desc",
+			limit_page_length=LIST_LIMIT,
+		)
+		if day_off_ready()
+		else []
 	)
 	names = _user_names(
 		[r.get(F_REQUESTED_BY) or r.get("owner") for r in adv_rows] + [r.get("decided_by") for r in off_rows]
@@ -883,12 +905,16 @@ def get_pending_requests() -> dict[str, Any]:
 	if not is_approver():
 		return _not_approver()
 	adv_rows = _advance_rows({"docstatus": 0}, limit=200) if hrms_available() else []
-	off_rows = frappe.get_all(
-		DAY_OFF_REQUEST,
-		filters={"status": "Pending"},
-		fields=_DAY_OFF_FIELDS,
-		order_by="creation asc",
-		limit_page_length=200,
+	off_rows = (
+		frappe.get_all(
+			DAY_OFF_REQUEST,
+			filters={"status": "Pending"},
+			fields=_DAY_OFF_FIELDS,
+			order_by="creation asc",
+			limit_page_length=200,
+		)
+		if day_off_ready()
+		else []
 	)
 	info = _employee_info([r["employee"] for r in adv_rows] + [r["employee"] for r in off_rows])
 	names = _user_names([r.get(F_REQUESTED_BY) or r.get("owner") for r in adv_rows])
@@ -910,6 +936,8 @@ def get_paying_accounts() -> dict[str, Any]:
 
 
 def _decide_day_off(name: str, approve: bool, note: str | None) -> dict[str, Any]:
+	if not day_off_ready():
+		return _day_off_not_ready()
 	if not frappe.db.exists(DAY_OFF_REQUEST, name):
 		return refuse("NOT_FOUND", "Request not found.")
 	frappe.db.sql("SELECT name FROM `tabJarz Day Off Request` WHERE name = %s FOR UPDATE", (name,))

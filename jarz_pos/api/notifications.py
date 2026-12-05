@@ -3814,7 +3814,7 @@ def notification_health() -> dict[str, Any]:
 	devices = frappe.get_all(
 		"Jarz Mobile Device",
 		filters={"enabled": 1},
-		fields=["user", "platform", "last_seen", "app"],
+		fields=["user", "platform", "last_seen"] + (["app"] if _mobile_device_has_app_column() else []),
 		limit_page_length=0,
 	)
 	live: dict[str, list[dict[str, Any]]] = {}

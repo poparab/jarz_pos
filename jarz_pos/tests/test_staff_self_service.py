@@ -552,6 +552,9 @@ class TestAdvances(StaffCase):
 class TestDayOff(StaffCase):
 	def setUp(self):
 		super().setUp()
+		if not svc.day_off_ready():
+			# CI tests the pushed code on staging before `bench migrate` creates the table.
+			self.skipTest("Jarz Day Off Request not migrated on this site")
 		self.d1 = getdate(add_days(nowdate(), 20))
 		self.d2 = getdate(add_days(nowdate(), 22))
 
@@ -752,6 +755,28 @@ class TestDayOff(StaffCase):
 		self.assertEqual(names, [theirs])
 		self.as_user(CASHIER)
 		self.assertEqual([r["name"] for r in staff_api.get_my_requests()["requests"]], [mine])
+
+
+class TestBeforeMigrate(StaffCase):
+	"""Code reaches a server before `bench migrate` creates the day-off table: lists must
+	stay usable and day-off writes must refuse, not raise."""
+
+	def setUp(self):
+		super().setUp()
+		patcher = patch.object(svc, "day_off_ready", return_value=False)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def test_lists_degrade_and_writes_refuse(self):
+		self.as_user(CASHIER)
+		self.assertTrue(staff_api.get_my_requests()["ok"])
+		self.assertFalse(staff_api.get_staff_bootstrap()["features"]["day_off"])
+		d = add_days(nowdate(), 5)
+		self.assertEqual(staff_api.request_day_off(d, d)["code"], "NOT_READY")
+		self.assertEqual(staff_api.cancel_request("Jarz Day Off Request", "x")["code"], "NOT_READY")
+		self.as_user(MANAGER)
+		self.assertTrue(staff_api.get_pending_requests()["ok"])
+		self.assertEqual(staff_api.decide_request("Jarz Day Off Request", "x", True)["code"], "NOT_READY")
 
 
 if __name__ == "__main__":
