@@ -96,6 +96,9 @@ class StaffCase(unittest.TestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
 		frappe.flags.in_test = True
+		# unittest skips tearDown when setUp raises (a subclass skipTest included); cleanups
+		# still run, so the fixtures below never outlive a skipped or failed setUp.
+		self.addCleanup(frappe.db.rollback)
 		self.company = frappe.db.get_value("Company", {}, "name")
 		if not self.company:
 			self.skipTest("site has no Company")
@@ -551,10 +554,11 @@ class TestAdvances(StaffCase):
 
 class TestDayOff(StaffCase):
 	def setUp(self):
-		super().setUp()
 		if not svc.day_off_ready():
 			# CI tests the pushed code on staging before `bench migrate` creates the table.
+			# Checked before StaffCase.setUp so a skip leaves no fixtures behind.
 			self.skipTest("Jarz Day Off Request not migrated on this site")
+		super().setUp()
 		self.d1 = getdate(add_days(nowdate(), 20))
 		self.d2 = getdate(add_days(nowdate(), 22))
 
