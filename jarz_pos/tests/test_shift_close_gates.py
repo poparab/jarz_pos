@@ -523,7 +523,56 @@ class CloseShiftWiringTests(unittest.TestCase):
 		self.assertEqual(preview["close_blockers"], blockers)
 
 
-class ForcedCloseRecordTests(unittest.TestCase):
+class _LiveRunMixin:
+	"""These tests check what gets QUEUED, so they pretend not to be a test run.
+
+	Under ``bench run-tests`` the real guard says "suppress", which is exactly
+	what TestRunGuardTests below asserts.
+	"""
+
+	def setUp(self):
+		patcher = patch(f"{GATES}._test_run_suppresses", return_value=False)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+		super().setUp()
+
+
+class TestRunGuardTests(unittest.TestCase):
+	"""A test run must not queue a real push (INV-201 / ITEM-001 rang staging, 2026-12-05)."""
+
+	def test_shortage_alert_is_not_queued_during_a_test_run(self):
+		fake = MagicMock()
+		inv = MagicMock()
+		inv.name = "INV-201"
+		inv.get.side_effect = lambda field, default=None: {"pos_profile": "A"}.get(field, default)
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch("jarz_pos.api.notifications.outbound_alerts_suppressed", return_value=True),
+		):
+			gates.enqueue_ofd_negative_stock_alert(
+				inv, [{"item_name": "ITEM-001", "available_qty": 0, "required_qty": 2}], None, "x"
+			)
+		fake.enqueue.assert_not_called()
+
+	def test_force_closed_alert_is_not_queued_during_a_test_run(self):
+		fake = _fake()
+		opening, closing = MagicMock(), MagicMock()
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch("jarz_pos.api.notifications.outbound_alerts_suppressed", return_value=True),
+		):
+			gates.record_forced_close(
+				opening=opening, closing=closing, blockers=_blocked(), actor="m", reason="r"
+			)
+		fake.enqueue.assert_not_called()
+		opening.add_comment.assert_called_once()  # the audit trail is still written
+
+	def test_guard_fails_open_to_send(self):
+		with patch("jarz_pos.api.notifications.outbound_alerts_suppressed", side_effect=_Boom("x")):
+			self.assertFalse(gates._test_run_suppresses("ctx"))
+
+
+class ForcedCloseRecordTests(_LiveRunMixin, unittest.TestCase):
 	def test_records_every_open_item_on_both_entries_and_queues_one_push(self):
 		fake = _fake()
 		opening, closing = MagicMock(), MagicMock()
@@ -1109,7 +1158,7 @@ class ShortageCauseTests(unittest.TestCase):
 		self.assertIn("owner_alert_recipients", meta["field_order"])
 
 
-class ShortageAlertTests(unittest.TestCase):
+class ShortageAlertTests(_LiveRunMixin, unittest.TestCase):
 	def test_enqueue_is_after_commit_and_carries_the_event(self):
 		fake = MagicMock()
 		fake.session.user = "cashier@x"

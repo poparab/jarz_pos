@@ -470,6 +470,21 @@ def audit_message(blockers: dict[str, Any], actor: str, reason: str | None) -> s
 	return "<br>".join(lines)
 
 
+def _test_run_suppresses(context: str) -> bool:
+	"""Test-run guard, checked BEFORE queueing a push.
+
+	``send_push_to_users`` checks it too, but only inside the background worker,
+	which is no longer in the test run: a test that queued the push still rang
+	every staging phone (INV-201 / ITEM-001, 2026-12-05). Fails closed to "send".
+	"""
+	try:
+		from jarz_pos.api.notifications import outbound_alerts_suppressed
+
+		return bool(outbound_alerts_suppressed(context))
+	except Exception:
+		return False
+
+
 def record_forced_close(
 	*, opening, closing, blockers: dict[str, Any], actor: str, reason: str | None
 ) -> None:
@@ -484,6 +499,8 @@ def record_forced_close(
 	except Exception:
 		_safe_log("shift_close_gates_audit_failed")
 	try:
+		if _test_run_suppresses("shift_force_closed"):
+			return
 		frappe.enqueue(
 			"jarz_pos.services.shift_close_gates.send_force_closed_alert",
 			queue="short",
@@ -613,6 +630,8 @@ def enqueue_ofd_negative_stock_alert(
 	"""Queue the "dispatched against negative stock" push (after commit). Never raises."""
 	try:
 		if not shortages:
+			return
+		if _test_run_suppresses("ofd_negative_stock"):
 			return
 		branch = (
 			(inv.get("custom_kanban_profile") or inv.get("pos_profile") or "") if hasattr(inv, "get") else ""
