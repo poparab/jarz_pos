@@ -79,6 +79,10 @@ def _prime_employee_series():
 
 def _employee(first_name, user, company):
 	_prime_employee_series()
+	# CI runs against the shared staging site: if an earlier run's fixture ever got
+	# committed, free its user_id (inside this test's transaction) instead of colliding.
+	for stale in frappe.get_all("Employee", filters={"user_id": user}, pluck="name"):
+		frappe.db.set_value("Employee", stale, "user_id", None, update_modified=False)
 	doc = frappe.new_doc("Employee")
 	doc.first_name = first_name
 	doc.gender = frappe.db.get_value("Gender", {}, "name") or "Male"
