@@ -780,3 +780,76 @@ class TestJarFamily(unittest.TestCase):
 		self.assertFalse(rb.is_packaging_group("Raw Material", {"Raw Material": "Materials"}))
 		self.assertFalse(rb.is_packaging_group(None, {}))
 		self.assertFalse(rb.is_packaging_group("A", {"A": "B", "B": "A"}))
+
+
+class TestJarPrep(unittest.TestCase):
+	"""The short bowl prep on the jar page: grams only, every figure off the BOM."""
+
+	def setUp(self):
+		from jarz_pos.api import recipe_book
+
+		self.rb = recipe_book
+		# Per jar, the live Tiramisu BOMs (2026-11-07 method): Large liquid 26 g.
+		self.grams = {
+			"Large": {"coffee beans": 26 / 3, "powder sugar": 5.2, "cheesecake mix": 97 - 7.8, "savoiardi": 40.0},
+			"Medium": {"coffee beans": 6.0, "powder sugar": 3.6, "cheesecake mix": 70 - 5.4, "savoiardi": 28.0},
+			"Small": {"coffee beans": 4.0, "powder sugar": 2.4, "cheesecake mix": 70 * 2 / 3 - 3.6},
+		}
+
+	def rows(self, steps):
+		return {(s["title"], r["label"]): r for s in steps for r in s["rows"]}
+
+	def test_tiramisu_prep_matches_the_method(self):
+		steps = self.rb.build_jar_prep("Tiramisu", self.grams)
+		self.assertEqual(
+			["Coffee", "Sugar into the coffee", "Cream", "Savoiardi coffee"], [s["title"] for s in steps]
+		)
+		rows = self.rows(steps)
+		large = {k: v["grams"]["Large"] for k, v in rows.items()}
+		self.assertAlmostEqual(8.667, large[("Coffee", "Coffee grinds")], places=3)
+		self.assertAlmostEqual(43.333, large[("Coffee", "Water")], places=3)
+		self.assertAlmostEqual(26.0, large[("Coffee", "Liquid coffee")], places=3)
+		self.assertAlmostEqual(5.2, large[("Sugar into the coffee", "Powder sugar")], places=3)
+		self.assertAlmostEqual(31.2, large[("Sugar into the coffee", "Sweet coffee")], places=3)
+		self.assertAlmostEqual(7.8, large[("Cream", "Sweet coffee")], places=3)
+		self.assertAlmostEqual(89.2, large[("Cream", "Cheesecake mix")], places=3)
+		self.assertAlmostEqual(97.0, large[("Cream", "Cream")], places=3)
+		self.assertAlmostEqual(23.4, large[("Savoiardi coffee", "Sweet coffee (the rest)")], places=3)
+		# the sweet coffee splits exactly into the cream share and the soak
+		for size in ("Small", "Medium", "Large"):
+			whole = rows[("Sugar into the coffee", "Sweet coffee")]["grams"][size]
+			split = rows[("Cream", "Sweet coffee")]["grams"][size] + rows[("Savoiardi coffee", "Sweet coffee (the rest)")]["grams"][size]
+			self.assertAlmostEqual(whole, split, places=2)
+		self.assertTrue(rows[("Cream", "Cream")]["result"])
+		self.assertFalse(rows[("Cream", "Cheesecake mix")]["result"])
+		self.assertEqual("كريمة", rows[("Cream", "Cream")]["label_ar"])
+		self.assertEqual(["Small", "Medium", "Large"], list(rows[("Coffee", "Water")]["grams"]))
+
+	def test_size_missing_a_part_gets_no_figure(self):
+		grams = {k: dict(v) for k, v in self.grams.items()}
+		del grams["Small"]["powder sugar"]
+		rows = self.rows(self.rb.build_jar_prep("Tiramisu", grams))
+		self.assertNotIn("Small", rows[("Sugar into the coffee", "Powder sugar")]["grams"])
+		self.assertIn("Small", rows[("Coffee", "Water")]["grams"])
+
+	def test_rows_and_steps_with_nothing_are_dropped(self):
+		steps = self.rb.build_jar_prep("tiramisu", {"Large": {"cheesecake mix": 89.2}})
+		self.assertEqual([("Cream", ["Cheesecake mix"])], [(s["title"], [r["label"] for r in s["rows"]]) for s in steps])
+
+	def test_family_without_prep_is_empty(self):
+		self.assertEqual([], self.rb.build_jar_prep("Mango", self.grams))
+		self.assertEqual([], self.rb.build_jar_prep("Tiramisu", {}))
+
+	def test_jar_family_carries_prep_from_unrounded_bom(self):
+		members = [{"size": "Large", "item_code": "Tiramisu Large", "title": "Tiramisu Large", "track": None,
+			"status": "approved", "sop": None, "sop_version": None, "bom": "BOM-L"}]
+		boms = {"BOM-L": {"quantity": 3, "lines": [
+			{"item_code": "Coffee beans", "item_name": "Coffee beans", "stock_qty": 0.026, "stock_uom": "Kg"},
+			{"item_code": "Cheesecake Mix", "item_name": "Cheesecake Mix", "stock_qty": 0.2676, "stock_uom": "Kg"},
+		]}}
+		out = self.rb.build_jar_family("Tiramisu", members, boms, {}, {}, {})
+		rows = self.rows(out["prep"])
+		# 26 g / 3 jars = 8.6667 per jar: water is 5x the unrounded figure, not 5 x 8.7
+		self.assertEqual(43.333, rows[("Coffee", "Water")]["grams"]["Large"])
+		self.assertEqual(97.0, rows[("Cream", "Cream")]["grams"]["Large"])
+		self.assertNotIn(("Sugar into the coffee", "Powder sugar"), rows)

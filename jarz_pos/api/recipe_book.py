@@ -465,6 +465,95 @@ def packaging_role(name: str) -> str:
 	return _TRAILING_NUMBER_RE.sub("", text).strip() or text
 
 
+# Short prep for the jar page: what goes into the bowl, in grams, no prose.
+# The floor knows HOW; they need the amounts (owner, 2026-12-06).  Each row is a
+# weighted sum of the jar's BOM lines (keys = lowered item codes), so every
+# figure follows the BOM.  ``result`` rows are the "=" line of a step.
+# Tiramisu, per the 2026-11-07 method (see seed_recipe_sops.TIRAMISU_STEPS):
+# brew grinds:water 1:5 -> liquid 3x grinds; sugar = the BOM line (20 % of the
+# liquid); 30 % of the liquid (0.9x grinds) as sweet coffee into the mix.  The
+# fill (savoiardi, coffee soak, cream, cocoa) is the Layers table.
+JAR_PREP: dict[str, list[dict[str, Any]]] = {
+	"tiramisu": [
+		{
+			"title": "Coffee",
+			"title_ar": "القهوة",
+			"rows": [
+				{"label": "Coffee grinds", "label_ar": "بن مطحون", "parts": {"coffee beans": 1}},
+				{"label": "Water", "label_ar": "مية", "parts": {"coffee beans": 5}},
+				{"label": "Liquid coffee", "label_ar": "قهوة سايلة", "parts": {"coffee beans": 3}, "result": True},
+			],
+		},
+		{
+			"title": "Sugar into the coffee",
+			"title_ar": "السكر في القهوة",
+			"rows": [
+				{"label": "Powder sugar", "label_ar": "سكر بودر", "parts": {"powder sugar": 1}},
+				{
+					"label": "Sweet coffee",
+					"label_ar": "قهوة محلاة",
+					"parts": {"coffee beans": 3, "powder sugar": 1},
+					"result": True,
+				},
+			],
+		},
+		{
+			"title": "Cream",
+			"title_ar": "الكريمة",
+			"rows": [
+				{"label": "Sweet coffee", "label_ar": "قهوة محلاة", "parts": {"coffee beans": 0.9}},
+				{"label": "Cheesecake mix", "label_ar": "خليط تشيز كيك", "parts": {"cheesecake mix": 1}},
+				{
+					"label": "Cream",
+					"label_ar": "كريمة",
+					"parts": {"cheesecake mix": 1, "coffee beans": 0.9},
+					"result": True,
+				},
+			],
+		},
+		{
+			"title": "Savoiardi coffee",
+			"title_ar": "قهوة السافوياردي",
+			"rows": [
+				{"label": "Sweet coffee (the rest)", "label_ar": "قهوة محلاة (الباقي)", "parts": {"coffee beans": 2.7}},
+			],
+		},
+	],
+}
+
+
+def build_jar_prep(family: str, grams_by_size: dict[str, dict[str, float]]) -> list[dict[str, Any]]:
+	"""The family's prep steps with grams per jar per size; pure.
+
+	``grams_by_size``: ``{size: {lowered item code: grams per jar}}``.  A size
+	missing any part of a row has no figure for that row; a row with no figure
+	for any size is dropped, and so is a step left with no rows.
+	"""
+	spec = JAR_PREP.get(_clean(family).lower()) or []
+	sizes = [s for s in SIZES if s in grams_by_size]
+	steps: list[dict[str, Any]] = []
+	for step in spec:
+		rows = []
+		for row in step["rows"]:
+			grams: dict[str, float] = {}
+			for size in sizes:
+				have = grams_by_size[size]
+				if all(key in have for key in row["parts"]):
+					grams[size] = round(sum(have[key] * coef for key, coef in row["parts"].items()), 3)
+			if grams:
+				rows.append(
+					{
+						"label": row["label"],
+						"label_ar": row.get("label_ar"),
+						"result": bool(row.get("result")),
+						"grams": grams,
+					}
+				)
+		if rows:
+			steps.append({"title": step["title"], "title_ar": step.get("title_ar"), "rows": rows})
+	return steps
+
+
 def build_jar_family(
 	family: str,
 	members: list[dict[str, Any]],
@@ -483,6 +572,7 @@ def build_jar_family(
 	layers: dict[tuple[str, str], dict[str, Any]] = {}
 	packaging: dict[tuple[str, str], dict[str, Any]] = {}
 	done: set[str] = set()
+	raw_grams: dict[str, dict[str, float]] = {}
 
 	for member in ordered:
 		size = member["size"]
@@ -492,6 +582,9 @@ def build_jar_family(
 		grams = 0.0
 		has_grams = False
 		for entry in per_jar_entries(member, boms, sops):
+			if entry["unit"] == "g":
+				by_key = raw_grams.setdefault(size, {})
+				by_key[entry["key"]] = by_key.get(entry["key"], 0.0) + entry["amount"]
 			is_pack = is_packaging_group(item_groups.get(entry["key"]), group_parents)
 			if is_pack:
 				# One row per role: "glass jar 147" / "glass jar" / "glass jar 330" are the
@@ -529,6 +622,7 @@ def build_jar_family(
 		"sizes": sizes,
 		"layers": list(layers.values()),
 		"packaging": list(packaging.values()),
+		"prep": build_jar_prep(family, raw_grams),
 	}
 
 
