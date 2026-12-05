@@ -446,5 +446,69 @@ class TestJobCarriesTheRequest(unittest.TestCase):
 		)
 
 
+
+
+class TestCancelReleasesTheRequestFirst(unittest.TestCase):
+	"""Woo 21977 / ``ACC-SINV-2026-19692`` (2026-12-05): an approved 45 -> 60 courier
+	cost (``CSR-00749``) made a plain, unpaid, pre-dispatch cancel fail. The board
+	refused up front with ``custom_shipping_request_exists`` while its own
+	post-cancel cleanup was written to release the request — so it never ran.
+	``cancel_invoice`` now retires the request before cancelling the invoice."""
+
+	def _kf(self, docs):
+		kf = MagicMock()
+		kf.get_doc.side_effect = lambda doctype, name: docs[name]
+		return kf
+
+	def test_approved_request_is_cancelled_and_pending_one_deleted(self):
+		from jarz_pos.api import kanban
+
+		approved = MagicMock(docstatus=1)
+		pending = MagicMock(docstatus=0)
+		kf = self._kf({"CSR-1": approved, "CSR-2": pending})
+		with (
+			patch.object(kanban, "frappe", kf),
+			patch(
+				"jarz_pos.api.manager._find_active_custom_shipping_requests",
+				return_value=["CSR-1", "CSR-2"],
+			),
+		):
+			released = kanban._release_shipping_requests_for_cancel("ACC-SINV-TEST-750")
+
+		self.assertEqual(released, ["CSR-1", "CSR-2"])
+		approved.cancel.assert_called_once()
+		pending.cancel.assert_not_called()
+		kf.delete_doc.assert_called_once_with(
+			"Custom Shipping Request", "CSR-2", ignore_permissions=True, force=True
+		)
+
+	def test_a_failed_release_raises_so_the_cancel_rolls_back(self):
+		from jarz_pos.api import kanban
+
+		broken = MagicMock(docstatus=1)
+		broken.cancel.side_effect = RuntimeError("boom")
+		with (
+			patch.object(kanban, "frappe", self._kf({"CSR-1": broken})),
+			patch(
+				"jarz_pos.api.manager._find_active_custom_shipping_requests",
+				return_value=["CSR-1"],
+			),
+		):
+			with self.assertRaises(RuntimeError):
+				kanban._release_shipping_requests_for_cancel("ACC-SINV-TEST-750")
+
+	def test_no_request_touches_nothing(self):
+		from jarz_pos.api import kanban
+
+		kf = MagicMock()
+		with (
+			patch.object(kanban, "frappe", kf),
+			patch("jarz_pos.api.manager._find_active_custom_shipping_requests", return_value=[]),
+		):
+			self.assertEqual(kanban._release_shipping_requests_for_cancel("X"), [])
+		kf.get_doc.assert_not_called()
+		kf.delete_doc.assert_not_called()
+
+
 if __name__ == "__main__":
 	unittest.main()

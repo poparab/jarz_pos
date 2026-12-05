@@ -229,7 +229,7 @@ except Exception:
 			"cancellation_suggests_return": False,
 		}
 
-	def get_invoice_hard_mutation_blocker(inv: Any) -> dict[str, Any] | None:  # type: ignore
+	def get_invoice_hard_mutation_blocker(inv: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore
 		return None
 
 
@@ -3179,6 +3179,34 @@ def _release_operational_artifacts(invoice_name: str) -> dict[str, Any]:
 	return released
 
 
+def _release_shipping_requests_for_cancel(invoice_name: str) -> list[str]:
+	"""Retire the invoice's active Custom Shipping Requests ahead of its cancel.
+
+	A submitted (approved) request is cancelled — its ``on_cancel`` restores the
+	territory expense and has no Courier Transaction to touch, since a CT blocks
+	the cancel upstream. A draft (pending) request is deleted so it does not sit
+	in the approval queue for an order that no longer exists. Unlike
+	:func:`_release_operational_artifacts` this is NOT best-effort: a request left
+	linked makes ``invoice.cancel()`` refuse, so a failure must surface and roll
+	the whole cancellation back.
+	"""
+	from jarz_pos.api.manager import _find_active_custom_shipping_requests
+
+	released: list[str] = []
+	for csr_name in _find_active_custom_shipping_requests(invoice_name):
+		csr = frappe.get_doc("Custom Shipping Request", csr_name)
+		docstatus = int(getattr(csr, "docstatus", 0) or 0)
+		if docstatus == 1:
+			csr.flags.ignore_permissions = True
+			csr.cancel()
+		elif docstatus == 0:
+			frappe.delete_doc("Custom Shipping Request", csr_name, ignore_permissions=True, force=True)
+		else:
+			continue
+		released.append(csr_name)
+	return released
+
+
 @frappe.whitelist(allow_guest=False, methods=["POST"])
 def cancel_invoice(invoice_id: str, reason: str, notes: str | None = None) -> dict[str, Any]:
 	"""Cancel a Sales Invoice prior to dispatch with audit trail and notifications."""
@@ -3207,8 +3235,16 @@ def cancel_invoice(invoice_id: str, reason: str, notes: str | None = None) -> di
 		# An unsettled partner transaction is not a settlement artifact: no fee has
 		# been posted, so a paid-online Talabat order can still be cancelled before
 		# dispatch. _release_operational_artifacts drops the row after the cancel.
+		# A custom shipping request is not a dispatch artifact either: before
+		# dispatch it only overrides the courier cost the order WILL accrue (no
+		# Courier Transaction exists yet — that one still blocks above). It is
+		# released inside the savepoint below, before the invoice is cancelled.
+		# Refusing here made every order with a raised/approved courier cost
+		# uncancellable (Woo 21977, CSR-00749, 2026-12-05).
 		mutation_blocker = get_invoice_hard_mutation_blocker(
-			invoice, ignore_unsettled_partner_transactions=True
+			invoice,
+			ignore_unsettled_partner_transactions=True,
+			ignore_custom_shipping_requests=True,
 		)
 		if mutation_blocker:
 			return _failure(
@@ -3294,6 +3330,16 @@ def cancel_invoice(invoice_id: str, reason: str, notes: str | None = None) -> di
 		try:
 			invoice.flags.ignore_permissions = True
 
+			# Must happen before invoice.cancel(): the before_cancel guard and
+			# Frappe's back-link check both refuse while a request still points
+			# at the invoice. Raises on failure so the savepoint undoes it all.
+			released_shipping_requests = _release_shipping_requests_for_cancel(invoice.name)
+			if released_shipping_requests:
+				# The request's on_cancel rewrites the invoice's shipping fields
+				# and bumps `modified`; a stale doc would hit TimestampMismatch.
+				invoice.reload()
+				invoice.flags.ignore_permissions = True
+
 			if is_unpaid:
 				invoice.cancel()
 				cancelled_docstatus = 2
@@ -3371,6 +3417,8 @@ def cancel_invoice(invoice_id: str, reason: str, notes: str | None = None) -> di
 				frappe.logger().warning(f"KANBAN API: Unable to add cancellation comment for {invoice.name}")
 
 			released_artifacts = _release_operational_artifacts(invoice.name)
+			if released_shipping_requests:
+				released_artifacts["custom_shipping_requests"] = released_shipping_requests
 
 			payload = {
 				"invoice_id": invoice.name,

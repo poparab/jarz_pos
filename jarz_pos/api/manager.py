@@ -1796,7 +1796,10 @@ def get_invoice_cancellation_eligibility(inv: Any) -> dict[str, Any]:
 			suggest_return=True,
 		)
 
-	mutation_blocker = get_invoice_hard_mutation_blocker(inv, ignore_unsettled_partner_transactions=True)
+	# Shipping requests are released by cancel_invoice itself (Woo 21977, 2026-12-05).
+	mutation_blocker = get_invoice_hard_mutation_blocker(
+		inv, ignore_unsettled_partner_transactions=True, ignore_custom_shipping_requests=True
+	)
 	if mutation_blocker:
 		return _blocked(
 			mutation_blocker.get("mutation_block_code") or "mutation_blocked",

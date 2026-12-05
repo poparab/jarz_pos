@@ -154,7 +154,13 @@ class TestKanbanOperations(unittest.TestCase):
 		self.assertIn("journal", result.get("error", "").lower())
 		# Cancellation reads the blocker with unsettled partner transactions ignored:
 		# a pending partner fee is not a settlement artifact (kanban cycle audit, 2026-09-05).
-		mock_blocker.assert_called_once_with(mock_invoice, ignore_unsettled_partner_transactions=True)
+		# Shipping requests are ignored too: cancel_invoice releases them itself
+		# before the invoice is cancelled (Woo 21977, 2026-12-05).
+		mock_blocker.assert_called_once_with(
+			mock_invoice,
+			ignore_unsettled_partner_transactions=True,
+			ignore_custom_shipping_requests=True,
+		)
 
 	@patch("jarz_pos.api.kanban._get_allowed_states")
 	@patch("jarz_pos.api.kanban.frappe")
