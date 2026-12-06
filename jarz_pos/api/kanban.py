@@ -2040,6 +2040,9 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 			for fn in ("custom_return_status", "custom_returned_amount"):
 				if si_meta.get_field(fn):
 					fields.append(fn)
+			# Why the order was cancelled, shown on cards in the Cancelled column.
+			if si_meta.get_field("custom_cancellation_reason"):
+				fields.append("custom_cancellation_reason")
 		except Exception:
 			# If meta access fails, do not add optional fields
 			pass
@@ -2422,6 +2425,19 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 				"is_return": int(getattr(inv, "is_return", 0) or 0),
 				"return_status": card_return_status,
 				"returned_amount": card_returned_amount,
+				# Shown on cards in the Cancelled column only. cancel_invoice stores
+				# "<reason>\nNotes: <notes>"; each line is sanitized on its own so
+				# the card can still tell the preset reason from the notes.
+				"cancellation_reason": "\n".join(
+					line
+					for line in (
+						sanitize_printable_text(part)
+						for part in str(inv.get("custom_cancellation_reason") or "").splitlines()
+					)
+					if line
+				)
+				if state_key == "cancelled"
+				else "",
 				"woo_order_id": normalize_woo_order_id(inv.get("woo_order_id")) or woo_fallback_ids.get(inv.name),
 				"_state_timestamp": str(state_change_ts) if state_change_ts else None,
 			}
