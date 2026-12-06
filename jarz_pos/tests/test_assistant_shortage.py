@@ -54,6 +54,7 @@ class World:
 		self.fail_count_on = None  # nth fix_count call that raises after "posting" its first warehouse
 		self.db = None
 		self.residue = 0  # how many times a made base is still short afterwards
+		self.receipts = {}  # item -> stock-in rows after the production moment
 
 	def rollup(self, lines, company):
 		top = {s["item_code"] for s in self.shortages}
@@ -100,6 +101,11 @@ class World:
 			]
 		}
 
+	def sql(self, query, *args, **kwargs):
+		if "Stock Ledger Entry" in query:  # the later-receipts lookup: {item_code: [row, ...]}
+			return [dict(r) for r in self.receipts.get(args[0]["item"], [])]
+		return [(1 if self.lock else 0,)]
+
 	def patches(self, roles=MANAGER):
 		planning = SimpleNamespace(
 			_resolve_default_company=lambda: "Jarz",
@@ -126,7 +132,7 @@ class World:
 			commit=mock.Mock(),
 			savepoint=mock.Mock(),
 			rollback=mock.Mock(),
-			sql=mock.Mock(side_effect=lambda q, *x, **k: [(1 if self.lock else 0,)]),
+			sql=mock.Mock(side_effect=self.sql),
 			posted_before_failure=False,
 		)
 		return [
@@ -658,6 +664,100 @@ class ConfirmTest(unittest.TestCase):
 		on = a.postprocess(raw, T.pctx(shortage_plan=lambda lines, when: plan_for()))
 		self.assertNotIn("تراجعها", on["say"] or "")
 		self.assertTrue(any("will be made" in w for w in on["warnings"]))
+
+
+class LaterReceiptTest(unittest.TestCase):
+	"""Stock that came in AFTER the production moment is not a miscount: never counted in on top of it."""
+
+	EGGS_PINV = {
+		"voucher_type": "Purchase Invoice",
+		"voucher_no": "ACC-PINV-2026-00099",
+		"at": datetime.datetime(2026, 12, 3, 14, 44),
+		"actual_qty": 300.0,
+	}
+
+	def world(self, receipts, missing=50):
+		w = World([short("EGG", missing, uom="Nos", wh="Raw Material - J")])
+		w.receipts = {"EGG": receipts}
+		return w
+
+	def test_a_later_receipt_that_covers_the_gap_makes_the_item_non_countable(self):
+		w = self.world([self.EGGS_PINV])
+		plan = w.run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		item = plan["items"][0]
+		self.assertEqual(item["later_receipt"]["voucher_no"], "ACC-PINV-2026-00099")
+		self.assertEqual((item["later_receipt"]["at"], item["later_receipt"]["qty"]), ("2026-12-03 14:44:00", 300.0))
+		self.assertEqual(item["allowed"], [])
+		self.assertEqual(plan["suggested_at"], "2026-12-03 14:49:00")  # the receipt + 5 minutes
+		self.assertEqual(sh.draft_block(plan, True)["suggested_at"], "2026-12-03 14:49:00")
+
+	def test_a_receipt_that_does_not_cover_the_gap_changes_nothing(self):
+		w = self.world([{**self.EGGS_PINV, "actual_qty": 10.0}])
+		plan = w.run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		self.assertNotIn("later_receipt", plan["items"][0])
+		self.assertEqual(plan["items"][0]["allowed"], ["count"])
+		self.assertNotIn("suggested_at", plan)
+
+	def test_two_receipts_together_cover_and_the_suggestion_is_after_the_last_one_needed(self):
+		first = {**self.EGGS_PINV, "voucher_no": "PR-1", "voucher_type": "Purchase Receipt", "actual_qty": 30.0}
+		second = {**self.EGGS_PINV, "voucher_no": "ACC-PINV-2", "at": datetime.datetime(2026, 12, 3, 15, 45), "actual_qty": 30.0}
+		plan = self.world([first, second]).run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		item = plan["items"][0]
+		self.assertEqual((item["later_receipt"]["voucher_no"], item["later_receipt"]["covered"]), ("ACC-PINV-2", 60.0))
+		self.assertEqual(plan["suggested_at"], "2026-12-03 15:50:00")
+
+	def test_apply_fix_refuses_before_posting_anything(self):
+		w = self.world([self.EGGS_PINV])
+		with self.assertRaises(a.DraftInvalid) as cm:
+			w.run(lambda: sh.apply_fix(LINES, "2026-12-03 12:00:00", {}, "u"))
+		message = str(cm.exception)
+		self.assertIn("Egg", message)
+		self.assertIn("ACC-PINV-2026-00099", message)
+		self.assertIn("2026-12-03 14:44:00", message)
+		self.assertEqual(w.calls, [])  # no count, no make
+
+	def test_a_made_base_is_unaffected(self):
+		w = World([short("BLUE", 2.7691)], raw=BLUE_RAW)
+		w.receipts = {"BLUE": [{**self.EGGS_PINV, "actual_qty": 99.0}]}
+		plan = w.run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		item = plan["items"][0]
+		self.assertEqual((item["method"], item["allowed"]), ("make", ["make", "count"]))
+		self.assertNotIn("later_receipt", item)
+
+	def test_a_returned_and_re_entered_bill_counts_once(self):
+		got = [
+			{"voucher_no": "PINV-15", "at": "2026-12-05 15:45:18", "qty": 14.4},
+			{"voucher_no": "PINV-16", "at": "2026-12-05 15:48:28", "qty": -14.4},
+			{"voucher_no": "PINV-17", "at": "2026-12-05 15:59:37", "qty": 14.4},
+		]
+		self.assertIsNone(sh.covering_receipt(20.0, got))
+		cover = sh.covering_receipt(10.0, got)
+		self.assertEqual((cover["voucher_no"], cover["covered"]), ("PINV-17", 14.4))  # PINV-15 was returned
+		self.assertEqual(sh.covering_receipt(14.4, got)["voucher_no"], "PINV-17")
+
+	def test_the_receipt_lookup_asks_for_stock_in_after_the_moment(self):
+		w = self.world([])
+		w.run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		call = [c for c in w.db.sql.call_args_list if "Stock Ledger Entry" in c.args[0]][0]
+		query, params = call.args[0], call.args[1]
+		self.assertIn("actual_qty != 0", query)  # a purchase return takes its stock back
+		self.assertIn("is_cancelled = 0", query)
+		self.assertIn("Material Receipt", query)
+		self.assertEqual(set(params["types"]), {"Purchase Receipt", "Purchase Invoice", "Stock Entry"})
+		self.assertEqual((params["item"], params["wh"], params["after"]), ("EGG", "Raw Material - J", "2026-12-03 12:00:00"))
+
+	def test_the_draft_names_the_receipt_and_the_better_time_and_offers_no_count(self):
+		w = self.world([self.EGGS_PINV])
+		plan = w.run(lambda: sh.shortage_plan(LINES, "2026-12-03 12:00:00", "u"))
+		raw = T.prod_action(T.pline("BISC", qty=20, uom="كيلو"))
+		raw["production"]["fix_shortages"] = True
+		out = a.postprocess(raw, T.pctx(shortage_plan=lambda lines, when: plan))
+		text = " | ".join(out["warnings"])
+		self.assertIn("Egg: short at 12:00, but 300 Nos came in at 14:44 on 3 Dec (ACC-PINV-2026-00099)", text)
+		self.assertIn("set the real time", text)
+		self.assertIn("would not be short of the materials above from 14:49 on 3 Dec", text)
+		self.assertFalse(any("stock count" in x for x in out["warnings"]))
+		self.assertNotIn("أظبط الناقص", out["say"] or "")
 
 
 class MessageTest(unittest.TestCase):

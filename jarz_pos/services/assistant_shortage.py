@@ -30,6 +30,7 @@ from typing import Any
 
 import frappe
 from frappe import _
+from frappe.utils import now_datetime
 
 from jarz_pos.services import assistant_lang as lang_mod
 
@@ -134,6 +135,108 @@ def produce_lines(lines: list[dict[str, Any]], posting: str | None) -> list[dict
 	return out
 
 
+#: stock coming IN after the production moment: receipts, bills that update stock, material receipts
+LATER_RECEIPT_TYPES = ("Purchase Receipt", "Purchase Invoice", "Stock Entry")
+LATER_RECEIPT_BUFFER_MINUTES = 5
+
+
+def later_receipts(item_code: str, warehouse: str | None, after: datetime, until: datetime | None = None) -> list[dict[str, Any]]:
+	"""Stock that came INTO ``item_code`` / ``warehouse`` after ``after`` (and up to ``until``, default now), oldest first.
+
+	Stock Ledger Entries, not cancelled, from a submitted Purchase Receipt, a Purchase Invoice that updated stock,
+	or a Stock Entry of purpose Material Receipt. A purchase RETURN (a negative row) takes its quantity back, so a
+	bill that was returned and re-entered counts once. A failing lookup is no receipts.
+	"""
+	if not item_code or not warehouse:
+		return []
+	until = until or _site_now()
+	try:
+		rows = frappe.db.sql(
+			"""select sle.voucher_type, sle.voucher_no, sle.actual_qty,
+				timestamp(sle.posting_date, sle.posting_time) as at
+			from `tabStock Ledger Entry` sle
+			left join `tabStock Entry` se on sle.voucher_type = 'Stock Entry' and se.name = sle.voucher_no
+			where sle.item_code = %(item)s and sle.warehouse = %(wh)s and sle.actual_qty != 0 and sle.is_cancelled = 0
+				and sle.voucher_type in %(types)s
+				and (sle.voucher_type != 'Stock Entry' or se.purpose = 'Material Receipt')
+				and timestamp(sle.posting_date, sle.posting_time) > %(after)s
+				and timestamp(sle.posting_date, sle.posting_time) <= %(until)s
+			order by at asc""",
+			{
+				"item": item_code,
+				"wh": warehouse,
+				"types": LATER_RECEIPT_TYPES,
+				"after": _fmt_time(after),
+				"until": _fmt_time(until),
+			},
+			as_dict=True,
+		)
+		return [
+			{
+				"voucher_type": r["voucher_type"],
+				"voucher_no": r["voucher_no"],
+				"at": _fmt_time(r["at"]),
+				"qty": float(r.get("actual_qty") or 0),
+			}
+			for r in rows or []
+		]
+	except Exception as exc:
+		_log_error("assistant: later receipts lookup failed", str(exc))
+		return []
+
+
+def _site_now() -> datetime:
+	"""The site's clock (Cairo), not the container's (UTC); the process clock only when the site's cannot be read."""
+	try:
+		return now_datetime()
+	except Exception:
+		return datetime.now()
+
+
+def covering_receipt(missing: float, receipts: list[dict[str, Any]]) -> dict[str, Any] | None:
+	"""``later_receipt`` when what came in later covers ``missing`` for good: the receipt from which the running total
+	stays covered (a return that drops it back below moves the cover to the next receipt) + the final total."""
+	total = 0.0
+	cover: dict[str, Any] | None = None
+	for r in receipts:
+		total += float(r.get("qty") or 0)
+		if total >= missing - 1e-6:
+			cover = cover or r
+		else:
+			cover = None
+	return {**cover, "covered": round(total, 3)} if cover else None
+
+
+def _mark_later_receipts(rows: list[dict[str, Any]], production_at: datetime, plan: dict[str, Any]) -> None:
+	"""A row that is short only because a later receipt is not counted yet is NOT a miscount: no stock count for it.
+
+	Sets ``later_receipt`` on it, takes ``count`` out of what it allows, and records on the plan the earliest moment
+	the batch would not be short (the latest covering receipt + ``LATER_RECEIPT_BUFFER_MINUTES``).
+	"""
+	latest: datetime | None = None
+	for row in rows:
+		if row.get("method") != "count" or "count" not in row.get("allowed", []):
+			continue  # a base that is MADE is unaffected
+		cover = covering_receipt(row["missing"], later_receipts(row["item_code"], row.get("warehouse"), production_at))
+		if not cover:
+			continue
+		row["later_receipt"] = cover
+		row["allowed"] = [m for m in row["allowed"] if m != "count"]
+		row.pop("blocked", None)
+		try:
+			moment = datetime.fromisoformat(cover["at"]) + timedelta(minutes=LATER_RECEIPT_BUFFER_MINUTES)
+		except ValueError:
+			continue
+		latest = moment if latest is None or moment > latest else latest
+	if latest:
+		plan["suggested_at"] = _fmt_time(latest)
+
+
+def covered_rows(plan: dict[str, Any], choices: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+	"""Rows that would be fixed by a stock count although a later receipt covers them."""
+	return [r for r in plan.get("items") or [] if r.get("later_receipt") and method_of(r, choices) == "count"]
+
+
 def _row(
 	short: dict[str, Any], missing: float, can_make: bool, can_count: bool, bom: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -230,6 +333,7 @@ def shortage_plan(
 			except Exception as exc:
 				_log_error("assistant: base shortage sub-plan failed", str(exc))
 		plan["items"].append(row)
+	_mark_later_receipts(plan["items"], production_at, plan)
 	return plan
 
 
@@ -319,6 +423,22 @@ def _count_atomic(fn: Any) -> Any:
 		except Exception as exc:
 			_log_error("assistant: shortage count rollback failed", str(exc))
 		raise
+
+
+def _refuse_covered(plan: dict[str, Any], choices: dict[str, Any] | None) -> None:
+	"""Never count in what a later receipt already covers: that stock is counted twice. Nothing is posted."""
+	for row in covered_rows(plan, choices):
+		got = row["later_receipt"]
+		raise _error(
+			_("{0}: {1} came in at {2} ({3}), after the production time {4} - production was probably after that. "
+			"Set the real time instead of adding stock by count").format(
+				row.get("item_name") or row["item_code"],
+				f"{float(got.get('covered') or got.get('qty') or 0):g} {row.get('uom') or ''}".strip(),
+				got.get("at"),
+				got.get("voucher_no"),
+				plan.get("production_at"),
+			)
+		)
 
 
 def _tag(exc: Exception) -> Exception:
@@ -417,6 +537,7 @@ def _apply_fix(
 		if not first["items"]:
 			return fixes
 		validate_choices(first, choices)
+		_refuse_covered(first, choices)
 		can_make, can_count = first["can_make"], first["can_count"]
 		posting = first["production_at"]  # one moment for every recompute below
 		sub_at = _fmt_time(datetime.fromisoformat(first["base_at"]) - timedelta(minutes=BASE_LEAD_MINUTES))
@@ -477,6 +598,7 @@ def _apply_fix(
 			)
 		# 3. what is left is counted: the items chosen by count, and what the bases' own consumption of a shared
 		# raw uncovered (the owner's rule: anything that is not made is added by a stock count)
+		_refuse_covered(plan, choices)
 		if plan["items"]:
 			need_count()
 			res = _count_atomic(
@@ -549,5 +671,6 @@ def draft_block(plan: dict[str, Any], enabled: bool) -> dict[str, Any] | None:
 		"base_at": plan.get("base_at"),
 		"can_make": plan.get("can_make"),
 		"can_count": plan.get("can_count"),
+		"suggested_at": plan.get("suggested_at"),
 		"items": plan["items"],
 	}

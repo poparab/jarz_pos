@@ -125,7 +125,7 @@ def ctx(**over):
 			for c in codes
 		],
 		"bill_exists": lambda supplier, bill_no: None,
-		"made_today": lambda codes: set(),
+		"made_today": lambda codes, day=None: set(),
 	}
 	base.update(over)
 	return base
@@ -373,7 +373,7 @@ class PostprocessTest(unittest.TestCase):
 				],
 			},
 		}
-		out = a.postprocess(raw, ctx(made_today=lambda codes: {"TIRA"}))
+		out = a.postprocess(raw, ctx(made_today=lambda codes, day=None: {"TIRA"}))
 		d = out["draft"]
 		self.assertEqual(d["posting_datetime"], "2026-12-03 09:30:00")
 		self.assertEqual(d["lines"][0]["bom_name"], "BOM-TIRA-001")
@@ -4784,7 +4784,7 @@ class V5ProductionBatchTest(unittest.TestCase):
 		self.assertEqual([ln["qty"] for ln in outs[0]["draft"]["lines"]], [8.0, 2.5])
 
 	def test_made_today_says_how_much_and_when(self):
-		made = lambda codes: {"BISC": {"qty": 13.674, "at": "09:15"}}
+		made = lambda codes, day=None: {"BISC": {"qty": 13.674, "at": "09:15"}}
 		out = a.postprocess(prod_action(pline("BISC", batches=1)), pctx(made_today=made))
 		self.assertEqual(
 			out["warnings"],
@@ -5588,3 +5588,311 @@ class OwnerLoanConfirmTest(unittest.TestCase):
 		with self.assertRaises(Thrown):
 			self.pay(doc, {"supplier": "SUP-1", "amount": 10, "payment_option": "owner_loan:medium"}, fn)
 		fn.assert_not_called()
+
+
+# ── production review 2026-12-06: the time said, per-batch ingredient amounts, the production day ──────────
+
+PAST_DAY_NOTE = "5/12/2026 add 3 batches of savoiardi every batch with 45 eggs"
+EGG_BOM = {"bom": "BOM-SAVO-001", "is_batch": True, "batch_stock_qty": 2.5, "stock_uom": "Kg"}
+
+
+def egg_recipe(per_batch=30.0):
+	"""Patches: the savoiardi recipe (2.5 Kg, ``per_batch`` eggs in it) and the ingredient's name."""
+	return (
+		mock.patch.object(a.units, "bom_batch", return_value=EGG_BOM),
+		mock.patch.object(a.units, "bom_ingredient_qty", return_value=per_batch),
+		mock.patch.object(a, "_ingredient_label", return_value=("Eggs", "Nos")),
+	)
+
+
+def savo_line(batches=3, item="EGG", qty=45, **over):
+	return {**pline("SAVO", batches=batches), "per_batch_item": item, "per_batch_qty": qty, **over}
+
+
+class ProductionTimeSaidTest(unittest.TestCase):
+	def test_time_said_in_arabic_and_english(self):
+		for text in (
+			"الساعة 3 الفجر",
+			"الساعه ٣ الصبح",
+			"عملناها بليل",
+			"عملنا امبارح الضهر",
+			"المغرب تقريبا",
+			"10:30",
+			"٣:٣٠",
+			"3 pm",
+			"at 3am",
+			"at 3",
+			"٣ ص",
+			"3 م",
+			"at noon",
+			"around midnight",
+			"yesterday morning",
+			"in the evening",
+			"last night",
+			"3 o'clock",
+		):
+			self.assertTrue(a.time_said(text), text)
+
+	def test_a_date_and_amounts_are_not_a_time(self):
+		for text in (
+			"",
+			None,
+			PAST_DAY_NOTE,
+			"5/12/2026 عملنا 3 ضربات سافوياردي كل ضربة 45 بيضة",
+			"عملنا 3 ضربات يوم 5/12",
+			"at 3 batches of sponge",
+			"2 batches of savoiardi",
+			"3 مانجو",
+		):
+			self.assertFalse(a.time_said(text), text)
+
+	def test_a_model_invented_midday_with_no_time_in_the_words_is_a_guess(self):
+		# the 2026-12-06 production failure: the model wrote 12:00 for a date-only note
+		self.assertEqual(
+			a.production_moment("2026-12-05 12:00:00", "2026-12-06", PAST_DAY_NOTE), ("2026-12-05 12:00:00", True)
+		)
+		self.assertEqual(
+			a.production_moment("2026-12-05 00:00:00", "2026-12-06", PAST_DAY_NOTE), ("2026-12-05 12:00:00", True)
+		)
+		self.assertEqual(a.production_when("2026-12-05 12:00:00", "2026-12-06", PAST_DAY_NOTE), "2026-12-05 12:00:00")
+
+	def test_a_time_in_the_words_is_said(self):
+		self.assertEqual(
+			a.production_moment("2026-12-05 03:00:00", "2026-12-06", "5/12 الساعة 3 الفجر"), ("2026-12-05 03:00:00", False)
+		)
+		self.assertEqual(
+			a.production_moment("2026-12-05 03:00:00", "2026-12-06", "yesterday at 3am"), ("2026-12-05 03:00:00", False)
+		)
+
+	def test_today_with_no_time_said_is_now(self):
+		self.assertEqual(a.production_moment("2026-12-06 12:00:00", "2026-12-06", "عملنا 40 مانجو"), (None, False))
+		self.assertEqual(a.production_moment("2026-12-06 00:00:00", "2026-12-06", ""), (None, False))
+		self.assertEqual(a.production_moment("", "2026-12-06", "x"), (None, False))
+
+	def test_the_draft_is_marked_guessed_warns_and_asks_the_time(self):
+		note = prod_action(pline("BISC", batches=1), posting_datetime="2026-12-05 12:00:00")
+		out = a.postprocess(note, pctx(today="2026-12-06", input_text=PAST_DAY_NOTE))
+		draft = out["draft"]
+		self.assertEqual((draft["posting_datetime"], draft["time_guessed"]), ("2026-12-05 12:00:00", True))
+		self.assertIn(
+			"No finish time was said - set the time production finished (booked provisionally at 12:00 on 5 Dec)",
+			out["warnings"],
+		)
+		self.assertEqual(out["ask_back"], "الإنتاج خلص الساعة كام؟")
+		self.assertEqual(out["say"], out["ask_back"])
+
+	def test_a_said_time_is_not_guessed(self):
+		note = prod_action(pline("BISC", batches=1), posting_datetime="2026-12-05 03:00:00")
+		out = a.postprocess(note, pctx(today="2026-12-06", input_text="5/12 الساعة 3 الفجر"))
+		self.assertEqual(out["draft"]["posting_datetime"], "2026-12-05 03:00:00")
+		self.assertNotIn("time_guessed", out["draft"])
+		self.assertFalse(any("No finish time" in w for w in out["warnings"]))
+
+	def test_today_without_a_time_is_now_and_not_guessed(self):
+		note = prod_action(pline("BISC", batches=1), posting_datetime="2026-12-06 12:00:00")
+		out = a.postprocess(note, pctx(today="2026-12-06", input_text="عملنا ضربة بسكوت"))
+		self.assertIsNone(out["draft"]["posting_datetime"])
+		self.assertNotIn("time_guessed", out["draft"])
+
+	def test_a_follow_up_that_never_mentions_the_time_keeps_the_drafts_own(self):
+		prior_set = {"posting_datetime": "2026-12-05 03:00:00"}  # the person set it earlier
+		note = prod_action(pline("BISC", batches=2), posting_datetime="2026-12-05 12:00:00")
+		out = a.postprocess(note, pctx(today="2026-12-06", input_text="خليها ضربتين", prior_draft=prior_set))
+		self.assertEqual(out["draft"]["posting_datetime"], "2026-12-05 03:00:00")
+		self.assertNotIn("time_guessed", out["draft"])
+		still = {"posting_datetime": "2026-12-05 12:00:00", "time_guessed": True}
+		out = a.postprocess(note, pctx(today="2026-12-06", input_text="خليها ضربتين", prior_draft=still))
+		self.assertTrue(out["draft"]["time_guessed"])
+
+	def test_the_schema_stays_flat_with_the_two_new_line_fields(self):
+		props = a.ASSISTANT_SCHEMA["properties"]["actions"]["items"]["properties"]["lines"]["items"]["properties"]
+		self.assertEqual(props["per_batch_item"]["type"], "string")
+		self.assertEqual(props["per_batch_qty"]["type"], "number")
+		flat = a.unflatten({**blank_action("production"), "lines": [savo_line()]})
+		self.assertEqual(flat["production"]["lines"][0]["per_batch_item"], "EGG")
+		self.assertEqual(flat["production"]["lines"][0]["per_batch_qty"], 45)
+
+
+class ProductionTimeConfirmTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def doc(self, stored):
+		doc = FakeDoc("production")
+		doc.draft_json = json.dumps(stored)
+		return doc
+
+	def client(self, when, **over):
+		line = {"item_code": "BISC", "bom_name": "B", "qty": 13.674, "batches": 1, "batch_qty": 13.674}
+		return {"posting_datetime": when, "lines": [line], **over}
+
+	def test_the_guessed_time_left_unchanged_is_refused_and_nothing_is_produced(self):
+		stored = {"posting_datetime": "2026-12-05 12:00:00", "time_guessed": True, "lines": []}
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		for flag in (True, False, None):  # the client's own flag is never read
+			draft = self.client("2026-12-05 12:00:00")
+			if flag is not None:
+				draft["time_guessed"] = flag
+			with self.assertRaises(Thrown) as cm:
+				self.run_confirm(self.doc(stored), draft, {("manufacturing", "produce_now"): fn})
+			self.assertIn("No finish time was said", str(cm.exception))
+		fn.assert_not_called()
+
+	def test_a_changed_time_is_accepted(self):
+		stored = {"posting_datetime": "2026-12-05 12:00:00", "time_guessed": True, "lines": []}
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		with mock.patch.object(a.units, "bom_batch", return_value={"is_batch": True, "batch_stock_qty": 13.674}):
+			out, _learn = self.run_confirm(
+				self.doc(stored), self.client("2026-12-05 03:00:00"), {("manufacturing", "produce_now"): fn}
+			)
+		self.assertEqual(out["result_name"], "WO-1")
+		self.assertEqual(fn.call_args.kwargs["lines"][0]["scheduled_at"], "2026-12-05 03:00:00")
+
+	def test_a_draft_that_was_never_guessed_posts_at_its_time(self):
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		stored = {"posting_datetime": "2026-12-05 12:00:00", "lines": []}
+		with mock.patch.object(a.units, "bom_batch", return_value={"is_batch": True, "batch_stock_qty": 13.674}):
+			self.run_confirm(self.doc(stored), self.client("2026-12-05 12:00:00"), {("manufacturing", "produce_now"): fn})
+		fn.assert_called_once()
+
+	def test_a_client_supplied_provisional_marker_is_ignored(self):
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		stored = {"posting_datetime": "2026-12-05 12:00:00", "lines": []}
+		draft = self.client("2026-12-05 12:00:00", _provisional_at="2026-12-05 12:00:00")
+		with mock.patch.object(a.units, "bom_batch", return_value={"is_batch": True, "batch_stock_qty": 13.674}):
+			self.run_confirm(self.doc(stored), draft, {("manufacturing", "produce_now"): fn})
+		fn.assert_called_once()
+
+
+class ProductionBatchScaleTest(unittest.TestCase):
+	run_confirm = ConfirmTest.run_confirm
+
+	def build(self, line, recipe_eggs=30.0):
+		patches = egg_recipe(recipe_eggs)
+		with patches[0], patches[1], patches[2]:
+			return a.postprocess(prod_action(line), pctx())
+
+	def test_45_eggs_against_30_scales_the_whole_batch_by_one_and_a_half(self):
+		out = self.build(savo_line())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["batches"], ln["batch_qty"], ln["qty"], ln["batch_scale"]), (3.0, 3.75, 11.25, 1.5))
+		self.assertEqual((ln["per_batch_item"], ln["per_batch_qty"]), ("EGG", 45.0))
+		self.assertIn(
+			"You said 45 Eggs per batch; the recipe batch is 2.5 Kg with 30 Eggs, so each batch is 3.75 Kg (x1.5): "
+			"3 batches = 11.25 Kg",
+			out["warnings"],
+		)
+
+	def test_the_model_multiplying_the_recipe_batch_itself_does_not_stop_the_scale(self):
+		out = self.build(savo_line() | {"qty": 7.5})
+		self.assertEqual(out["draft"]["lines"][0]["qty"], 11.25)
+
+	def test_within_two_percent_is_the_recipe(self):
+		out = self.build(savo_line(qty=30.5))
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["batch_qty"], ln["batch_scale"]), (7.5, 2.5, None))
+		self.assertEqual(out["warnings"], [])
+
+	def test_an_ingredient_that_is_not_in_the_recipe_keeps_it_and_says_so(self):
+		patches = egg_recipe()
+		with patches[0], mock.patch.object(a.units, "bom_ingredient_qty", return_value=None), patches[2]:
+			out = a.postprocess(prod_action(savo_line(item="SALT", qty=5)), pctx())
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["per_batch_item"], ln["batch_scale"]), (7.5, None, None))
+		self.assertTrue(any("SALT is not in the recipe" in w and "was not applied" in w for w in out["warnings"]))
+
+	def test_a_line_without_batches_keeps_the_quantity_and_says_so(self):
+		out = self.build(savo_line(batches=0, qty=45) | {"qty": 4.0})
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["batch_scale"]), (4.0, None))
+		self.assertTrue(any("no batch count" in w and "not applied" in w for w in out["warnings"]))
+
+	def confirm_qty(self, line, stored_lines=None, recipe_eggs=30.0):
+		doc = FakeDoc("production")
+		doc.draft_json = json.dumps({"lines": stored_lines or []})
+		fn = mock.Mock(return_value={"results": [{"ok": True, "work_order": "WO-1"}]})
+		patches = egg_recipe(recipe_eggs)
+		with patches[0], patches[1], patches[2]:
+			self.run_confirm(doc, {"lines": [line]}, {("manufacturing", "produce_now"): fn})
+		return fn.call_args.kwargs["lines"][0]["item_qty"]
+
+	def line(self, **over):
+		return {"item_code": "SAVO", "bom_name": "B", "qty": 11.25, "batches": 3, "batch_qty": 3.75,
+			"per_batch_item": "EGG", "per_batch_qty": 45, **over}
+
+	def test_confirm_recomputes_the_scale_on_the_server(self):
+		self.assertEqual(self.confirm_qty(self.line()), 11.25)
+
+	def test_a_client_batch_size_is_never_trusted(self):
+		# the card says a 9 Kg batch (27 Kg): the recipe x the server's scale wins
+		self.assertEqual(self.confirm_qty(self.line(qty=27.0, batch_qty=9.0)), 11.25)
+
+	def test_the_servers_per_batch_fields_come_back_when_the_client_drops_them(self):
+		line = self.line()
+		stored = [dict(line)]
+		del line["per_batch_item"], line["per_batch_qty"]
+		self.assertEqual(self.confirm_qty(line, stored_lines=stored), 11.25)
+
+	def test_a_typed_quantity_is_still_kept(self):
+		self.assertEqual(self.confirm_qty(self.line(qty=12.0)), 12.0)
+
+	def test_a_line_without_a_per_batch_amount_uses_the_recipe(self):
+		line = self.line(qty=7.5, batch_qty=2.5)
+		del line["per_batch_item"], line["per_batch_qty"]
+		self.assertEqual(self.confirm_qty(line), 7.5)
+
+
+class ProductionDayDuplicateTest(unittest.TestCase):
+	def test_the_warning_names_the_production_day(self):
+		seen = []
+
+		def made(codes, day=None):
+			seen.append(day)
+			return {"BISC": {"qty": 13.674, "at": "01:00"}}
+
+		note = prod_action(pline("BISC", batches=1), posting_datetime="2026-12-03 09:30:00")
+		out = a.postprocess(note, pctx(today="2026-12-06", made_today=made, input_text="يوم 3 الساعة 9:30"))
+		self.assertEqual(seen, ["2026-12-03"])
+		self.assertIn(
+			"BISC was already produced on 3 Dec (13.674 Kg at 01:00) - make sure this is a new batch", out["warnings"]
+		)
+
+	def test_posting_now_asks_about_today(self):
+		seen = []
+
+		def made(codes, day=None):
+			seen.append(day)
+			return {"BISC": {"qty": 13.674, "at": "09:15"}}
+
+		out = a.postprocess(prod_action(pline("BISC", batches=1)), pctx(made_today=made))
+		self.assertEqual(seen, [TODAY])
+		self.assertIn("BISC was already produced today (13.674 Kg at 09:15) - make sure this is a new batch", out["warnings"])
+
+	def get_all(self, day, rows=()):
+		calls = []
+
+		def fake(doctype, **kw):
+			calls.append(kw)
+			return list(rows)
+
+		with mock.patch.object(frappe, "get_all", side_effect=fake, create=True), mock.patch.object(a, "today", return_value="2026-12-06"):
+			got = a._made_today(["SAVO"], day)
+		return got, calls[0]
+
+	def test_a_past_day_looks_at_work_orders_planned_for_that_day_only(self):
+		rows = [{"production_item": "SAVO", "qty": 13.674, "planned_start_date": "2026-12-03 01:00:00", "creation": "2026-12-06 08:00:00"}]
+		got, kw = self.get_all("2026-12-03", rows)
+		self.assertEqual(got, {"SAVO": {"qty": 13.674, "at": "01:00"}})
+		self.assertEqual(kw["or_filters"], [["Work Order", "planned_start_date", "between", ["2026-12-03 00:00:00", "2026-12-03 23:59:59"]]])
+		self.assertEqual(kw["filters"]["docstatus"], ["<", 2])
+
+	def test_today_also_catches_work_orders_created_today(self):
+		_got, kw = self.get_all("2026-12-06")
+		self.assertEqual(
+			kw["or_filters"],
+			[
+				["Work Order", "planned_start_date", "between", ["2026-12-06 00:00:00", "2026-12-06 23:59:59"]],
+				["Work Order", "creation", ">=", "2026-12-06"],
+			],
+		)
+		_got, kw = self.get_all(None)
+		self.assertEqual(len(kw["or_filters"]), 2)

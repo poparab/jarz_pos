@@ -219,6 +219,10 @@ _ITEM = _obj(
 					# Version 5: batches made (0 = not said) and the amount as spoken when it is not digits
 					"batches": _NUM,
 					"qty_text": _STR,
+					# production: an ingredient the person gave a per-batch amount for ("every batch with 45 eggs"):
+					# its item_code and that amount in the ingredient's stock unit (the server scales the batch)
+					"per_batch_item": _STR,
+					"per_batch_qty": _NUM,
 				}
 			),
 		},
@@ -280,7 +284,9 @@ def unflatten(raw: dict[str, Any]) -> dict[str, Any]:
 		"production": lambda: {
 			"posting_datetime": h.get("datetime"),
 			"fix_shortages": h.get("fix_shortages"),
-			"lines": pick("source_text", "item_code", "qty", "uom", "batches", "qty_text", "confidence"),
+			"lines": pick(
+				"source_text", "item_code", "qty", "uom", "batches", "qty_text", "confidence", "per_batch_item", "per_batch_qty"
+			),
 		},
 		"inventory_count": lambda: {
 			"warehouse": h.get("warehouse"),
@@ -507,8 +513,9 @@ Header fields per kind:
 remarks, total_on_document, discount_on_document, vat; lines: source_text, item_code, qty, uom, qty_text, rate, amount, \
 confidence.
 - expense: amount, reason_account, paying_account, date (expense date), remarks, period_from, period_to; no lines.
-- production: datetime (when it was made, "YYYY-MM-DD HH:MM:SS", "" = now), fix_shortages; lines: source_text, item_code, qty, \
-uom, batches, qty_text, confidence (rule 26); fix_shortages (rule 30).
+- production: datetime (when it was made, "YYYY-MM-DD HH:MM:SS", "" = now; when only a DATE was said write the date \
+with 00:00:00 and NEVER invent a time), fix_shortages; lines: source_text, item_code, qty, \
+uom, batches, qty_text, confidence, per_batch_item, per_batch_qty (rules 26, 30).
 - inventory_count: warehouse, date; lines: source_text, item_code, qty (the counted quantity), uom, qty_text, \
 confidence.
 - purchase_request: date (needed by), remarks (a note); lines: source_text, item_code, qty, uom, qty_text, \
@@ -640,7 +647,11 @@ the recipe and PRODUCIBLE ITEMS says what one batch makes. When the note counts 
 بسكويت", "30 تيراميسو") put it in qty (+ uom) and leave batches 0. Never multiply batches yourself and never ask \
 how big a batch is: the server knows. Several items in one note ("عملنا ضربتين سبونج وضربة ساڤوياردي") are ONE \
 production action with two lines, never `ask`. A fruit or flavour name with a bare count ("عملنا 40 مانجو") is the \
-finished jar (Nos); "ميكس" / "خليط" / kilos / batches mean the mix.
+finished jar (Nos); "ميكس" / "خليط" / kilos / batches mean the mix. When the note gives an amount of ONE ingredient \
+PER BATCH ("3 ضربات سافوياردي كل ضربة 45 بيضة" / "3 batches of savoiardi every batch with 45 eggs"): the batch count \
+still goes in `batches` (qty 0), the ingredient's item_code (from the catalog) in `per_batch_item` and the amount said \
+in the ingredient's own stock unit (45 eggs = 45) in `per_batch_qty`; the server scales the whole recipe. Both \
+empty/0 when no per-batch ingredient amount was said; never put such an amount in `qty`.
 27. Spoken amounts: نص 0.5, ربع 0.25, تلت 1/3, "كيلو ونص" 1.5, "اتنين إلا ربع" 1.75, دستة = a dozen: it is a UNIT (qty 2, uom دستة), never 12, ألف 1000, ألفين \
 2000, ميت 100, ميتين 200, تلتميت 300, خمسميت 500, "ألفين ونص" 2500. Put the digits in qty; when unsure of the \
 arithmetic copy the words in `qty_text` and leave qty 0 (the server reads them).
@@ -1476,7 +1487,12 @@ def _postprocess_one(
 			"فرع|branch", ask_back or "", re.IGNORECASE
 		):
 			ask_back = None  # the place was found (a factory store counts too): the model's "which branch?" is stale
-		out["ask_back"] = unit_ask or ask_back or default_ask_back(kind, out["draft"])
+		time_ask = (
+			pick("الإنتاج خلص الساعة كام؟", "What time did production finish?")
+			if kind == "production" and out["draft"].get("time_guessed")
+			else None
+		)
+		out["ask_back"] = unit_ask or time_ask or ask_back or default_ask_back(kind, out["draft"])
 		if (
 			not out["ask_back"]
 			and kind in ("expense", "purchase_request")
@@ -1485,8 +1501,9 @@ def _postprocess_one(
 		):
 			out["ask_back"] = pick("أي فرع؟", "Which branch?")
 		fix = out["draft"].get("shortage_fix") if kind == "production" else None
-		if fix and not fix.get("enabled") and not out["ask_back"]:
-			names = pick("، ", ", ").join(str(i.get("item_name")) for i in fix["items"][:3])
+		fixable = [i for i in (fix or {}).get("items") or [] if not i.get("later_receipt")]
+		if fix and not fix.get("enabled") and not out["ask_back"] and fixable:
+			names = pick("، ", ", ").join(str(i.get("item_name")) for i in fixable[:3])
 			out["ask_back"] = pick("أظبط الناقص؟", "Shall I fix what is short?")
 			out["say"] = pick(
 				f"فيه ناقص في {names} ومش هينفع أسجل من غيره. أظبط الناقص؟",
@@ -1742,6 +1759,14 @@ def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -
 				low = True
 		unit: dict[str, Any] | None = None
 		batch_stock = (info or {}).get("batch_stock_qty")
+		per_item, per_qty = _text(ln.get("per_batch_item")), _num(ln.get("per_batch_qty"))
+		scaled = _line_scaling(n, code, info, per_item, per_qty, batches, qty, batch_stock, warnings)
+		if scaled:
+			if qty > 0 and abs(qty - round(batches * float(batch_stock), 3)) < 0.0006:
+				qty = 0.0  # the model multiplied the recipe batch itself: the scaled batch wins
+			batch_stock = scaled["batch_stock_qty"]
+		else:
+			per_item, per_qty = None, 0.0
 		if info:
 			name = info.get("item_name") or code
 			if qty > 0:
@@ -1790,29 +1815,123 @@ def _production(sec: dict[str, Any], ctx: dict[str, Any], warnings: list[str]) -
 				"batches": batches or None,
 				"batch_qty": float(batch_stock) if info and info.get("is_batch") and batch_stock else None,
 				"batch_uom": info.get("stock_uom") if info and info.get("is_batch") and batch_stock else None,
+				"per_batch_item": per_item,
+				"per_batch_qty": per_qty or None,
+				"batch_scale": round(scaled["scale"], 4) if scaled else None,
 				"confidence": _conf(ln.get("confidence"), low),
 				**{k: v for k, v in _unit_fields(unit).items() if k != "stock_uom"},
 			}
 		)
 	codes = [ln["item_code"] for ln in lines if ln["item_code"]]
-	made = ctx["made_today"](codes) if codes else {}
+	when, guessed = _production_time(sec.get("posting_datetime"), ctx)
+	day = when[:10] if when else ctx["today"]
+	made = ctx["made_today"](codes, day) if codes else {}
+	spoken_day = "today" if day == ctx["today"] else f"on {_short_day(day)}"
 	for code in sorted(made):
 		prior = made.get(code) if isinstance(made, dict) else None
 		if prior:
 			uom = ctx["bom_items"].get(code, {}).get("stock_uom") or ""
-			when = f" at {prior['at']}" if prior.get("at") else ""
+			at = f" at {prior['at']}" if prior.get("at") else ""
 			warnings.append(
-				f"{code} was already produced today ({float(prior.get('qty') or 0):g} {uom}{when}) - "
+				f"{code} was already produced {spoken_day} ({float(prior.get('qty') or 0):g} {uom}{at}) - "
 				"make sure this is a new batch"
 			)
 		else:
-			warnings.append(f"{code} was already produced today - make sure this is a new batch")
-	when = production_when(sec.get("posting_datetime"), ctx["today"])
+			warnings.append(f"{code} was already produced {spoken_day} - make sure this is a new batch")
 	draft: dict[str, Any] = {"posting_datetime": when, "lines": lines}
+	if guessed and when:
+		draft["time_guessed"] = True
+		warnings.append(
+			f"No finish time was said - set the time production finished (booked provisionally at "
+			f"{when[11:16]} on {_short_day(day)})"
+		)
 	block = _shortage_block(lines, when, bool(sec.get("fix_shortages")), ctx, warnings)
 	if block:
 		draft["shortage_fix"] = block
 	return draft
+
+
+def _short_day(day: str) -> str:
+	"""``2026-12-05`` -> ``5 Dec``."""
+	try:
+		parsed = _dt.datetime.strptime(str(day)[:10], "%Y-%m-%d")
+	except ValueError:
+		return str(day)
+	return f"{parsed.day} {parsed.strftime('%b')}"
+
+
+def _production_time(value: Any, ctx: dict[str, Any]) -> tuple[str | None, bool]:
+	"""``(posting_datetime, guessed)`` of a production draft: a time counts only when the PERSON said it.
+
+	A follow-up that does not touch the time keeps what the draft already had: the person's own earlier time
+	stays said; a still-provisional one stays guessed.
+	"""
+	said = (ctx.get("input_text") or "") if "input_text" in ctx else None
+	when, guessed = production_moment(value, ctx["today"], said)
+	prior = ctx.get("prior_draft")
+	if guessed and isinstance(prior, dict) and prior.get("posting_datetime"):
+		before = _datetime(prior.get("posting_datetime"))
+		if before and when and before[:10] == when[:10]:
+			return before, bool(prior.get("time_guessed"))
+	return when, guessed
+
+
+def _line_scaling(
+	n: int,
+	code: str | None,
+	info: dict[str, Any] | None,
+	per_item: str | None,
+	per_qty: float,
+	batches: float,
+	qty: float,
+	batch_stock: Any,
+	warnings: list[str],
+) -> dict[str, Any] | None:
+	"""The batch scale a spoken per-batch ingredient amount implies, or ``None`` (recipe kept; said why when asked).
+
+	"3 batches, every batch with 45 eggs" against a recipe batch of 2.5 kg with 30 eggs: each batch is the whole
+	recipe x 1.5 = 3.75 kg. Only for a line counted in batches of a recipe whose batch size is known, with the
+	ingredient in that recipe. A scale within ``SCALE_TOLERANCE`` of the recipe is the recipe.
+	"""
+	if not per_item or per_qty <= 0 or not code:
+		return None
+	label = per_item
+	if not info or not info.get("is_batch") or not batch_stock or batches <= 0:
+		warnings.append(
+			f"Line {n}: you said {per_qty:g} {label} per batch, but the line has no batch count with a recipe batch "
+			"size, so that amount was not applied"
+		)
+		return None
+	got = units.batch_scale(code, per_item, per_qty)
+	if not got:
+		warnings.append(
+			f"Line {n}: you said {per_qty:g} {label} per batch, but {label} is not in the recipe of "
+			f"{info.get('item_name') or code}, so that amount was not applied (the recipe was kept)"
+		)
+		return None
+	if not units.scale_applies(got["scale"]):
+		return None
+	scale = got["scale"]
+	each = round(float(batch_stock) * scale, 3)
+	uom = info.get("stock_uom") or ""
+	name, ing_uom = _ingredient_label(per_item)
+	warnings.append(
+		f"You said {per_qty:g} {name} per batch; the recipe batch is {float(batch_stock):g} {uom} with "
+		f"{got['bom_qty']:g} {name}, so each batch is {each:g} {uom} (x{scale:.3g}): "
+		f"{_fmt_qty(batches)} batches = {round(batches * each, 3):g} {uom}"
+	)
+	return {**got, "batch_stock_qty": float(batch_stock) * scale, "ingredient_uom": ing_uom}
+
+
+def _ingredient_label(code: str) -> tuple[str, str]:
+	"""``(name, stock uom)`` of an ingredient for a sentence; the code itself when it cannot be read."""
+	try:
+		row = frappe.db.get_value("Item", code, ["item_name", "stock_uom"], as_dict=True)
+	except Exception:
+		row = None
+	if not isinstance(row, dict):
+		return code, ""
+	return str(row.get("item_name") or code), str(row.get("stock_uom") or "")
 
 
 def _shortage_block(
@@ -1843,33 +1962,85 @@ def _shortage_block(
 	if not block:
 		return None
 	for item in block["items"]:
+		got = item.get("later_receipt")
+		if got:
+			# short at the booked moment only because stock that came in later is not counted yet: not a miscount
+			warnings.append(
+				f"{item['item_name']}: short at {str(block.get('production_at') or '')[11:16]}, but "
+				f"{float(got.get('qty') or 0):g} {item['uom']} came in at {str(got['at'])[11:16]} on "
+				f"{_short_day(str(got['at'])[:10])} ({got.get('voucher_no')}) - production was probably after that: "
+				"set the real time"
+			)
+			continue
 		note = f" ({shortage.NEEDS_MANAGER})" if item.get("blocked") or item.get("blocked_make") else ""
 		if wanted:
 			how = "will be made" if item["method"] == "make" else "will be added by stock count"
 		else:
 			how = "can be made" if item["method"] == "make" else "can be added by stock count"
 		warnings.append(f"{item['item_name']} short by {item['missing']:g} {item['uom']} - {how}{note}")
-	if not wanted:
+	if block.get("suggested_at"):
+		at = str(block["suggested_at"])
+		warnings.append(
+			f"The batch would not be short of the materials above from {at[11:16]} on {_short_day(at[:10])}: "
+			"set the time production really finished"
+		)
+	if not wanted and any(not i.get("later_receipt") for i in block["items"]):
 		warnings.append("The batch is short of materials: confirming fails unless the shortage is fixed")
 	return block
 
 
-def production_when(value: Any, today_: str) -> str | None:
+#: a clock time in the user's words: "10:30", "3 pm", "٣ ص", "at 3", "الساعة 3", "3 الفجر" (digits are Western by now)
+_TIME_NUMERIC = re.compile(
+	r"\d{1,2}\s*:\s*\d{2}"
+	r"|\d{1,2}(?:\.\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?![a-z])"
+	r"|\d{1,2}\s*(?:ص|م)(?![؀-ۿ])"
+	r"|\bat\s+\d{1,2}\b(?!\s*(?:batch|kg|kilo|egg|piece|jar|box|bag|unit|item|litre|liter|gram|g\b|%))"
+	r"|\d{1,2}\s*o'?\s*clock",
+	re.IGNORECASE,
+)
+#: a time of day in words (Egyptian Arabic + English), matched inside the text
+_TIME_WORDS = re.compile(
+	"الساعة|الساعه|الصبح|الصبحية|صباحا|صباحاً|الضهر|الظهر|ضهرا|ظهرا|العصر|المغرب|الفجر|فجرا|"
+	"بالليل|بليل|الليل|مساء|مساءً|العشا"
+	r"|\b(?:noon|midnight|morning|afternoon|evening|night|dawn|midday)\b",
+	re.IGNORECASE,
+)
+
+
+def time_said(text: Any) -> bool:
+	"""Did the person say a time of day (not just a date)? Pure; decided from THEIR words, never the model's value."""
+	raw = to_western_digits(text).lower()
+	return bool(raw and (_TIME_NUMERIC.search(raw) or _TIME_WORDS.search(raw)))
+
+
+def production_when(value: Any, today_: str, said: Any = None) -> str | None:
 	"""The production moment, or ``None`` for "now". Pure.
 
-	The model writes midnight when no time was said ("عملنا 40 مانجو" ->
+	The model writes midnight (or invents midday) when no time was said ("عملنا 40 مانجو" ->
 	``today 00:00:00``); posting that backdates the stock entries to the start of
 	the day, before the materials were there. Midnight today or any moment
-	today with no real time means now; midnight on an earlier day means midday.
+	today with no real time means now; a past day with no time said means midday, provisionally
+	(``production_moment`` says so). ``said`` is what the person said: only a time in THOSE words counts, never
+	one in the model's value. Without ``said`` (older callers) the value's own ``hh:mm`` counts.
 	"""
+	return production_moment(value, today_, said)[0]
+
+
+def production_moment(value: Any, today_: str, said: Any = None) -> tuple[str | None, bool]:
+	"""``(moment, guessed)``: ``production_when`` and whether a PAST day's time is only a provisional 12:00."""
 	when = _datetime(value)
 	if not when:
-		return None
+		return None, False
 	day, time_ = when.split(" ", 1)
-	said_a_time = bool(re.search(r"\d{1,2}:\d{2}", to_western_digits(value)))
+	if said is None:
+		said_a_time = bool(re.search(r"\d{1,2}:\d{2}", to_western_digits(value)))
+	else:
+		said_a_time = time_said(said)
 	if not said_a_time or time_ == "00:00:00":
-		return None if day >= today_ else f"{day} 12:00:00"
-	return when
+		if day >= today_:
+			return None, False
+		return f"{day} 12:00:00", said is not None
+	return when, False
 
 
 _RAW_WORDS = frozenset({"خامات", "خامه", "raw", "material", "materials"})
@@ -3603,20 +3774,33 @@ def _bill_exists(supplier: str, bill_no: str) -> str | None:
 	)
 
 
-def _made_today(codes: list[str]) -> dict[str, dict[str, Any]]:
-	"""``{item: {qty, at}}``: what was produced today for each item (the sum, and the time of the last one)."""
+def _made_today(codes: list[str], day: str | None = None) -> dict[str, dict[str, Any]]:
+	"""``{item: {qty, at}}``: what was produced on the PRODUCTION day for each item (the sum, and the time of the last one).
+
+	``day`` is the draft's posting day (``today`` when posting is now). A Work Order counts when its planned start
+	falls on that day; for today, one created today counts too (a note recorded now for now).
+	"""
+	now_day = str(today())[:10]
+	day = str(day or now_day)[:10]
+	or_filters: list[list[Any]] = [
+		["Work Order", "planned_start_date", "between", [f"{day} 00:00:00", f"{day} 23:59:59"]]
+	]
+	if day == now_day:
+		or_filters.append(["Work Order", "creation", ">=", day])
 	rows = frappe.get_all(
 		"Work Order",
-		filters={"production_item": ["in", codes], "docstatus": ["<", 2], "creation": [">=", today()]},
-		fields=["production_item", "qty", "creation"],
+		filters={"production_item": ["in", codes], "docstatus": ["<", 2]},
+		or_filters=or_filters,
+		fields=["production_item", "qty", "planned_start_date", "creation"],
 		order_by="creation asc",
 	)
 	out: dict[str, dict[str, Any]] = {}
 	for r in rows:
 		got = out.setdefault(r["production_item"], {"qty": 0.0, "at": None})
 		got["qty"] = round(got["qty"] + float(r.get("qty") or 0), 3)
-		created = r.get("creation")
-		got["at"] = created.strftime("%H:%M") if hasattr(created, "strftime") else (str(created)[11:16] or None)
+		planned = r.get("planned_start_date")
+		stamp = planned if str(planned or "")[:10] == day else r.get("creation")
+		got["at"] = stamp.strftime("%H:%M") if hasattr(stamp, "strftime") else (str(stamp)[11:16] or None)
 	return out
 
 
@@ -5443,6 +5627,7 @@ def interpret(
 			"draft": stored if isinstance(stored, dict) else None,
 			"ask_back": view.get("ask_back"),
 		}
+		ctx["prior_draft"] = revision["draft"]  # a follow-up that never mentions the time keeps the draft's own
 	try:
 		result = call_claude(
 			api_key,
@@ -5866,7 +6051,14 @@ def _production_qty(n: int, ln: dict[str, Any]) -> float:
 		ln["bom_name"] = got["bom"]
 	if batches > 0 and got and abs(qty - round(batches * _num(ln.get("batch_qty")), 3)) < 0.0006:
 		if got.get("is_batch") and got.get("batch_stock_qty"):
-			qty = round(batches * float(got["batch_stock_qty"]), 3)
+			# a spoken per-batch ingredient amount scales the recipe: recomputed here from the BOM, never the card's
+			scale = 1.0
+			per_item, per_qty = _text(ln.get("per_batch_item")), _num(ln.get("per_batch_qty"))
+			if per_item and per_qty > 0:
+				found = units.batch_scale(code, per_item, per_qty)
+				if found and units.scale_applies(found["scale"]):
+					scale = found["scale"]
+			qty = round(batches * float(got["batch_stock_qty"]) * scale, 3)
 	if code and _text(ln.get("uom")):
 		info = units.item_units(code)
 		stock = info.get("stock_uom")
@@ -5896,6 +6088,14 @@ def _confirm_production(
 ) -> dict[str, Any]:
 	"""With the shortage fix on, one named lock covers the fix AND the jars made after it, so a second request
 	cannot make the same base in between (the lock is re-entrant for this request: ``apply_fix`` finds it held)."""
+	provisional = draft.get("_provisional_at")
+	if provisional and _datetime(draft.get("posting_datetime")) == _datetime(provisional):
+		# no finish time was said and nobody set one: a guessed 12:00 would book the stock at the wrong moment
+		_invalid(
+			_("No finish time was said for {0}: set the time production finished, then confirm").format(
+				_short_day(str(provisional)[:10])
+			)
+		)
 	fix = draft.get("shortage_fix")
 	if isinstance(fix, dict) and fix.get("enabled"):
 		with shortage.fix_lock():
@@ -7050,10 +7250,12 @@ def _confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 	data.pop("_produced", None)
 	data.pop("_done", None)
 	data.pop("_fixes", None)
+	data.pop("_provisional_at", None)
 	if doc.kind == "production":
 		earlier_fixes = _loads(getattr(doc, "final_json", None)).get("_fixes")
 		if earlier_fixes:
 			data["_fixes"] = earlier_fixes
+		_restore_server_facts(data, _loads_any(getattr(doc, "draft_json", None)))
 
 	# A target that commits inside its own call (``COMMITTING_KINDS``: production per line,
 	# the order note after its insert) cannot be rolled back. Mark the request Posting
@@ -7196,6 +7398,29 @@ def _confirm(user: str, request: str, draft: Any) -> dict[str, Any]:
 		"message": done["message"],
 		"result": done["result"],
 	}
+
+
+def _restore_server_facts(data: dict[str, Any], stored: Any) -> None:
+	"""What the SERVER's draft knows that the client's copy could drop: a provisional time and per-batch scaling.
+
+	``_provisional_at`` is the guessed posting moment the stored draft carries (the client's ``time_guessed`` flag is
+	never read). A line the client sends without its per-batch ingredient fields gets them back from the stored line
+	of the same item, so a card that lost them cannot silently un-scale the recipe.
+	"""
+	if not isinstance(stored, dict):
+		return
+	if stored.get("time_guessed") and stored.get("posting_datetime"):
+		data["_provisional_at"] = stored["posting_datetime"]
+	kept = {
+		ln.get("item_code"): ln
+		for ln in stored.get("lines") or []
+		if isinstance(ln, dict) and ln.get("item_code") and ln.get("per_batch_item") and _num(ln.get("per_batch_qty")) > 0
+	}
+	for ln in data.get("lines") or []:
+		if not isinstance(ln, dict) or ln.get("per_batch_item") or ln.get("item_code") not in kept:
+			continue
+		ln["per_batch_item"] = kept[ln["item_code"]]["per_batch_item"]
+		ln["per_batch_qty"] = kept[ln["item_code"]]["per_batch_qty"]
 
 
 def _failed_shortage_fix(data: dict[str, Any], produced: list[dict[str, Any]]) -> dict[str, Any] | None:

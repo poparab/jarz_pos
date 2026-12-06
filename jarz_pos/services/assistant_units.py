@@ -390,6 +390,64 @@ def bom_batch(item_code: str) -> dict[str, Any] | None:
 	return out
 
 
+#: a spoken per-batch ingredient amount within this share of the recipe's is the recipe (no scaling)
+SCALE_TOLERANCE = 0.02
+
+
+def bom_ingredient_qty(bom: str | None, ingredient: str | None) -> float | None:
+	"""What one BOM batch uses of ``ingredient`` in the ingredient's stock unit (summed over its rows), else ``None``."""
+	if not bom or not ingredient:
+		return None
+	try:
+		rows = frappe.get_all(
+			"BOM Item",
+			filters={"parent": bom, "item_code": ingredient},
+			fields=["stock_qty", "qty", "conversion_factor"],
+		)
+	except Exception:
+		return None
+	total = 0.0
+	for r in rows or []:
+		stock = _flt(r.get("stock_qty"))
+		if not stock:
+			stock = (_flt(r.get("qty")) or 0.0) * (_flt(r.get("conversion_factor")) or 1.0)
+		total += stock or 0.0
+	return round(total, 6) if total > 0 else None
+
+
+def batch_scale(item_code: str | None, ingredient: str | None, said: Any) -> dict[str, Any] | None:
+	"""How much bigger (or smaller) than the recipe a spoken batch is, read from ONE ingredient's amount per batch.
+
+	"Every batch with 45 eggs" when the recipe's batch has 30 eggs is a batch 1.5 times the recipe. Returns
+	``{"scale", "bom", "bom_qty" (the ingredient per recipe batch), "said", "batch_stock_qty"}``; ``None`` when
+	the item has no usable batch recipe, the ingredient is not in it, or nothing positive was said. Server-side
+	and pure given the BOM: the confirm recomputes it, the card's numbers are never trusted.
+	"""
+	amount = _flt(said)
+	if not item_code or not ingredient or not amount or amount <= 0:
+		return None
+	got = bom_batch(item_code)
+	if not got or not got.get("bom") or not got.get("is_batch") or not got.get("batch_stock_qty"):
+		return None
+	in_bom = bom_ingredient_qty(got["bom"], ingredient)
+	if not in_bom:
+		return None
+	return {
+		"scale": amount / in_bom,
+		"bom": got["bom"],
+		"bom_qty": in_bom,
+		"said": amount,
+		"batch_stock_qty": float(got["batch_stock_qty"]),
+		"stock_uom": got.get("stock_uom"),
+	}
+
+
+def scale_applies(scale: Any) -> bool:
+	"""A real scale (more than ``SCALE_TOLERANCE`` away from the recipe), not noise in a spoken round number."""
+	value = _flt(scale)
+	return bool(value) and value > 0 and abs(value - 1) > SCALE_TOLERANCE
+
+
 # ── spoken amounts ──────────────────────────────────────────────────────
 
 _NUM = {
