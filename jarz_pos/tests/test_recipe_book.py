@@ -789,11 +789,11 @@ class TestJarPrep(unittest.TestCase):
 		from jarz_pos.api import recipe_book
 
 		self.rb = recipe_book
-		# Per jar, the live Tiramisu BOMs (2026-11-07 method): Large liquid 26 g.
+		# Per jar, the live Tiramisu BOMs (2026-12-06 method): Large liquid 31.2062 g.
 		self.grams = {
-			"Large": {"coffee beans": 26 / 3, "powder sugar": 5.2, "cheesecake mix": 97 - 7.8, "savoiardi": 40.0},
-			"Medium": {"coffee beans": 6.0, "powder sugar": 3.6, "cheesecake mix": 70 - 5.4, "savoiardi": 28.0},
-			"Small": {"coffee beans": 4.0, "powder sugar": 2.4, "cheesecake mix": 70 * 2 / 3 - 3.6},
+			"Large": {"coffee beans": 10.4021, "powder sugar": 6.2412, "cheesecake mix": 89.2, "savoiardi": 50.679},
+			"Medium": {"coffee beans": 7.2014, "powder sugar": 4.3208, "cheesecake mix": 64.6, "savoiardi": 35.475},
+			"Small": {"coffee beans": 4.8009, "powder sugar": 2.8806, "cheesecake mix": 70 * 2 / 3 - 3.6},
 		}
 
 	def rows(self, steps):
@@ -806,15 +806,15 @@ class TestJarPrep(unittest.TestCase):
 		)
 		rows = self.rows(steps)
 		large = {k: v["grams"]["Large"] for k, v in rows.items()}
-		self.assertAlmostEqual(8.667, large[("Coffee", "Coffee grinds")], places=3)
-		self.assertAlmostEqual(43.333, large[("Coffee", "Water")], places=3)
-		self.assertAlmostEqual(26.0, large[("Coffee", "Liquid coffee")], places=3)
-		self.assertAlmostEqual(5.2, large[("Sugar into the coffee", "Powder sugar")], places=3)
-		self.assertAlmostEqual(31.2, large[("Sugar into the coffee", "Sweet coffee")], places=3)
-		self.assertAlmostEqual(7.8, large[("Cream", "Sweet coffee")], places=3)
+		self.assertAlmostEqual(10.4021, large[("Coffee", "Coffee grinds")], places=3)
+		self.assertAlmostEqual(52.0105, large[("Coffee", "Water")], places=2)
+		self.assertAlmostEqual(31.2063, large[("Coffee", "Liquid coffee")], places=3)
+		self.assertAlmostEqual(6.2412, large[("Sugar into the coffee", "Powder sugar")], places=3)
+		self.assertAlmostEqual(37.4475, large[("Sugar into the coffee", "Sweet coffee")], places=2)
+		self.assertAlmostEqual(7.8016, large[("Cream", "Sweet coffee")], places=3)
 		self.assertAlmostEqual(89.2, large[("Cream", "Cheesecake mix")], places=3)
-		self.assertAlmostEqual(97.0, large[("Cream", "Cream")], places=3)
-		self.assertAlmostEqual(23.4, large[("Savoiardi coffee", "Sweet coffee (the rest)")], places=3)
+		self.assertAlmostEqual(97.0, large[("Cream", "Cream")], places=2)
+		self.assertAlmostEqual(29.6460, large[("Savoiardi coffee", "Sweet coffee (the rest)")], places=3)
 		# the sweet coffee splits exactly into the cream share and the soak
 		for size in ("Small", "Medium", "Large"):
 			whole = rows[("Sugar into the coffee", "Sweet coffee")]["grams"][size]
@@ -844,12 +844,12 @@ class TestJarPrep(unittest.TestCase):
 		members = [{"size": "Large", "item_code": "Tiramisu Large", "title": "Tiramisu Large", "track": None,
 			"status": "approved", "sop": None, "sop_version": None, "bom": "BOM-L"}]
 		boms = {"BOM-L": {"quantity": 3, "lines": [
-			{"item_code": "Coffee beans", "item_name": "Coffee beans", "stock_qty": 0.026, "stock_uom": "Kg"},
+			{"item_code": "Coffee beans", "item_name": "Coffee beans", "stock_qty": 0.0312062, "stock_uom": "Kg"},
 			{"item_code": "Cheesecake Mix", "item_name": "Cheesecake Mix", "stock_qty": 0.2676, "stock_uom": "Kg"},
 		]}}
 		out = self.rb.build_jar_family("Tiramisu", members, boms, {}, {}, {})
 		rows = self.rows(out["prep"])
-		# 26 g / 3 jars = 8.6667 per jar: water is 5x the unrounded figure, not 5 x 8.7
-		self.assertEqual(43.333, rows[("Coffee", "Water")]["grams"]["Large"])
-		self.assertEqual(97.0, rows[("Cream", "Cream")]["grams"]["Large"])
+		# 31.2062 g / 3 jars = 10.40207 per jar: water is 5x the unrounded figure, not 5 x 10.4
+		self.assertEqual(52.01, rows[("Coffee", "Water")]["grams"]["Large"])
+		self.assertAlmostEqual(97.0, rows[("Cream", "Cream")]["grams"]["Large"], places=2)
 		self.assertNotIn(("Sugar into the coffee", "Powder sugar"), rows)

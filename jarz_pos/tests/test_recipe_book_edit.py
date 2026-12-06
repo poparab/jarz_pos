@@ -109,9 +109,9 @@ def raw_step(title, instruction, **extra):
 
 KG = "Kg"
 TIRAMISU_SMALL = {
-	"Savoiardi": 0.0187,
-	"Coffee beans": 0.004,
-	"powder sugar": 0.0024,
+	"Savoiardi": 0.02365,
+	"Coffee beans": 0.0048,
+	"powder sugar": 0.0029,
 	"coco powder": 0.0013,
 	"Cheesecake Mix": 0.0431,
 }
@@ -158,12 +158,12 @@ class TestPlaceholderRoundTrip(unittest.TestCase):
 		self.assertIn(f"[Coffee beans {edit.TIMES}5]", brew)
 		self.assertNotIn("{{", brew)
 		fill = next(s for s in form if s["title"] == "Fill each jar")["text"]
-		self.assertIn("[Savoiardi each]", fill)
-		self.assertIn(f"[Coffee beans {edit.TIMES}2.7 each]", fill)
+		self.assertIn(f"[Savoiardi {edit.TIMES}0.5 each]", fill)
+		self.assertIn(f"[Coffee beans {edit.TIMES}1.425 each]", fill)
 		self.assertIn("[Cheesecake Mix + Coffee beans each]", fill)
 		self.assertEqual("{{item:Coffee beans|grams|x5}}", token_map[f"[Coffee beans {edit.TIMES}5]"])
 		self.assertEqual(
-			"{{item:Cheesecake Mix+Coffee beans*0.9|grams|each}}",
+			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}}",
 			token_map["[Cheesecake Mix + Coffee beans each]"],
 		)
 
@@ -1197,15 +1197,15 @@ class TestSeedJarLayers(unittest.TestCase):
 			self.text_of(seed.TIRAMISU_STEPS),
 			evaluator(
 				{
-					"Savoiardi|grams|each": 18.7,
-					"Coffee beans|grams|x2.7|each": 10.8,
-					"Cheesecake Mix+Coffee beans*0.9|grams|each": 46.74,
+					"Savoiardi|grams|x0.5|each": 11.8,
+					"Coffee beans|grams|x1.425|each": 6.8,
+					"Cheesecake Mix+Coffee beans*0.75|grams|each": 46.74,
 					"coco powder|grams|each": 1.3,
 				}
 			),
 		)
 		self.assertEqual(
-			[("Savoiardi", 18.7), ("Coffee soak", 10.8), ("Cream", 46.7), ("Cocoa", 1.3)],
+			[("Savoiardi", 11.8), ("Coffee soak", 6.8), ("Cream", 46.7), ("Cocoa", 1.3)],
 			[(r["layer"], r["grams"]) for r in rows],
 		)
 		self.assertEqual([], notes)

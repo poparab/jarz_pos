@@ -880,17 +880,19 @@ MOLTEN_SOPS: list[dict[str, Any]] = [
 	build_molten_sop(item_code) for item_code in ("Molten Large", "Molten Medium", "Molten Small")
 ]
 
-# The Tiramisu jars, per the owner's method of 2026-11-07 (superseding the
-# 2026-10-08 one: brew 1:3, sugar = liquid x 0.3, syrup into the cream = the
-# sugar weight).
+# The Tiramisu jars, per the owner's method of 2026-12-06 (two savoiardi layers;
+# supersedes 2026-11-07, which superseded 2026-10-08: brew 1:3, sugar = liquid
+# x 0.3, syrup into the cream = the sugar weight).
 #
 #   brew       grinds : water = 1 : 5 by weight, giving liquid = 3 x grinds
 #              (1 kg grinds + 5 kg water -> 3 kg liquid coffee)
-#   liquid     Large 26 g, Medium 18 g per jar; Small = 2/3 of Medium (12 g)
+#   liquid     Large 31.2062 g, Medium 21.6041 g per jar; Small = 2/3 of Medium
 #   sugar      = 20 % of the liquid (0.6 x grinds), dissolved once brewed
-#   cream      = cheesecake mix + 30 % of the liquid as sweet coffee (0.9 x grinds)
+#   cream      = cheesecake mix + 25 % of the liquid as sweet coffee (0.75 x grinds;
+#                unchanged in grams by the 2026-12-06 change)
 #   savoiardi  = the rest of the sweet coffee (liquid + sugar - cream share,
-#                i.e. 90 % of the liquid = 2.7 x grinds)
+#                i.e. 95 % of the liquid = 2.85 x grinds), soaked into TWO
+#                layers, each half the savoiardi + half the soak (Medium 28 g)
 #
 # The cream weight per jar stays 97 / 70 / 46.7 g, so the mix line drops by
 # the coffee folded into it.  Water is not a BOM line (tap water, not stocked);
@@ -905,29 +907,29 @@ MOLTEN_SOPS: list[dict[str, Any]] = [
 #
 # Per-jar spec in grams, kept for the notes and checked by the tests against
 # what the ``|each`` tokens render.  ``version`` is bumped per method change
-# (L 2->3, M 3->4, S 2->3) so the earlier SOPs stay on file.
+# (L 4->5, M 5->6, S 4->5) so the earlier SOPs stay on file.
 _SMALL = 2 / 3
 TIRAMISU_JAR_PORTIONS: dict[str, dict[str, Any]] = {
 	"Tiramisu Large": {
-		"version": 3,
-		"liquid": 26,
+		"version": 5,
+		"liquid": 31.2062,
 		"cream": 97,
-		"savoiardi": 40,
+		"savoiardi": 50.679,
 		"cocoa": 3,
 	},
 	"Tiramisu Medium": {
-		"version": 4,
-		"liquid": 18,
+		"version": 6,
+		"liquid": 21.6041,
 		"cream": 70,
-		"savoiardi": 28,
+		"savoiardi": 35.475,
 		"cocoa": 2,
 	},
 	# Small is exactly 2/3 of the Medium.
 	"Tiramisu Small": {
-		"version": 3,
-		"liquid": 18 * _SMALL,
+		"version": 4,
+		"liquid": 21.6041 * _SMALL,
 		"cream": 70 * _SMALL,
-		"savoiardi": 28 * _SMALL,
+		"savoiardi": 35.475 * _SMALL,
 		"cocoa": 2 * _SMALL,
 	},
 }
@@ -936,7 +938,7 @@ TIRAMISU_JAR_PORTIONS: dict[str, dict[str, Any]] = {
 TIRAMISU_WATER_PER_GRIND = 5
 TIRAMISU_LIQUID_PER_GRIND = 3
 TIRAMISU_SUGAR_SHARE = 0.2  # of the liquid
-TIRAMISU_CREAM_COFFEE_SHARE = 0.3  # of the liquid
+TIRAMISU_CREAM_COFFEE_SHARE = 0.25  # of the liquid (0.75 x grinds)
 
 
 def tiramisu_jar_spec(portions: dict[str, Any]) -> dict[str, float]:
@@ -963,12 +965,12 @@ _WATER = "{{item:Coffee beans|grams|x5}}"
 _LIQUID = "{{item:Coffee beans|grams|x3}}"
 _SUGAR = "{{item:powder sugar|grams}}"
 _MIX = "{{item:Cheesecake Mix|grams}}"
-# 30 % of the liquid = 0.9 x the grinds; the rest of the sweet coffee
-# (liquid 3 + sugar 0.6 - 0.9) = 2.7 x the grinds.
-_CREAM_COFFEE = "{{item:Coffee beans|grams|x0.9}}"
-_SAVOIARDI_COFFEE = "{{item:Coffee beans|grams|x2.7}}"
+# 25 % of the liquid = 0.75 x the grinds; the rest of the sweet coffee
+# (liquid 3 + sugar 0.6 - 0.75) = 2.85 x the grinds.
+_CREAM_COFFEE = "{{item:Coffee beans|grams|x0.75}}"
+_SAVOIARDI_COFFEE = "{{item:Coffee beans|grams|x2.85}}"
 # The cream is the mix plus the sweet coffee folded into it.
-_CREAM = "{{item:Cheesecake Mix+Coffee beans*0.9|grams}}"
+_CREAM = "{{item:Cheesecake Mix+Coffee beans*0.75|grams}}"
 
 TIRAMISU_STEPS: list[dict[str, Any]] = [
 	{
@@ -1002,10 +1004,10 @@ TIRAMISU_STEPS: list[dict[str, Any]] = [
 	{
 		"title": "Make the cream in one bowl",
 		"instruction": (
-			f"Mix {_CREAM_COFFEE} of the sweet coffee (30% of the liquid) into "
+			f"Mix {_CREAM_COFFEE} of the sweet coffee (25% of the liquid) into "
 			f"{_MIX} of cheesecake mix = {_CREAM} of cream. The rest of the "
 			f"sweet coffee ({_SAVOIARDI_COFFEE}) is for the savoiardi.\n"
-			f"اخلط {_CREAM_COFFEE} من القهوة المحلاة (30% من القهوة السايلة) "
+			f"اخلط {_CREAM_COFFEE} من القهوة المحلاة (25% من القهوة السايلة) "
 			f"مع {_MIX} خليط تشيز كيك = {_CREAM} كريمة. باقي القهوة المحلاة "
 			f"({_SAVOIARDI_COFFEE}) للسافوياردي."
 		),
@@ -1016,13 +1018,13 @@ TIRAMISU_STEPS: list[dict[str, Any]] = [
 	{
 		"title": "Fill each jar",
 		"instruction": (
-			"{{item:Savoiardi|grams|each}} savoiardi + "
-			"{{item:Coffee beans|grams|x2.7|each}} coffee, then "
-			"{{item:Cheesecake Mix+Coffee beans*0.9|grams|each}} cream, then "
+			"Two layers, each {{item:Savoiardi|grams|x0.5|each}} savoiardi + "
+			"{{item:Coffee beans|grams|x1.425|each}} coffee, then "
+			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}} cream, then "
 			"{{item:coco powder|grams|each}} cocoa on top.\n"
-			"{{item:Savoiardi|grams|each}} سافوياردي + "
-			"{{item:Coffee beans|grams|x2.7|each}} قهوة، بعدين "
-			"{{item:Cheesecake Mix+Coffee beans*0.9|grams|each}} كريمة، بعدين "
+			"طبقتين، كل طبقة {{item:Savoiardi|grams|x0.5|each}} سافوياردي + "
+			"{{item:Coffee beans|grams|x1.425|each}} قهوة، بعدين "
+			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}} كريمة، بعدين "
 			"{{item:coco powder|grams|each}} كاكاو على الوش."
 		),
 		"duration_mins": 1,
@@ -1058,15 +1060,16 @@ def build_tiramisu_sop(item_code: str, portions: dict[str, Any]) -> dict[str, An
 		"prep_time_mins": 30,
 		"equipment": "Coffee brewer, scales, mixing bowl, jars",
 		"notes": (
-			"Method per the owner, 2026-11-07, superseding 2026-10-08 (brew 1:3, "
-			"sugar = liquid x 0.3, syrup into the cream = the sugar weight).\n"
+			"Method per the owner, 2026-12-06 (two savoiardi layers, each Medium "
+			"28 g of savoiardi + soak), superseding 2026-11-07 and 2026-10-08.\n"
 			"Brew coffee grinds with water at 1:5 by weight; it gives liquid "
 			"coffee at 3 x the grinds (1 kg grinds + 5 kg water -> 3 kg liquid). "
 			"Extraction varies, so the kitchen weighs the liquid: the liquid "
 			"weight is what the recipe needs. Powder sugar = 20% of the liquid, "
-			"dissolved once the coffee is done. 30% of the liquid weight, as sweet "
-			"coffee, goes into the cheesecake mix to make the tiramisu cream; the "
-			"rest of the sweet coffee goes onto the savoiardi.\n"
+			"dissolved once the coffee is done. 25% of the liquid weight, as sweet "
+			"coffee (unchanged in grams), goes into the cheesecake mix to make the "
+			"tiramisu cream; the rest of the sweet coffee soaks the savoiardi, in "
+			"two layers.\n"
 			"All sizes are made together, so every Tiramisu SOP has the same "
 			"steps and the app shows them as one sheet.\n"
 			f"Per jar: grinds {spec['grinds']}, water {spec['water']}, liquid "

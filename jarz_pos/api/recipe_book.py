@@ -471,8 +471,9 @@ def packaging_role(name: str) -> str:
 # figure follows the BOM.  ``result`` rows are the "=" line of a step.
 # Tiramisu, per the 2026-11-07 method (see seed_recipe_sops.TIRAMISU_STEPS):
 # brew grinds:water 1:5 -> liquid 3x grinds; sugar = the BOM line (20 % of the
-# liquid); 30 % of the liquid (0.9x grinds) as sweet coffee into the mix.  The
-# fill (savoiardi, coffee soak, cream, cocoa) is the Layers table.
+# liquid); 25 % of the liquid (0.75x grinds) as sweet coffee into the mix (owner,
+# 2026-12-06: two savoiardi layers, so the soak grew while the cream coffee did
+# not).  The fill (savoiardi, coffee soak, cream, cocoa) is the Layers table.
 JAR_PREP: dict[str, list[dict[str, Any]]] = {
 	"tiramisu": [
 		{
@@ -501,12 +502,12 @@ JAR_PREP: dict[str, list[dict[str, Any]]] = {
 			"title": "Cream",
 			"title_ar": "الكريمة",
 			"rows": [
-				{"label": "Sweet coffee", "label_ar": "قهوة محلاة", "parts": {"coffee beans": 0.9}},
+				{"label": "Sweet coffee", "label_ar": "قهوة محلاة", "parts": {"coffee beans": 0.75}},
 				{"label": "Cheesecake mix", "label_ar": "خليط تشيز كيك", "parts": {"cheesecake mix": 1}},
 				{
 					"label": "Cream",
 					"label_ar": "كريمة",
-					"parts": {"cheesecake mix": 1, "coffee beans": 0.9},
+					"parts": {"cheesecake mix": 1, "coffee beans": 0.75},
 					"result": True,
 				},
 			],
@@ -515,7 +516,7 @@ JAR_PREP: dict[str, list[dict[str, Any]]] = {
 			"title": "Savoiardi coffee",
 			"title_ar": "قهوة السافوياردي",
 			"rows": [
-				{"label": "Sweet coffee (the rest)", "label_ar": "قهوة محلاة (الباقي)", "parts": {"coffee beans": 2.7}},
+				{"label": "Sweet coffee (the rest)", "label_ar": "قهوة محلاة (الباقي)", "parts": {"coffee beans": 2.85}},
 			],
 		},
 	],
