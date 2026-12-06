@@ -921,7 +921,11 @@ def _user_names(users: Iterable[str]) -> dict[str, str]:
 	return names
 
 
-DUPLICATE_LOOKBACK_DAYS = 3
+# How far back a posted move still counts as "maybe the same goods". It was 3 days
+# until 2026-12-06: a branch the factory restocks daily then warned on nearly every
+# confirm (HND-2026-00040 listed the 3 and 5 Dec deliveries), which teaches staff to
+# tap "confirm anyway" without reading.
+DUPLICATE_LOOKBACK_HOURS = 12
 _DUPLICATE_MAX = 10
 
 
@@ -936,15 +940,16 @@ def find_possible_duplicates(
 	"""Documents that may already cover a ``source -> target`` move of any of ``item_codes``.
 
 	Pending Jarz Stock Handovers on the route (or a pending send out of ``source``
-	not yet matched to a destination), and Material Transfer Stock Entries posted
-	``source -> target`` since ``since`` (default: now minus ``DUPLICATE_LOOKBACK_DAYS``),
-	including those a confirmed handover posted through transit. Each entry lists
-	only the overlapping items. Newest first, at most 10. Read-only.
+	not yet matched to a destination), whatever their age, and Material Transfer
+	Stock Entries posted ``source -> target`` since ``since`` (default: now minus
+	``DUPLICATE_LOOKBACK_HOURS``), including those a confirmed handover posted
+	through transit. Each entry lists only the overlapping items. Newest first,
+	at most 10. Read-only.
 	"""
 	wanted = {str(c) for c in item_codes if c}
 	if not source or not target or not wanted:
 		return []
-	since = get_datetime(since) if since else _now() - timedelta(days=DUPLICATE_LOOKBACK_DAYS)
+	since = get_datetime(since) if since else _now() - timedelta(hours=DUPLICATE_LOOKBACK_HOURS)
 	skip_se = {n for n in exclude_entries if n}
 	skip_h = {n for n in exclude_handovers if n}
 	found: list[dict[str, Any]] = []
@@ -3179,12 +3184,12 @@ def respond(
 	_refuse_other_side(doc, actor, awaiting_side, _("answer"))
 
 	if action == "confirm" and cint(check_duplicates):
-		since = get_datetime(doc.declared_at or doc.creation) - timedelta(days=DUPLICATE_LOOKBACK_DAYS)
+		sent_at = get_datetime(doc.declared_at or doc.creation)
 		dups = find_possible_duplicates(
 			doc.from_warehouse,
 			doc.to_warehouse,
 			[row.item_code for row in doc.items],
-			since=since,
+			since=sent_at - timedelta(hours=DUPLICATE_LOOKBACK_HOURS),
 			exclude_entries=[n for n in (doc.get("stock_entry"), doc.get("transit_entry")) if n],
 			exclude_handovers=[doc.name],
 		)

@@ -123,6 +123,12 @@ class TestRespondCheck(unittest.TestCase):
 		self.assertTrue(svc.respond("HND-1", "confirm")["ok"])
 		self.finder.assert_not_called()
 
+	def test_window_is_12h_before_the_handover_was_sent(self):
+		# 2026-12-06: a 3-day window flagged HND-2026-00040 against the 3 and 5 Dec
+		# deliveries to the same branch; daily restocks must not warn.
+		svc.respond("HND-1", "confirm", check_duplicates=1)
+		self.assertEqual(self.finder.call_args.kwargs["since"], datetime(2026, 12, 3, 22, 0))
+
 
 class TestFinder(unittest.TestCase):
 	def test_merges_pending_and_posted_newest_first(self):
@@ -149,6 +155,20 @@ class TestFinder(unittest.TestCase):
 		self.assertEqual(out[0]["by_name"], "Manager")
 		self.assertEqual(out[1]["state"], "pending")
 		self.assertEqual([i["item_code"] for i in out[1]["items"]], ["JAR-M"])
+
+	def test_default_window_is_last_12_hours(self):
+		db = MagicMock()
+		db.sql.side_effect = [[], [], []]
+		with (
+			patch.object(svc.frappe, "db", db),
+			patch.object(svc, "_doctype_ready", return_value=True),
+			patch.object(svc, "_has_intended_column", return_value=True),
+			patch.object(svc, "_load_items", return_value={}),
+			patch.object(svc, "_now", return_value=datetime(2026, 12, 6, 15, 0)),
+		):
+			self.assertEqual(svc.find_possible_duplicates("S", "T", ["JAR-M"]), [])
+		posted_query_params = db.sql.call_args_list[1].args[1]
+		self.assertEqual(posted_query_params["since"], datetime(2026, 12, 6, 3, 0))
 
 
 if __name__ == "__main__":
