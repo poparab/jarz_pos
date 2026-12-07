@@ -1642,6 +1642,11 @@ class TestLeadPhotos(unittest.TestCase):
 		self.assertEqual(len(media), 2)
 		self.assertEqual(media[0]["params"]["maxWidthPx"], 800)
 		self.assertEqual(media[0]["params"]["skipHttpRedirect"], "true")
+		# The key rides in a header on every call, never in a URL (Sentry
+		# breadcrumbs record outgoing URLs with their query strings).
+		for call in google.calls:
+			self.assertNotIn("key", call["params"] or {})
+			self.assertEqual(call["headers"].get("X-Goog-Api-Key"), _TEST_KEY)
 		for call in google.calls:
 			self.assertTrue(0 < call["timeout"] <= 15)
 		# The key never travels back to the client.

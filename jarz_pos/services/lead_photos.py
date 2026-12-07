@@ -225,10 +225,13 @@ def _fetch_place_photos(place_id: str, api_key: str) -> list[dict[str, Any]]:
 
 def _fetch_photo_uri(photo_name: str, api_key: str) -> str:
 	"""A short-lived, key-free URI for one photo. Raises on failure."""
+	# The key goes in a header, never the query string: Sentry's HTTP breadcrumbs
+	# record outgoing URLs (query included), which would carry a ?key= along.
 	data = _get_json(
 		f"{PLACES_BASE_URL}/{quote(photo_name.strip(), safe='/')}/media",
 		api_key=api_key,
-		params={"maxWidthPx": MAX_WIDTH_PX, "skipHttpRedirect": "true", "key": api_key},
+		headers={"X-Goog-Api-Key": api_key},
+		params={"maxWidthPx": MAX_WIDTH_PX, "skipHttpRedirect": "true"},
 	)
 	uri = str(data.get("photoUri") or "").strip()
 	if not uri.startswith("https://"):
