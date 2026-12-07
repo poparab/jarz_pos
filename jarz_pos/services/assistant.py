@@ -5969,6 +5969,12 @@ def _fill_bill_terms(data: dict[str, Any], doc: Any) -> None:
 			data[key] = stored[key]
 
 
+def _items_with_own_vat(item_codes: list[str]) -> set[str]:
+	"""Items whose own master names a VAT template; the site-wide default is NOT counted."""
+	own = _target("purchase", "_item_tax_templates_bulk")(list(dict.fromkeys(item_codes)), include_default=False)
+	return {code for code, template in (own or {}).items() if template}
+
+
 def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if not draft.get("supplier"):
 		_invalid(_("Choose the supplier"))
@@ -5979,7 +5985,12 @@ def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 	if draft.get("is_paid") and option in OWNER_LOAN_OPTIONS:
 		owner_loans_svc.require_recorder()
 	lines = _need_lines(draft, "qty")
-	untaxed = draft.get("vat") == "none"
+	vat = draft.get("vat")
+	untaxed = vat == "none"
+	# VAT not mentioned: an item whose own master carries a tax template keeps it, every other line goes
+	# untaxed. Leaving the key out would fall through to the site-wide default (14%) and the total check
+	# would then refuse a bill nobody said was taxed (EGS jars, 2026-12-07: 7182 became 8187).
+	own_vat = _items_with_own_vat([ln["item_code"] for ln in lines]) if vat not in ("none", "yes") else set()
 	items = []
 	for n, ln in enumerate(lines, 1):
 		qty, uom, scale = _endpoint_unit(n, ln, _num(ln.get("qty")))
@@ -5990,8 +6001,8 @@ def _confirm_purchase(request: str, draft: dict[str, Any]) -> dict[str, Any]:
 			"uom": uom or None,
 			"rate": (round(rate / scale, 4) if rate else 0) or None,
 		}
-		if untaxed:
-			row["item_tax_template"] = ""  # the bill charges no VAT: an empty template beats the site default
+		if untaxed or (vat not in ("none", "yes") and ln["item_code"] not in own_vat):
+			row["item_tax_template"] = ""  # no VAT on the bill (or none said): an empty template beats the site default
 		items.append(row)
 	res = _target("purchase", "create_purchase_invoice")(
 		supplier=draft["supplier"],

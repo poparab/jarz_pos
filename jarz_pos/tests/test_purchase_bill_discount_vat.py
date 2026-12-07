@@ -5,8 +5,9 @@ the discount had no field to travel in, the site-default 14% VAT was added to ev
 mismatch with the bill total was only a warning. Three things close that, pinned here:
 
 * the draft carries ``discount_on_document`` and ``vat``; confirm sends ``item_tax_template: ""`` on every
-  line when ``vat`` is "none" (and leaves the key out otherwise), plus ``discount_amount`` and
-  ``expected_total``;
+  line when ``vat`` is "none", leaves the key out when "yes", and when VAT is not mentioned sends ``""``
+  on every line whose item has no VAT template of its own (never the site default), plus
+  ``discount_amount`` and ``expected_total``;
 * ``create_purchase_invoice`` takes an optional ``discount_amount`` (on Net Total, before tax) and an
   optional ``expected_total`` that refuses a computed total that cannot be reproduced, before submit;
 * a refusal does not burn the idempotency key.
@@ -248,7 +249,7 @@ class TestAssistantDraft(unittest.TestCase):
 
 
 class TestConfirmPurchase(unittest.TestCase):
-	def confirm(self, **over):
+	def confirm(self, own_vat=(), **over):
 		draft = {
 			"supplier": "SUP-1",
 			"posting_date": ta.TODAY,
@@ -259,7 +260,9 @@ class TestConfirmPurchase(unittest.TestCase):
 		}
 		draft.update(over)
 		fn = mock.Mock(return_value={"success": True, "purchase_invoice": "PINV-1"})
-		with mock.patch.object(a, "_target", return_value=fn):
+		with mock.patch.object(a, "_target", return_value=fn), mock.patch.object(
+			a, "_items_with_own_vat", return_value=set(own_vat)
+		):
 			a._confirm_purchase("AST-1", draft)
 		return fn.call_args.kwargs
 
@@ -273,11 +276,34 @@ class TestConfirmPurchase(unittest.TestCase):
 		)
 		self.assertEqual([r["item_tax_template"] for r in kw["items"]], ["", ""])
 
-	def test_vat_yes_or_unstated_leaves_the_key_out(self):
-		for vat in ("yes", "", None):
+	def test_vat_yes_leaves_the_key_out(self):
+		kw = self.confirm(vat="yes")
+		self.assertNotIn("item_tax_template", kw["items"][0])
+
+	def test_unstated_vat_is_untaxed_not_the_site_default(self):
+		# EGS jars 2026-12-07: 504 x 14.25 = 7182 said, nothing about tax; the 14% site default made it 8187
+		for vat in ("", None):
 			kw = self.confirm(vat=vat)
-			self.assertNotIn("item_tax_template", kw["items"][0], vat)
-		self.assertNotIn("item_tax_template", self.confirm()["items"][0])  # an old draft without the key
+			self.assertEqual(kw["items"][0]["item_tax_template"], "", vat)
+		self.assertEqual(self.confirm()["items"][0]["item_tax_template"], "")  # an old draft without the key
+
+	def test_unstated_vat_keeps_an_items_own_template(self):
+		kw = self.confirm(
+			vat="",
+			own_vat={"SUGAR"},
+			lines=[
+				{"item_code": "BOX", "qty": 3, "uom": "Box", "rate": 1610},
+				{"item_code": "SUGAR", "qty": 1, "uom": "Kg", "rate": 10},
+			],
+		)
+		self.assertEqual(kw["items"][0]["item_tax_template"], "")
+		self.assertNotIn("item_tax_template", kw["items"][1])  # inherits the item's own VAT downstream
+
+	def test_own_vat_lookup_skips_the_site_default(self):
+		bulk = mock.Mock(return_value={"BOX": None, "SUGAR": "VAT 14%"})
+		with mock.patch.object(a, "_target", return_value=bulk):
+			self.assertEqual(a._items_with_own_vat(["BOX", "SUGAR", "BOX"]), {"SUGAR"})
+		bulk.assert_called_once_with(["BOX", "SUGAR"], include_default=False)
 
 	def test_discount_and_expected_total_are_passed_through(self):
 		kw = self.confirm(vat="none")
