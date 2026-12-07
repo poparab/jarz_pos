@@ -107,6 +107,10 @@ _LEAD_FLAT_FIELDS = [
 	"custom_merged_into",
 	"custom_merged_on",
 	"custom_merged_by",
+	# The venue logo: ERPNext's own Lead "Attach Image" field.
+	"image",
+	# Google Place ID, the key get_lead_photos fetches live Maps photos with.
+	"custom_place_id",
 ]
 
 # Fields that only exist once the not-suitable migration has run. Code is
@@ -180,6 +184,11 @@ def _has_contacts_field():
 	return _has_field("Lead", "custom_contacts")
 
 
+def _has_place_id_field():
+	"""Whether the site has migrated Lead.custom_place_id. Guarded -> False."""
+	return _has_field("Lead", "custom_place_id")
+
+
 def _lead_query_fields():
 	"""``_LEAD_FLAT_FIELDS`` minus anything this site has not migrated yet."""
 	skip = set()
@@ -191,6 +200,10 @@ def _lead_query_fields():
 		skip.update(_TAKEAWAY_FIELDS)
 	if not _has_talabat_field():
 		skip.update(_TALABAT_FIELDS)
+	if not _has_place_id_field():
+		skip.add("custom_place_id")
+	if not _has_field("Lead", "image"):
+		skip.add("image")
 	if not skip:
 		return _LEAD_FLAT_FIELDS
 	return [f for f in _LEAD_FLAT_FIELDS if f not in skip]
@@ -377,6 +390,11 @@ def _map_lead_row(row):
 		"merged_into": row.get("custom_merged_into") or "",
 		"merged_on": _str_or_none(row.get("custom_merged_on")),
 		"merged_by": row.get("custom_merged_by") or "",
+		# Venue logo, a site-relative URL such as /files/x.png, or None.
+		"image": row.get("image") or None,
+		# Google Place ID (None until one is recorded). The key is deliberately
+		# NOT renamed: it is the input to get_lead_photos, nothing more.
+		"custom_place_id": row.get("custom_place_id") or None,
 	}
 
 
@@ -547,6 +565,10 @@ def get_leads(category=None, status=None, not_suitable=None, include_merged=0, t
 	so passing a falsy value is ignored rather than silently returning a bogus
 	"no takeaway" set. Clients normally filter this one themselves.
 
+	Each mapped row carries ``image`` (the Lead's logo, a site-relative URL such
+	as ``/files/x.png``, or null) and ``custom_place_id`` (Google Place ID or
+	null; the input to :func:`get_lead_photos`).
+
 	Returns: ``{"leads": [<mapped row>, ...], "count": <int>}``.
 	"""
 	_ensure_b2b_access()
@@ -705,7 +727,8 @@ def _attach_journey_summaries(leads):
 def get_lead(name):
 	"""Full detail for one Lead: catalog fields + branches + addresses + notes.
 
-	Returns all ``get_leads`` fields plus:
+	Returns all ``get_leads`` fields (including ``image`` and
+	``custom_place_id``) plus:
 	  - ``contacts``: list of mapped Jarz Lead Contact child rows (people).
 	  - ``branches``: list of mapped Jarz Lead Branch child rows.
 	  - ``primary_address`` / ``shipping_address``: linked ERPNext Address
@@ -813,6 +836,43 @@ def _fold_detail_journey_summary(result):
 		return
 	if summary:
 		result.update(summary)
+
+
+# ---------------------------------------------------------------------------
+# Live Google Maps photos
+# ---------------------------------------------------------------------------
+@frappe.whitelist()
+def get_lead_photos(lead: str, limit: int = 2):
+	"""Live Google Maps photos of a lead's venue, fetched on demand.
+
+	Uses the lead's ``custom_place_id`` and the server-side Places key in Jarz
+	POS Settings (never sent to the client). Photos and their URIs are cached
+	in Redis for 30 minutes and never written to the database; see
+	:mod:`jarz_pos.services.lead_photos`.
+
+	``limit`` is clamped to 1..4 (default 2).
+
+	Returns::
+
+	    {
+	        "photos": [{"url": str, "width": int | None, "height": int | None, "credit": str}],
+	        "reason": None | "no_place_id" | "no_api_key" | "google_error",
+	    }
+
+	``credit`` is the photo authors' names (Google requires showing it).
+	"""
+	_ensure_b2b_access()
+
+	lead = str(lead or "").strip()
+	if not lead or not frappe.db.exists("Lead", lead):
+		frappe.throw(f"Lead '{lead}' not found.")
+
+	from jarz_pos.services import lead_photos
+
+	place_id = None
+	if _has_place_id_field():
+		place_id = frappe.db.get_value("Lead", lead, "custom_place_id")
+	return lead_photos.photos_for_place(place_id, limit)
 
 
 def _linked_lead_address_names(name):

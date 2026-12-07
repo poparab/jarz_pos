@@ -102,6 +102,8 @@
   "visit_default_start_time",
   "visit_days",
   "visit_stale_days",
+  "lead_photos_section",
+  "google_places_api_key",
   "mobile_release_section",
   "mobile_minimum_android_build",
   "mobile_latest_android_build",
@@ -783,6 +785,19 @@
    "description": "A door not visited in this long is flagged as due. Feeds the auto-planner's priority and the leads filter."
   },
   {
+   "fieldname": "lead_photos_section",
+   "fieldtype": "Section Break",
+   "label": "B2B Lead Photos"
+  },
+  {
+   "description": "Google Cloud API key with the Places API (New) enabled. Used server-side only to show live Google Maps photos of a lead that has a Google Place ID. Never sent to the app. Empty means lead photos are off.",
+   "fieldname": "google_places_api_key",
+   "fieldtype": "Password",
+   "label": "Google Places API key",
+   "length": 255,
+   "no_copy": 1
+  },
+  {
    "fieldname": "mobile_release_section",
    "fieldtype": "Section Break",
    "label": "Mobile App Releases"
@@ -974,7 +989,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-05 18:00:00.000000",
+ "modified": "2026-12-08 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

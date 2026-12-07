@@ -24,13 +24,14 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 
 from jarz_pos.api import crm as crm_api
 from jarz_pos.api import leads as leads_api
 from jarz_pos.scripts import import_leads_catalog as importer
+from jarz_pos.services import lead_photos
 
 _COFFEE = "Coffee"
 _B2B_ROLE = "B2B Sales Rep"
@@ -386,6 +387,38 @@ class TestSaveAndGetLead(unittest.TestCase):
 		# Coarse filter excludes the other-category lead.
 		self.assertTrue(all(r["category"] == _COFFEE for r in res["leads"]))
 
+	# --- 4b) logo + Google Place ID reach both read endpoints -------------
+	def test_get_leads_and_get_lead_carry_image_and_place_id(self):
+		"""``image`` and ``custom_place_id`` are additive keys on every row.
+
+		Both keys are present (null) on a lead that has neither, so a client can
+		decode them unconditionally. The place id is only written when the site
+		has migrated the field (the CI logic gate runs before migrate).
+		"""
+		bare = leads_api.save_lead({"lead_name": "_TEST No Logo", "category": _COFFEE})["name"]
+		name = leads_api.save_lead({"lead_name": "_TEST With Logo", "category": _COFFEE})["name"]
+		frappe.db.set_value("Lead", name, "image", "/files/_test_lead_logo.png", update_modified=False)
+		has_place_id = _has_lead_field("custom_place_id")
+		if has_place_id:
+			frappe.db.set_value("Lead", name, "custom_place_id", "ChIJ_test_place", update_modified=False)
+
+		rows = {row["name"]: row for row in leads_api.get_leads(category=_COFFEE)["leads"]}
+		detail = leads_api.get_lead(name)
+
+		for payload in (rows[name], detail):
+			self.assertEqual(payload["image"], "/files/_test_lead_logo.png")
+			self.assertIn("custom_place_id", payload)
+			if has_place_id:
+				self.assertEqual(payload["custom_place_id"], "ChIJ_test_place")
+			else:
+				self.assertIsNone(payload["custom_place_id"])
+
+		for payload in (rows[bare], leads_api.get_lead(bare)):
+			self.assertIn("image", payload)
+			self.assertIsNone(payload["image"])
+			self.assertIn("custom_place_id", payload)
+			self.assertIsNone(payload["custom_place_id"])
+
 
 # ---------------------------------------------------------------------------
 # 5) set_lead_address (primary / shipping, update-in-place)
@@ -556,6 +589,16 @@ class TestLeadInPipeline(unittest.TestCase):
 		# Restrict to our two test cards so pre-existing leads don't interfere.
 		order = [c["name"] for c in col if c["name"] in (low, high)]
 		self.assertEqual(order, [high, low])
+
+	def test_lead_card_carries_the_logo(self):
+		with_logo = leads_api.save_lead({"lead_name": "_TEST Board Logo", "category": _COFFEE})["name"]
+		without = leads_api.save_lead({"lead_name": "_TEST Board No Logo", "category": _COFFEE})["name"]
+		frappe.db.set_value("Lead", with_logo, "image", "/files/_test_board_logo.png", update_modified=False)
+
+		cards = {c["name"]: c for c in crm_api.get_b2b_pipeline()["columns"]["Lead"]}
+		self.assertEqual(cards[with_logo]["image"], "/files/_test_board_logo.png")
+		self.assertIn("image", cards[without])
+		self.assertIsNone(cards[without]["image"])
 
 
 # ---------------------------------------------------------------------------
@@ -1437,6 +1480,308 @@ class TestLeadsTalabat(unittest.TestCase):
 		before = frappe.db.get_value("Lead", survivor, "custom_talabat_areas")
 		importer._propagate_talabat_to_merge_targets(only=[dup])
 		self.assertEqual(frappe.db.get_value("Lead", survivor, "custom_talabat_areas"), before)
+
+
+# ---------------------------------------------------------------------------
+# 11) live Google Maps photos (get_lead_photos / services.lead_photos)
+# ---------------------------------------------------------------------------
+_TEST_KEY = "AIzaTEST-secret-key_123"
+_TEST_PLACE = "ChIJ_test_place_photos"
+
+#: Captured at import, before TestLeadPhotos.setUp patches the module attribute.
+_ORIGINAL_GET_API_KEY = lead_photos.get_api_key
+
+
+class _FakeCache:
+	"""Just the slice of RedisWrapper the photo service uses."""
+
+	def __init__(self):
+		self.store = {}
+		self.ttls = {}
+
+	def get_value(self, key, *args, **kwargs):
+		return self.store.get(key)
+
+	def set_value(self, key, value, *args, expires_in_sec=None, **kwargs):
+		self.store[key] = value
+		self.ttls[key] = expires_in_sec
+
+
+class _FakeResponse:
+	def __init__(self, status_code=200, payload=None):
+		self.status_code = status_code
+		self._payload = payload
+		self.text = json.dumps(payload) if payload is not None else ""
+
+	def json(self):
+		if self._payload is None:
+			raise ValueError("no JSON")
+		return self._payload
+
+
+def _google_place(photo_count=3):
+	return {
+		"photos": [
+			{
+				"name": f"places/{_TEST_PLACE}/photos/PHOTO{i}",
+				"widthPx": 4032,
+				"heightPx": 3024,
+				"authorAttributions": [
+					{"displayName": f"Author {i}", "uri": "https://maps.google.com/x"},
+					{"displayName": "Second Author"},
+				],
+			}
+			for i in range(photo_count)
+		]
+	}
+
+
+class _FakeGoogle:
+	"""Stands in for ``requests.get`` against places.googleapis.com."""
+
+	def __init__(self, place_status=200, media_status=200, photo_count=3, raise_exc=None):
+		self.place_status = place_status
+		self.media_status = media_status
+		self.photo_count = photo_count
+		self.raise_exc = raise_exc
+		self.calls = []
+
+	def __call__(self, url, headers=None, params=None, timeout=None, **kwargs):
+		self.calls.append(
+			{
+				"url": url,
+				"headers": dict(headers or {}),
+				"params": dict(params or {}),
+				"timeout": timeout,
+			}
+		)
+		if self.raise_exc is not None:
+			raise self.raise_exc
+		if url.endswith("/media"):
+			if self.media_status != 200:
+				return _FakeResponse(self.media_status, {"error": {"message": "media failed"}})
+			photo = url.rsplit("/", 2)[-2]
+			return _FakeResponse(200, {"name": url, "photoUri": f"https://lh3.googleusercontent.com/{photo}"})
+		if self.place_status != 200:
+			return _FakeResponse(self.place_status, {"error": {"message": "API key not valid"}})
+		return _FakeResponse(200, _google_place(self.photo_count))
+
+	def media_calls(self):
+		return [c for c in self.calls if c["url"].endswith("/media")]
+
+
+class TestLeadPhotos(unittest.TestCase):
+	"""Pure mocks: no Google traffic, no Redis, no Error Log rows."""
+
+	def setUp(self):
+		self.cache = _FakeCache()
+		self.logged = []
+		patches = [
+			patch.object(lead_photos.frappe, "cache", new=lambda: self.cache),
+			patch.object(lead_photos.frappe, "log_error", side_effect=self._capture_log),
+			patch.object(lead_photos, "get_api_key", return_value=_TEST_KEY),
+		]
+		for p in patches:
+			p.start()
+			self.addCleanup(p.stop)
+
+	def _capture_log(self, *args, **kwargs):
+		self.logged.append(" ".join(str(a) for a in args) + " " + " ".join(str(v) for v in kwargs.values()))
+
+	def _run(self, google, place_id=_TEST_PLACE, limit=2):
+		with patch.object(lead_photos.requests, "get", side_effect=google):
+			return lead_photos.photos_for_place(place_id, limit)
+
+	# --- reasons that never reach Google ------------------------------------
+	def test_no_place_id_reason(self):
+		google = _FakeGoogle()
+		for blank in (None, "", "   "):
+			self.assertEqual(self._run(google, place_id=blank), {"photos": [], "reason": "no_place_id"})
+		self.assertEqual(google.calls, [])
+
+	def test_no_api_key_reason(self):
+		google = _FakeGoogle()
+		with patch.object(lead_photos, "get_api_key", return_value=""):
+			out = self._run(google)
+		self.assertEqual(out, {"photos": [], "reason": "no_api_key"})
+		self.assertEqual(google.calls, [])
+
+	def test_api_key_is_read_with_raise_exception_false(self):
+		settings = MagicMock()
+		settings.get_password.return_value = "  k  "
+		# setUp patched the module attribute; exercise the original function.
+		with patch.object(lead_photos.frappe, "get_single", return_value=settings) as get_single:
+			key = _ORIGINAL_GET_API_KEY()
+		self.assertEqual(key, "k")
+		get_single.assert_called_once_with("Jarz POS Settings")
+		settings.get_password.assert_called_once_with("google_places_api_key", raise_exception=False)
+
+		# A failing settings read is "no key", never an exception.
+		with patch.object(lead_photos.frappe, "get_single", side_effect=RuntimeError("db down")):
+			self.assertEqual(_ORIGINAL_GET_API_KEY(), "")
+
+	# --- success ------------------------------------------------------------
+	def test_success_returns_two_photos_with_credits(self):
+		google = _FakeGoogle(photo_count=3)
+		out = self._run(google, limit=2)
+
+		self.assertIsNone(out["reason"])
+		self.assertEqual(len(out["photos"]), 2)
+		first = out["photos"][0]
+		self.assertEqual(first["url"], "https://lh3.googleusercontent.com/PHOTO0")
+		self.assertEqual(first["credit"], "Author 0, Second Author")
+		self.assertEqual((first["width"], first["height"]), (800, 600))
+		self.assertEqual(out["photos"][1]["credit"], "Author 1, Second Author")
+
+		# One free details call (photos field mask) + one media call per photo.
+		place_call = google.calls[0]
+		self.assertTrue(place_call["url"].endswith(f"/v1/places/{_TEST_PLACE}"))
+		self.assertEqual(place_call["headers"]["X-Goog-FieldMask"], "photos")
+		self.assertEqual(place_call["headers"]["X-Goog-Api-Key"], _TEST_KEY)
+		media = google.media_calls()
+		self.assertEqual(len(media), 2)
+		self.assertEqual(media[0]["params"]["maxWidthPx"], 800)
+		self.assertEqual(media[0]["params"]["skipHttpRedirect"], "true")
+		for call in google.calls:
+			self.assertTrue(0 < call["timeout"] <= 15)
+		# The key never travels back to the client.
+		self.assertNotIn(_TEST_KEY, json.dumps(out))
+
+	def test_limit_is_clamped_to_one_through_four(self):
+		google = _FakeGoogle(photo_count=10)
+		self.assertEqual(len(self._run(google, place_id="ChIJ_many", limit=99)["photos"]), 4)
+		google = _FakeGoogle(photo_count=10)
+		self.assertEqual(len(self._run(google, place_id="ChIJ_one", limit=0)["photos"]), 1)
+		self.assertEqual(lead_photos.clamp_limit("junk"), 2)
+
+	def test_place_without_photos_is_not_an_error(self):
+		out = self._run(_FakeGoogle(photo_count=0))
+		self.assertEqual(out, {"photos": [], "reason": None})
+
+	# --- cache --------------------------------------------------------------
+	def test_cache_hit_avoids_a_second_google_call(self):
+		first = _FakeGoogle()
+		out1 = self._run(first)
+		self.assertEqual(len(first.calls), 3)
+
+		second = _FakeGoogle()
+		out2 = self._run(second)
+		self.assertEqual(second.calls, [], "a cached place must not call Google again")
+		self.assertEqual(out1, out2)
+
+		# Cached for 30 minutes, in Redis only.
+		key = lead_photos.CACHE_PREFIX + _TEST_PLACE
+		self.assertEqual(self.cache.ttls[key], 30 * 60)
+
+		# Fewer photos is a slice of the cached entry, still no call.
+		third = _FakeGoogle()
+		self.assertEqual(len(self._run(third, limit=1)["photos"]), 1)
+		self.assertEqual(third.calls, [])
+
+	def test_more_photos_than_cached_refetches(self):
+		self._run(_FakeGoogle(photo_count=4), limit=2)
+		again = _FakeGoogle(photo_count=4)
+		self.assertEqual(len(self._run(again, limit=4)["photos"]), 4)
+		self.assertEqual(len(again.media_calls()), 4)
+
+	# --- failures -----------------------------------------------------------
+	def test_google_http_failure_is_google_error_and_not_cached(self):
+		failing = _FakeGoogle(place_status=403)
+		self.assertEqual(self._run(failing), {"photos": [], "reason": "google_error"})
+		self.assertEqual(self.cache.store.get(lead_photos.CACHE_PREFIX + _TEST_PLACE), None)
+		self.assertTrue(self.logged, "a Google failure must leave an Error Log trace")
+
+		# Not cached: the next open tries Google again.
+		retry = _FakeGoogle()
+		self.assertIsNone(self._run(retry)["reason"])
+		self.assertTrue(retry.calls)
+
+	def test_all_media_calls_failing_is_google_error(self):
+		out = self._run(_FakeGoogle(media_status=500))
+		self.assertEqual(out, {"photos": [], "reason": "google_error"})
+
+	def test_network_error_never_leaks_the_key(self):
+		# requests puts the whole URL, query string included, in its messages.
+		boom = ConnectionError(
+			f"HTTPSConnectionPool: Max retries exceeded with url: /v1/x/media?key={_TEST_KEY}"
+		)
+		out = self._run(_FakeGoogle(raise_exc=boom))
+		self.assertEqual(out, {"photos": [], "reason": "google_error"})
+		self.assertTrue(self.logged)
+		for line in self.logged:
+			self.assertNotIn(_TEST_KEY, line)
+
+	def test_a_raising_log_error_cannot_break_the_endpoint(self):
+		with patch.object(lead_photos.frappe, "log_error", side_effect=RuntimeError("log down")):
+			out = self._run(_FakeGoogle(place_status=500))
+		self.assertEqual(out, {"photos": [], "reason": "google_error"})
+
+
+class TestLeadPhotosSchema(unittest.TestCase):
+	"""The two fields this feature ships, read straight from the app's JSON."""
+
+	_APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+	def _load(self, *parts):
+		with open(os.path.join(self._APP_DIR, *parts), encoding="utf-8") as handle:
+			return json.load(handle)
+
+	def test_lead_place_id_is_a_fixture_custom_field(self):
+		rows = {row["name"]: row for row in self._load("fixtures", "custom_field.json")}
+		field = rows.get("Lead-custom_place_id")
+		self.assertIsNotNone(field, "Lead-custom_place_id missing from fixtures/custom_field.json")
+		self.assertEqual(field["dt"], "Lead")
+		self.assertEqual(field["fieldname"], "custom_place_id")
+		self.assertEqual(field["fieldtype"], "Data")
+		self.assertEqual(field["length"], 140)
+		self.assertEqual(field["label"], "Google Place ID")
+
+	def test_places_key_is_a_password_field_on_settings(self):
+		doc = self._load("doctype", "jarz_pos_settings", "jarz_pos_settings.json")
+		fields = {f["fieldname"]: f for f in doc["fields"]}
+		self.assertEqual(fields["google_places_api_key"]["fieldtype"], "Password")
+		self.assertIn("google_places_api_key", doc["field_order"])
+
+
+class TestLeadPhotosEndpoint(unittest.TestCase):
+	"""The whitelisted wrapper: gate, lookup of the stored place id."""
+
+	def setUp(self):
+		_ensure_category(_COFFEE)
+		_ensure_b2b_role()
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_requires_b2b_access(self):
+		with (
+			patch.object(leads_api, "_ensure_b2b_access", side_effect=frappe.PermissionError),
+			patch.object(lead_photos, "photos_for_place") as service,
+			self.assertRaises(frappe.PermissionError),
+		):
+			leads_api.get_lead_photos(lead="anything")
+		service.assert_not_called()
+
+	def test_unknown_lead_throws(self):
+		with self.assertRaises(Exception):
+			leads_api.get_lead_photos(lead="Lead-does-not-exist")
+
+	def test_lead_without_place_id_reports_no_place_id(self):
+		name = leads_api.save_lead({"lead_name": "_TEST No Place", "category": _COFFEE})["name"]
+		with patch.object(lead_photos.requests, "get") as http:
+			out = leads_api.get_lead_photos(lead=name)
+		self.assertEqual(out, {"photos": [], "reason": "no_place_id"})
+		http.assert_not_called()
+
+	def test_stored_place_id_and_limit_reach_the_service(self):
+		if not _has_lead_field("custom_place_id"):
+			self.skipTest("site has not migrated Lead.custom_place_id yet")
+		name = leads_api.save_lead({"lead_name": "_TEST Has Place", "category": _COFFEE})["name"]
+		frappe.db.set_value("Lead", name, "custom_place_id", _TEST_PLACE, update_modified=False)
+		empty = {"photos": [], "reason": None}
+		with patch.object(lead_photos, "photos_for_place", return_value=empty) as svc:
+			leads_api.get_lead_photos(lead=name, limit=3)
+		svc.assert_called_once_with(_TEST_PLACE, 3)
 
 
 if __name__ == "__main__":

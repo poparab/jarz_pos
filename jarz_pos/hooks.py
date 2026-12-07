@@ -845,6 +845,7 @@ try:
 
 	_leads.get_leads
 	_leads.get_lead
+	_leads.get_lead_photos
 	_leads.preview_maps_link
 	_leads.save_lead
 	_leads.set_lead_address

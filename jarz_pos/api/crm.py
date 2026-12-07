@@ -261,7 +261,8 @@ def get_b2b_pipeline():
 	        "owner": str | None,
 	        "lead_score": int | None,   # only for Lead
 	        "customer": str | None,     # linked Customer name if any
-	        "last_activity": str | None # modified timestamp
+	        "last_activity": str | None, # modified timestamp
+	        "image": str | None         # Lead cards only: logo URL (/files/...)
 	    }
 	"""
 	_ensure_b2b_access()
@@ -272,7 +273,8 @@ def get_b2b_pipeline():
 	# --- Leads (pre-sample stages only) -----------------------------------
 	if _doctype_exists("Lead") and _has_field("Lead", "custom_b2b_stage"):
 		lead_fields = ["name", "custom_b2b_stage", "owner", "modified"]
-		for f in ("lead_name", "company_name", "custom_fit_score", "customer"):
+		# ``image`` is the standard Lead "Attach Image" field (the venue logo).
+		for f in ("lead_name", "company_name", "custom_fit_score", "customer", "image"):
 			if _has_field("Lead", f):
 				lead_fields.append(f)
 		# Every stage, not just the pre-sample ones: a Lead is only ever a Lead
@@ -311,6 +313,8 @@ def get_b2b_pipeline():
 				"lead_score": row.get("custom_fit_score"),
 				"customer": lead_customer_map.get(row.get("name")),
 				"last_activity": str(row.get("modified")) if row.get("modified") else None,
+				# Venue logo: site-relative URL (e.g. /files/x.png) or None.
+				"image": row.get("image") or None,
 			}
 			columns.setdefault(stage, []).append(card)
 
