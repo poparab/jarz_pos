@@ -720,7 +720,7 @@ def get_shift_summary(pos_opening_entry: str):
 		end_date=now_datetime(),
 	)
 	courier_close_block = _get_shift_courier_close_block(opening.pos_profile)
-	close_blockers = shift_close_gates.safe_close_blockers(opening.pos_profile)
+	close_blockers = shift_close_gates.safe_close_blockers(opening.pos_profile, opening.period_start_date)
 
 	sales_vouchers = {
 		row.get("voucher_no")
@@ -1012,8 +1012,10 @@ def _close_shift(
 
 	Open items on the branch (negative stock, pending stock movements, drawer
 	expenses, payment receipts, online payments awaiting payment) refuse the close
-	for everyone. Only ``close_blockers_override_by`` -- a manager who force-closed
-	with a written reason and acknowledged the list -- gets past them, and then the
+	for everyone -- except online orders this shift dispatched that are still
+	awaiting payment, which carry to the next shift once (``record_online_carry``).
+	Only ``close_blockers_override_by`` -- a manager who force-closed with a
+	written reason and acknowledged the list -- gets past them, and then the
 	items are recorded on both shift entries and the owner is notified.
 	"""
 	closing_balances = _normalize_closing_balances_payload(closing_balances)
@@ -1024,7 +1026,7 @@ def _close_shift(
 		frappe.throw(_("Selected POS Opening Entry should be open."), title=_("Invalid Opening Entry"))
 
 	# Checked before any courier handling so a refusal has no side effects.
-	close_blockers = shift_close_gates.collect_close_blockers(opening.pos_profile)
+	close_blockers = shift_close_gates.collect_close_blockers(opening.pos_profile, opening.period_start_date)
 	override_blockers = None
 	if close_blockers.get("blocked"):
 		if close_blockers_override_by:
@@ -1106,6 +1108,16 @@ def _close_shift(
 			blockers=override_blockers,
 			actor=close_blockers_override_by,
 			reason=reason,
+		)
+
+	# Online orders this shift dispatched and nobody could confirm yet: they did
+	# not hold the close, so leave the trail and put them in front of a manager.
+	if (close_blockers.get("carried") or {}).get("items"):
+		shift_close_gates.record_online_carry(
+			opening=opening,
+			closing=closing,
+			blockers=close_blockers,
+			actor=frappe.session.user,
 		)
 
 	# --- Carry the acknowledged courier money into the next shift ---
@@ -1473,7 +1485,9 @@ def get_force_close_preview(pos_opening_entry: str) -> dict[str, Any]:
 		"expected_amount": flt(_get_account_balance(account, opening.company)) if account else 0.0,
 		"account": account,
 		"courier_block": courier_block,
-		"close_blockers": shift_close_gates.safe_close_blockers(opening.pos_profile),
+		"close_blockers": shift_close_gates.safe_close_blockers(
+			opening.pos_profile, opening.period_start_date
+		),
 	}
 
 

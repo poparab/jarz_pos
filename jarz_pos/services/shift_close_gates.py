@@ -16,6 +16,14 @@ Three jobs live here, all about the same five kinds of "open item":
    negative-stock nudge, the pre-close countdown).
 3. :func:`run_reminders` -- scheduler entry (every 10 minutes), never raises.
 
+One carve-out (Dokki, 2026-12-09): an online order (InstaPay / Wallet) that went
+Out for Delivery DURING the shift being closed and is still "Awaiting Payment"
+does not hold that close. Its money can only be confirmed by the customer's
+screenshot plus a manager checking the bank -- nothing the closer can do at
+01:00 with the courier on the road. It is listed under ``carried`` instead,
+recorded on the shift, and pushed to the managers. It carries ONCE: the next
+shift did not dispatch it, so it blocks that shift's close like any other item.
+
 The emergency switch is ``Jarz POS Settings.disable_shift_close_gates``. It is read
 through ``single_flag`` so that "never written" means blocking ON: a Single ignores
 the default of a Check field added after the row was created.
@@ -382,8 +390,59 @@ def collect_online_payments(pos_profile: str) -> list[dict[str, Any]]:
 	return out
 
 
-def collect_close_blockers(pos_profile: str) -> dict[str, Any]:
+#: Categories an in-flight online order can appear under (one or the other, never
+#: both: ``collect_online_payments`` skips an order with an Unconfirmed receipt).
+CARRYABLE_CATEGORIES = ("payment_receipts", "online_payments")
+
+
+def _open_shift_start(pos_profile: str) -> Any:
+	"""``period_start_date`` of the branch's open shift, or None."""
+	try:
+		rows = frappe.get_all(
+			"POS Opening Entry",
+			filters={"pos_profile": pos_profile, "status": "Open", "docstatus": 1},
+			fields=["period_start_date"],
+			order_by="period_start_date desc",
+			limit_page_length=1,
+		)
+	except Exception:
+		return None
+	return (rows[0].get("period_start_date") if rows else None) or None
+
+
+def online_dispatched_since(pos_profile: str, shift_start: Any) -> set[str]:
+	"""Awaiting-Payment orders of *pos_profile* dispatched at or after *shift_start*.
+
+	``custom_ofd_unconfirmed_since`` is stamped by the one code path that marks an
+	order Awaiting Payment (the unpaid online dispatch), at the moment it goes out.
+	An order without it is not carried: when in doubt, it blocks.
+	"""
+	if not pos_profile or not shift_start:
+		return set()
+	rows = frappe.db.sql(
+		"""
+		SELECT si.name
+		FROM `tabSales Invoice` si
+		WHERE si.docstatus = 1
+		  AND IFNULL(si.is_return, 0) = 0
+		  AND si.custom_payment_confirmation_status = 'Awaiting Payment'
+		  AND si.custom_ofd_unconfirmed_since >= %(shift_start)s
+		  AND (si.custom_kanban_profile = %(carry_profile)s
+		       OR (IFNULL(si.custom_kanban_profile, '') = '' AND si.pos_profile = %(carry_profile)s))
+		LIMIT %(limit)s
+		""",
+		{"carry_profile": pos_profile, "shift_start": get_datetime(shift_start), "limit": ITEM_LIMIT},
+		as_dict=True,
+	)
+	return {r["name"] for r in rows or [] if r.get("name")}
+
+
+def collect_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[str, Any]:
 	"""Everything open on *pos_profile* that stops its shift from closing.
+
+	*shift_start* is the open shift's ``period_start_date`` (looked up when not
+	given). Online orders dispatched since then and still awaiting payment are
+	moved out of the blocking categories into ``carried`` -- see the module doc.
 
 	A failing category query is logged and counted as empty: a broken query must
 	not lock every branch out of closing -- that is what the emergency switch is
@@ -397,7 +456,16 @@ def collect_close_blockers(pos_profile: str) -> dict[str, Any]:
 		("online_payments", collect_online_payments),
 	)
 	enabled = gates_enabled()
+	in_flight: set[str] = set()
+	try:
+		start = shift_start or _open_shift_start(pos_profile)
+		in_flight = online_dispatched_since(pos_profile, start) if start else set()
+	except Exception:
+		_safe_log("shift_close_gates_carry_failed")
+		in_flight = set()
 	categories: list[dict[str, Any]] = []
+	carried: list[dict[str, Any]] = []
+	carried_invoices: set[str] = set()
 	total = 0
 	for key, collector in collectors:
 		try:
@@ -405,6 +473,17 @@ def collect_close_blockers(pos_profile: str) -> dict[str, Any]:
 		except Exception:
 			_safe_log(f"shift_close_gates_{key}_failed")
 			items = []
+		if in_flight and key in CARRYABLE_CATEGORIES:
+			kept = []
+			for it in items:
+				invoice = it.get("invoice")
+				if invoice and invoice in in_flight:
+					if invoice not in carried_invoices:
+						carried_invoices.add(invoice)
+						carried.append(it)
+				else:
+					kept.append(it)
+			items = kept
 		total += len(items)
 		categories.append({"key": key, "count": len(items), "items": items})
 	return {
@@ -412,6 +491,7 @@ def collect_close_blockers(pos_profile: str) -> dict[str, Any]:
 		"blocked": bool(enabled and total > 0),
 		"total": total,
 		"categories": categories,
+		"carried": {"count": len(carried), "items": carried},
 	}
 
 
@@ -419,10 +499,10 @@ def counts_of(blockers: dict[str, Any]) -> dict[str, int]:
 	return {c["key"]: int(c.get("count") or 0) for c in (blockers.get("categories") or [])}
 
 
-def safe_close_blockers(pos_profile: str) -> dict[str, Any]:
+def safe_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[str, Any]:
 	"""``collect_close_blockers`` for read-only screens: never raises."""
 	try:
-		return collect_close_blockers(pos_profile)
+		return collect_close_blockers(pos_profile, shift_start)
 	except Exception:
 		_safe_log("shift_close_gates_collect_failed")
 		return {
@@ -430,6 +510,7 @@ def safe_close_blockers(pos_profile: str) -> dict[str, Any]:
 			"blocked": False,
 			"total": 0,
 			"categories": [{"key": k, "count": 0, "items": []} for k in CATEGORY_KEYS],
+			"carried": {"count": 0, "items": []},
 		}
 
 
@@ -744,6 +825,96 @@ def send_force_closed_alert(
 		)
 	except Exception:
 		_safe_log("shift_force_closed_alert_failed")
+		return {"ok": False, "status": "failed_exception"}
+
+
+def record_online_carry(*, opening, closing, blockers: dict[str, Any], actor: str) -> None:
+	"""The shift closed with in-flight online orders unconfirmed: note it and tell the managers.
+
+	Never raises -- the shift is already closed when this runs.
+	"""
+	items = list(((blockers or {}).get("carried") or {}).get("items") or [])
+	if not items:
+		return
+	try:
+		actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+		lines = [
+			f"{actor_name} ({actor}) closed this shift with {len(items)} online order(s) "
+			"out for delivery and not yet confirmed. They carry to the next shift, "
+			"which cannot close until each one is confirmed.",
+		]
+		for it in items:
+			lines.append(f"- {it.get('invoice') or it.get('ref')} · {it.get('label')} · {it.get('detail')}")
+		message = "<br>".join(lines)
+		for doc in (opening, closing):
+			try:
+				doc.add_comment("Comment", message)
+			except Exception:
+				continue
+	except Exception:
+		_safe_log("shift_online_carry_audit_failed")
+	try:
+		if _test_run_suppresses("shift_online_carried"):
+			return
+		frappe.enqueue(
+			"jarz_pos.services.shift_close_gates.send_online_carry_alert",
+			queue="short",
+			enqueue_after_commit=True,
+			pos_profile=opening.pos_profile,
+			opening_entry=opening.name,
+			actor=actor,
+			items=[
+				{"invoice": it.get("invoice"), "label": it.get("label"), "detail": it.get("detail")}
+				for it in items
+			],
+		)
+	except Exception:
+		_safe_log("shift_online_carry_enqueue_failed")
+
+
+def send_online_carry_alert(
+	pos_profile: str,
+	opening_entry: str,
+	actor: str,
+	items: list[dict[str, Any]],
+) -> dict[str, Any]:
+	"""Worker: line managers, managers and the owner must confirm these transfers."""
+	try:
+		from jarz_pos.api.notifications import SHIFT_ONLINE_CARRIED_NOTIFICATION_TYPE, send_push_to_users
+
+		recipients = resolve_recipients(
+			pos_profile, line_managers=True, managers=True, owner=True, exclude=actor
+		)
+		invoices = [i.get("invoice") for i in items or [] if i.get("invoice")]
+		woo_ids: dict[str, Any] = {}
+		if invoices:
+			woo_ids = {
+				r["name"]: r.get("woo_order_id")
+				for r in frappe.get_all(
+					"Sales Invoice",
+					filters={"name": ["in", invoices]},
+					fields=["name", "woo_order_id"],
+					limit_page_length=len(invoices),
+				)
+				or []
+			}
+		lines = [f"{pos_profile} · أُغلقت الوردية و{len(items or [])} طلب أونلاين لم يُؤكَّد دفعه بعد"]
+		for it in items or []:
+			inv = it.get("invoice") or ""
+			woo = cint(woo_ids.get(inv))
+			lines.append(f"طلب {woo or inv}: {it.get('label')} ({it.get('detail')})")
+		lines.append("أكّدوا التحويل قبل إغلاق الوردية القادمة")
+		return send_push_to_users(
+			recipients,
+			msg_type=SHIFT_ONLINE_CARRIED_NOTIFICATION_TYPE,
+			title="مدفوعات إلكترونية تنتظر التأكيد",
+			body="\n".join(lines),
+			notification_id=f"shift_online_carried:{opening_entry}",
+			context="shift_online_carried",
+			extra={"pos_profile": pos_profile, "opening_entry": opening_entry},
+		)
+	except Exception:
+		_safe_log("shift_online_carry_alert_failed")
 		return {"ok": False, "status": "failed_exception"}
 
 

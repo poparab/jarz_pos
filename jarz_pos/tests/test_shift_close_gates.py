@@ -175,7 +175,7 @@ class CollectorTests(unittest.TestCase):
 	def test_shape_and_category_order(self):
 		result, _ = self._collect()
 		self.assertEqual([c["key"] for c in result["categories"]], list(gates.CATEGORY_KEYS))
-		self.assertEqual(set(result), {"enabled", "blocked", "total", "categories"})
+		self.assertEqual(set(result), {"enabled", "blocked", "total", "categories", "carried"})
 		for cat in result["categories"]:
 			self.assertEqual(cat["count"], len(cat["items"]))
 			for item in cat["items"]:
@@ -1549,3 +1549,184 @@ class TripCauseTests(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Online orders dispatched this shift carry to the next one (Dokki, 2026-12-09)
+# ---------------------------------------------------------------------------
+
+
+class _CarryFake(_FakeFrappe):
+	"""Answers the carry query with *in_flight* names per branch."""
+
+	def __init__(self, tables, in_flight, **kwargs):
+		super().__init__(tables, **kwargs)
+		self.in_flight = in_flight
+
+	def _sql(self, query, params=None, **kwargs):
+		if params and "carry_profile" in params:
+			self.sql_calls.append((query, params))
+			return [{"name": n} for n in self.in_flight.get(params["carry_profile"], [])]
+		return super()._sql(query, params, **kwargs)
+
+
+SHIFT_START = datetime(2026, 12, 8, 13, 20)
+
+
+class OnlineCarryCollectorTests(unittest.TestCase):
+	def _collect(self, tables, in_flight, shift_start=SHIFT_START, warehouses=None):
+		fake = _CarryFake(
+			tables,
+			in_flight,
+			sql_rows=_online_rows(),
+			pos_profile_warehouse=warehouses if warehouses is not None else {"A": "WH-A", "B": "WH-B"},
+		)
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}.single_flag", return_value=False):
+			return gates.collect_close_blockers("A", shift_start), fake
+
+	def test_receipt_of_an_order_dispatched_this_shift_is_carried_not_blocking(self):
+		result, _ = self._collect(_tables(), {"A": ["SI-1"]})
+		by = {c["key"]: c for c in result["categories"]}
+		self.assertEqual(by["payment_receipts"]["count"], 0)
+		self.assertEqual(by["online_payments"]["count"], 1)  # SI-7 was dispatched earlier
+		self.assertEqual(result["carried"]["count"], 1)
+		self.assertEqual(result["carried"]["items"][0]["invoice"], "SI-1")
+		self.assertEqual(result["total"], 5)
+		self.assertTrue(result["blocked"])
+
+	def test_branch_whose_only_items_are_in_flight_online_orders_can_close(self):
+		# The Dokki case: the last order went out at 00:13, InstaPay, no screenshot yet.
+		tables = {k: v for k, v in _tables().items() if k in ("POS Payment Receipt", "Sales Invoice")}
+		result, _ = self._collect(tables, {"A": ["SI-1", "SI-7"]}, warehouses={})
+		self.assertFalse(result["blocked"])
+		self.assertEqual(result["total"], 0)
+		self.assertEqual(sorted(i["invoice"] for i in result["carried"]["items"]), ["SI-1", "SI-7"])
+
+	def test_an_order_dispatched_in_an_earlier_shift_still_blocks(self):
+		tables = {k: v for k, v in _tables().items() if k in ("POS Payment Receipt", "Sales Invoice")}
+		result, _ = self._collect(tables, {"A": []}, warehouses={})
+		self.assertTrue(result["blocked"])
+		self.assertEqual(result["total"], 2)
+		self.assertEqual(result["carried"]["count"], 0)
+
+	def test_carry_query_is_scoped_to_awaiting_orders_since_the_shift_start(self):
+		_, fake = self._collect(_tables(), {"A": []})
+		query, params = next((q, p) for q, p in fake.sql_calls if "carry_profile" in (p or {}))
+		self.assertEqual(params["carry_profile"], "A")
+		self.assertEqual(params["shift_start"], SHIFT_START)
+		self.assertIn("custom_ofd_unconfirmed_since >= %(shift_start)s", query)
+		self.assertIn("Awaiting Payment", query)
+		self.assertIn("is_return", query)
+
+	def test_shift_start_is_looked_up_from_the_open_shift_when_not_given(self):
+		tables = _tables()
+		tables["POS Opening Entry"] = [
+			{"pos_profile": "A", "status": "Open", "docstatus": 1, "period_start_date": SHIFT_START}
+		]
+		result, fake = self._collect(tables, {"A": ["SI-1"]}, shift_start=None)
+		self.assertEqual(result["carried"]["count"], 1)
+		params = next(p for _, p in fake.sql_calls if "carry_profile" in (p or {}))
+		self.assertEqual(params["shift_start"], SHIFT_START)
+
+	def test_no_open_shift_means_nothing_is_carried(self):
+		result, fake = self._collect(_tables(), {"A": ["SI-1"]}, shift_start=None)
+		self.assertEqual(result["carried"]["count"], 0)
+		self.assertFalse(any("carry_profile" in (p or {}) for _, p in fake.sql_calls))
+
+	def test_a_failing_carry_query_carries_nothing_and_does_not_raise(self):
+		fake = _fake()
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch(f"{GATES}.single_flag", return_value=False),
+			patch(f"{GATES}.online_dispatched_since", side_effect=_Boom("db down")),
+		):
+			result = gates.collect_close_blockers("A", SHIFT_START)
+		self.assertEqual(result["carried"]["count"], 0)
+		self.assertEqual(result["total"], 6)
+
+
+def _carried_only():
+	item = gates._item("POS-RCPT-697", "Asmaa", "480.00 · InstaPay", invoice="SI-20678")
+	return {
+		"enabled": True,
+		"blocked": False,
+		"total": 0,
+		"categories": [],
+		"carried": {"count": 1, "items": [item]},
+	}
+
+
+class OnlineCarryCloseTests(_LiveRunMixin, unittest.TestCase):
+	def test_end_shift_closes_and_records_the_carried_orders(self):
+		from jarz_pos.api.shift import end_shift
+
+		mock_frappe = _frappe_mock()
+		opening, closing = _shift_world(mock_frappe)
+		opening.period_start_date = SHIFT_START
+		blockers = _carried_only()
+		ps = CloseShiftWiringTests._patches(None, mock_frappe, closing, blockers)
+		with (
+			ps[0],
+			ps[1],
+			ps[2],
+			ps[3],
+			ps[4],
+			ps[5],
+			ps[6],
+			ps[7] as collect,
+			patch("jarz_pos.api.shift._throw_if_shift_has_unsettled_courier_transactions"),
+			patch("jarz_pos.api.shift.shift_close_gates.record_online_carry") as record,
+		):
+			result = end_shift("POS-OPE-1", [{"closing_amount": 100, "mode_of_payment": "Cash"}])
+		self.assertEqual(result["closing_entry"], "POS-CLO-1")
+		collect.assert_called_once_with("Dokki", SHIFT_START)
+		record.assert_called_once()
+		self.assertIs(record.call_args.kwargs["blockers"], blockers)
+		self.assertEqual(record.call_args.kwargs["actor"], "staff@example.com")
+
+	def test_record_writes_both_entries_and_queues_one_push(self):
+		fake = _fake()
+		fake.db.get_value.side_effect = lambda *a, **k: "Hassan"
+		opening, closing = MagicMock(), MagicMock()
+		opening.pos_profile, opening.name = "Dokki", "POS-OPE-1"
+		with patch(f"{GATES}.frappe", fake):
+			gates.record_online_carry(
+				opening=opening, closing=closing, blockers=_carried_only(), actor="hassan@x"
+			)
+		opening.add_comment.assert_called_once()
+		closing.add_comment.assert_called_once()
+		self.assertIn("SI-20678", opening.add_comment.call_args.args[1])
+		fake.enqueue.assert_called_once()
+		kwargs = fake.enqueue.call_args.kwargs
+		self.assertEqual(kwargs["pos_profile"], "Dokki")
+		self.assertEqual(kwargs["items"][0]["invoice"], "SI-20678")
+
+	def test_record_with_nothing_carried_does_nothing(self):
+		fake = _fake()
+		opening, closing = MagicMock(), MagicMock()
+		with patch(f"{GATES}.frappe", fake):
+			gates.record_online_carry(opening=opening, closing=closing, blockers=_clear(), actor="a")
+		opening.add_comment.assert_not_called()
+		fake.enqueue.assert_not_called()
+
+	def test_alert_reaches_managers_and_names_the_woo_order(self):
+		fake = _FakeFrappe({"Sales Invoice": [{"name": "SI-20678", "woo_order_id": 23426}]})
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch(f"{GATES}.resolve_recipients", return_value=["belal@x"]) as resolve,
+			patch("jarz_pos.api.notifications.send_push_to_users", return_value={"ok": True}) as push,
+		):
+			gates.send_online_carry_alert(
+				"Dokki",
+				"POS-OPE-1",
+				"hassan@x",
+				[{"invoice": "SI-20678", "label": "Asmaa", "detail": "480.00 · InstaPay"}],
+			)
+		self.assertEqual(
+			resolve.call_args.kwargs,
+			{"line_managers": True, "managers": True, "owner": True, "exclude": "hassan@x"},
+		)
+		push.assert_called_once()
+		self.assertEqual(push.call_args.args[0], ["belal@x"])
+		self.assertIn("23426", push.call_args.kwargs["body"])
+		self.assertEqual(push.call_args.kwargs["msg_type"], "shift_online_carried")
