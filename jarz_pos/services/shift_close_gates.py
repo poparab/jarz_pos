@@ -444,10 +444,49 @@ def _field(source: Any, fieldname: str) -> Any:
 	return getattr(source, fieldname, None)
 
 
+#: Online money moves between these two lists (a screenshot uploaded -> receipt
+#: Unconfirmed; a receipt rejected -> back to awaiting), so an allowance on it is
+#: matched by INVOICE, not by the row's ref, or staff doing the right thing would
+#: undo the manager's allowance.
+_PAYMENT_CATEGORIES = ("payment_receipts", "online_payments")
+_ALLOWER_ROLES = ROLES.ADMIN | ROLES.LINE_MANAGER_TIER
+
+
+def _identity(key: str, item: dict[str, Any]) -> tuple[str, str]:
+	if key in _PAYMENT_CATEGORIES and item.get("invoice"):
+		return ("payment", str(item["invoice"]))
+	return (str(key), str(item.get("ref") or ""))
+
+
+def _can_allow(user: Any) -> bool:
+	"""*user* holds a role that may allow a close (same tier as Shift Monitor)."""
+	if not isinstance(user, str) or not user:
+		return False
+	try:
+		return bool(set(frappe.get_roles(user) or []) & _ALLOWER_ROLES)
+	except Exception:
+		return False
+
+
+def snapshot_entry(key: str, item: dict[str, Any]) -> dict[str, Any] | None:
+	"""What a grant stores for one open item. A negative bin also stores its qty."""
+	if item.get("ref") in (None, ""):
+		return None
+	entry: dict[str, Any] = {"key": key, "ref": str(item["ref"])}
+	if item.get("invoice"):
+		entry["invoice"] = str(item["invoice"])
+	if key == "negative_stock":
+		entry["qty"] = flt(item.get("detail"))
+	return entry
+
+
 def read_allowance(source: Any) -> dict[str, Any] | None:
 	"""The close allowance stored on a POS Opening Entry (doc or row), or None.
 
-	Fails closed: anything unreadable means "no allowance", so the items block.
+	Fails closed: anything unreadable, an allower without a manager role, or an
+	allowance stamped before this shift started means "no allowance". The fields
+	are permlevel 1 and not allow-on-submit, so staff cannot write them; this is
+	the second lock on the same door.
 	"""
 	raw = _field(source, ALLOWANCE_ITEMS_FIELD)
 	if not isinstance(raw, str) or not raw.strip():
@@ -456,17 +495,28 @@ def read_allowance(source: Any) -> dict[str, Any] | None:
 		parsed = json.loads(raw)
 	except Exception:
 		return None
-	keys = set()
+	keys: dict[tuple[str, str], float | None] = {}
 	for entry in parsed if isinstance(parsed, list) else []:
-		if isinstance(entry, dict) and entry.get("key") and entry.get("ref") not in (None, ""):
-			keys.add((str(entry["key"]), str(entry["ref"])))
+		if not (isinstance(entry, dict) and entry.get("key") and entry.get("ref") not in (None, "")):
+			continue
+		ident = _identity(str(entry["key"]), entry)
+		keys[ident] = flt(entry["qty"]) if entry.get("qty") is not None else None
 	if not keys:
 		return None
 	by = _field(source, "custom_close_allowed_by")
+	if not _can_allow(by):
+		return None
+	at = _field(source, "custom_close_allowed_at")
+	start = _field(source, "period_start_date")
+	try:
+		if not at or (start and get_datetime(at) < get_datetime(start)):
+			return None
+	except Exception:
+		return None
 	return {
 		"keys": keys,
-		"by": by if isinstance(by, str) else None,
-		"at": _iso(_field(source, "custom_close_allowed_at")),
+		"by": by,
+		"at": _iso(at),
 		"reason": str(_field(source, "custom_close_allowed_reason") or ""),
 	}
 
@@ -475,8 +525,23 @@ def _empty_allowed() -> dict[str, Any]:
 	return {"count": 0, "items": [], "by": None, "by_name": None, "at": None, "reason": None}
 
 
+def _covered(key: str, item: dict[str, Any], keys: dict[tuple[str, str], float | None]) -> bool:
+	ident = _identity(key, item)
+	if ident not in keys:
+		return False
+	floor = keys[ident]
+	# A bin allowed at -1 that has since gone to -40 is new shortage: it blocks again.
+	if key == "negative_stock" and floor is not None:
+		return flt(item.get("detail")) >= floor - 0.0001
+	return True
+
+
 def apply_allowance(blockers: dict[str, Any], allowance: dict[str, Any] | None) -> dict[str, Any]:
-	"""Move the items *allowance* covers out of the blocking categories, in place."""
+	"""Move the items *allowance* covers out of the blocking categories, in place.
+
+	A category that hit ``ITEM_LIMIT`` is left alone: items past the cap were never
+	seen, so "everything here was allowed" cannot be proven -- it keeps blocking.
+	"""
 	blockers["allowed"] = _empty_allowed()
 	if not allowance or not allowance.get("keys"):
 		return blockers
@@ -484,9 +549,13 @@ def apply_allowance(blockers: dict[str, Any], allowance: dict[str, Any] | None) 
 	allowed: list[dict[str, Any]] = []
 	total = 0
 	for cat in blockers.get("categories") or []:
+		items = list(cat.get("items") or [])
+		if len(items) >= ITEM_LIMIT:
+			total += len(items)
+			continue
 		kept = []
-		for it in cat.get("items") or []:
-			if (cat["key"], str(it.get("ref") or "")) in keys:
+		for it in items:
+			if _covered(cat["key"], it, keys):
 				allowed.append({**it, "key": cat["key"]})
 			else:
 				kept.append(it)
@@ -1047,10 +1116,10 @@ def grant_close_allowance(*, opening, blockers: dict[str, Any], actor: str, reas
 	whatever the first one did plus anything opened since. Returns the count.
 	"""
 	snapshot = [
-		{"key": cat["key"], "ref": str(it.get("ref") or "")}
+		entry
 		for cat in blockers.get("categories") or []
 		for it in cat.get("items") or []
-		if it.get("ref") not in (None, "")
+		if (entry := snapshot_entry(cat["key"], it))
 	]
 	now = now_datetime()
 	frappe.db.set_value(

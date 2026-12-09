@@ -7,6 +7,7 @@ the branch scoping: another branch's rows exist in the fake data and must never
 show up.
 """
 
+import json as _json
 import unittest
 from datetime import date, datetime, time, timedelta
 from unittest.mock import MagicMock, patch
@@ -1736,10 +1737,22 @@ class OnlineCarryCloseTests(_LiveRunMixin, unittest.TestCase):
 # Shift Monitor "Allow close": a manager lets ONE shift close over its open items
 # ---------------------------------------------------------------------------
 
-import json as _json
+
+_REAL_CAN_ALLOW = gates._can_allow
+
+#: What a real grant stores beside the ref (see gates.snapshot_entry).
+_SNAPSHOT_EXTRA = {
+	("negative_stock", "MANGO"): {"qty": -3.0},
+	("payment_receipts", "RCPT-1"): {"invoice": "SI-1"},
+	("online_payments", "SI-7"): {"invoice": "SI-7"},
+}
 
 
-def _allowance_row(keys, by="belal@x"):
+def _allowance_row(keys, by="belal@x", at=datetime(2026, 12, 9, 0, 40)):
+	entries = [
+		k if isinstance(k, dict) else {"key": k[0], "ref": k[1], **_SNAPSHOT_EXTRA.get(tuple(k), {})}
+		for k in keys
+	]
 	return {
 		"name": "POS-OPE-1",
 		"pos_profile": "A",
@@ -1747,16 +1760,24 @@ def _allowance_row(keys, by="belal@x"):
 		"docstatus": 1,
 		"period_start_date": SHIFT_START,
 		"custom_close_allowed_by": by,
-		"custom_close_allowed_at": datetime(2026, 12, 9, 0, 40),
+		"custom_close_allowed_at": at,
 		"custom_close_allowed_reason": "courier will not come back",
-		"custom_close_allowed_items": _json.dumps([{"key": k, "ref": r} for k, r in keys]),
+		"custom_close_allowed_items": _json.dumps(entries),
 	}
 
 
 class AllowanceTests(unittest.TestCase):
+	def setUp(self):
+		patcher = patch(f"{GATES}._can_allow", side_effect=lambda user: user == "belal@x")
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
 	def test_read_allowance_parses_the_snapshot(self):
-		allowance = gates.read_allowance(_allowance_row([("payment_receipts", "RCPT-1")]))
-		self.assertEqual(allowance["keys"], {("payment_receipts", "RCPT-1")})
+		allowance = gates.read_allowance(
+			_allowance_row([("payment_receipts", "RCPT-1"), ("negative_stock", "MANGO")])
+		)
+		# Payments are keyed by invoice; a negative bin keeps the qty it was allowed at.
+		self.assertEqual(allowance["keys"], {("payment", "SI-1"): None, ("negative_stock", "MANGO"): -3.0})
 		self.assertEqual(allowance["by"], "belal@x")
 		self.assertEqual(allowance["at"], "2026-12-09T00:40:00")
 
@@ -1764,6 +1785,25 @@ class AllowanceTests(unittest.TestCase):
 		for raw in (None, "", "not json", "{}", "[]", _json.dumps([{"key": "x"}])):
 			self.assertIsNone(gates.read_allowance({"custom_close_allowed_items": raw}), raw)
 		self.assertIsNone(gates.read_allowance(MagicMock()))
+
+	def test_an_allowance_not_written_by_a_manager_is_ignored(self):
+		# The opener writing the field themselves must not open the gate.
+		row = _allowance_row([("negative_stock", "MANGO")], by="hassan@x")
+		self.assertIsNone(gates.read_allowance(row))
+		self.assertIsNone(gates.read_allowance({**row, "custom_close_allowed_by": None}))
+
+	def test_an_allowance_older_than_the_shift_is_ignored(self):
+		row = _allowance_row([("negative_stock", "MANGO")], at=SHIFT_START - timedelta(minutes=1))
+		self.assertIsNone(gates.read_allowance(row))
+		self.assertIsNone(gates.read_allowance({**row, "custom_close_allowed_at": None}))
+
+	def test_can_allow_reads_the_users_roles(self):
+		fake = MagicMock()
+		fake.get_roles.side_effect = lambda u: {"m": ["JARZ Line Manager"], "s": ["Sales User"]}.get(u, [])
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}._ALLOWER_ROLES", {"JARZ Line Manager"}):
+			self.assertTrue(_REAL_CAN_ALLOW("m"))
+			self.assertFalse(_REAL_CAN_ALLOW("s"))
+			self.assertFalse(_REAL_CAN_ALLOW(None))
 
 	def _collect(self, keys, extra_tables=None, shift_start=SHIFT_START, allowance="row"):
 		tables = _tables()
@@ -1801,6 +1841,41 @@ class AllowanceTests(unittest.TestCase):
 		self.assertEqual(result["total"], 4)
 		self.assertEqual(result["allowed"]["count"], 2)
 
+	def test_a_negative_bin_that_went_deeper_blocks_again(self):
+		row = _allowance_row([{"key": "negative_stock", "ref": "MANGO", "qty": -1}])
+		result = self._collect([], allowance=gates.read_allowance(row))
+		by = {c["key"]: c["count"] for c in result["categories"]}
+		self.assertEqual(by["negative_stock"], 1)  # allowed at -1, now -3
+		self.assertEqual(result["allowed"]["count"], 0)
+
+	def test_a_payment_allowed_under_one_list_stays_allowed_under_the_other(self):
+		# Allowed while awaiting (online_payments, ref = invoice); the screenshot then
+		# made it an Unconfirmed receipt (payment_receipts, ref = receipt).
+		row = _allowance_row([{"key": "online_payments", "ref": "SI-1", "invoice": "SI-1"}])
+		result = self._collect([], allowance=gates.read_allowance(row))
+		by = {c["key"]: c["count"] for c in result["categories"]}
+		self.assertEqual(by["payment_receipts"], 0)
+		self.assertEqual(result["allowed"]["items"][0]["ref"], "RCPT-1")
+
+	def test_a_category_at_the_item_cap_is_never_allowed_away(self):
+		blockers = {
+			"enabled": True,
+			"blocked": True,
+			"total": gates.ITEM_LIMIT,
+			"categories": [
+				{
+					"key": "drawer_expenses",
+					"count": gates.ITEM_LIMIT,
+					"items": [gates._item(f"EXP-{i}", "x", "1") for i in range(gates.ITEM_LIMIT)],
+				}
+			],
+		}
+		allowance = {"keys": {("drawer_expenses", f"EXP-{i}"): None for i in range(gates.ITEM_LIMIT)}}
+		with patch(f"{GATES}.frappe", MagicMock()):
+			gates.apply_allowance(blockers, allowance)
+		self.assertTrue(blockers["blocked"])
+		self.assertEqual(blockers["total"], gates.ITEM_LIMIT)
+
 	def test_no_allowance_keeps_the_empty_shape(self):
 		result = self._collect([], allowance=None)
 		self.assertEqual(result["allowed"]["count"], 0)
@@ -1832,7 +1907,10 @@ class GrantAllowanceTests(_LiveRunMixin, unittest.TestCase):
 		self.assertEqual(values["custom_close_allowed_reason"], "courier stays out")
 		self.assertEqual(
 			_json.loads(values["custom_close_allowed_items"]),
-			[{"key": "negative_stock", "ref": "MANGO"}, {"key": "stock_movements", "ref": "H-1"}],
+			[
+				{"key": "negative_stock", "ref": "MANGO", "qty": -3.0},
+				{"key": "stock_movements", "ref": "H-1"},
+			],
 		)
 		opening.add_comment.assert_called_once()
 		fake.enqueue.assert_called_once()
