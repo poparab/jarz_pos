@@ -151,8 +151,8 @@ class TestSettings(unittest.TestCase):
 		self.assertTrue(settings["auto_consume"])
 		self.assertTrue(settings["alerts_enabled"])
 		self.assertEqual(settings["sheet_small"], 21)
-		self.assertEqual(settings["sheet_medium"], 21)
-		self.assertEqual(settings["sheet_large"], 18)
+		self.assertEqual(settings["sheet_medium"], 18)
+		self.assertEqual(settings["sheet_large"], 14)
 
 	def test_small_sheet_reads_its_own_setting(self):
 		with _settings(labels_per_sheet_small=24, labels_per_sheet_medium=21):

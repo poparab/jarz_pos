@@ -87,11 +87,11 @@ SEED_DEFAULTS: dict[str, Any] = {
 	"label_auto_consume_on_invoice": 1,
 	"label_alerts_enabled": 1,
 	# Sheet geometry + COGS posting. The print house lays out 21 labels on a
-	# Small sheet, 21 on a Medium sheet and 18 on a Large one; ordering happens
+	# Small sheet, 18 on a Medium sheet and 14 on a Large one (since 2026-12-10); ordering happens
 	# in sheets while stock is counted in labels.
 	"labels_per_sheet_small": 21,
-	"labels_per_sheet_medium": 21,
-	"labels_per_sheet_large": 18,
+	"labels_per_sheet_medium": 18,
+	"labels_per_sheet_large": 14,
 	"label_default_print_sheets": 2,
 	"label_post_cogs_journal": 1,
 	"label_printing_item": "Customer Label Printing",

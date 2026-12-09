@@ -627,7 +627,7 @@
    "non_negative": 1
   },
   {
-   "default": "21",
+   "default": "18",
    "description": "Labels on one printed sheet for Medium jars.",
    "fieldname": "labels_per_sheet_medium",
    "fieldtype": "Int",
@@ -635,7 +635,7 @@
    "non_negative": 1
   },
   {
-   "default": "18",
+   "default": "14",
    "description": "Labels on one printed sheet for Large jars.",
    "fieldname": "labels_per_sheet_large",
    "fieldtype": "Int",

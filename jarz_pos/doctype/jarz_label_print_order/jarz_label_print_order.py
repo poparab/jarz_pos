@@ -1,6 +1,6 @@
 """Jarz Label Print Order -- one batch of label sheets sent to the print house.
 
-Ordering happens in SHEETS (the print house's unit: 21 Medium labels or 18
+Ordering happens in SHEETS (the print house's unit: 18 Medium labels or 14
 Large per sheet) while stock is counted in labels, so this document owns the
 conversion: ``qty = qty_sheets x labels-per-sheet`` for the design's size.
 

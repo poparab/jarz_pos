@@ -1,8 +1,8 @@
 """Whitelisted API for B2B customer label stock (mobile app + Desk buttons).
 
 v2: one label per (customer, flavour item, storage location) -- a customer
-filled by two branches keeps a stock of each flavour at each; ordering in sheets (21 Small / 21
-Medium / 18 Large per sheet); a home storage location per label; and real money -- print
+filled by two branches keeps a stock of each flavour at each; ordering in sheets (21 Small / 18
+Medium / 14 Large per sheet); a home storage location per label; and real money -- print
 batches are billed on supplier Purchase Invoices into a Labels Inventory asset,
 and consumption drains that value into Label Cost (COGS) via Journal Entries
 posted by ``services.label_stock``.

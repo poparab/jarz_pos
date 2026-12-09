@@ -87,8 +87,8 @@ DEFAULT_BUFFER_DAYS = 3
 DEFAULT_USAGE_WINDOW_DAYS = 60
 #: Sheet geometry: what the print house fits on one sheet, by jar size.
 DEFAULT_SHEET_SMALL = 21
-DEFAULT_SHEET_MEDIUM = 21
-DEFAULT_SHEET_LARGE = 18
+DEFAULT_SHEET_MEDIUM = 18
+DEFAULT_SHEET_LARGE = 14
 DEFAULT_PRINT_SHEETS = 2
 #: Item groups that read as "Small" / "Large" for sheet-size purposes;
 #: everything else (including the known "Meduim" typo group) uses the Medium
@@ -236,7 +236,7 @@ def labels_per_sheet_for(label_row: dict[str, Any], *, settings: dict[str, Any] 
 	"""Labels on one printed sheet for this design.
 
 	The per-label override wins; otherwise the size decides — the print house
-	fits 21 Small, 21 Medium or 18 Large labels on a sheet. Size comes from the
+	fits 21 Small, 18 Medium or 14 Large labels on a sheet. Size comes from the
 	flavour item's group; Small and Large use their own sheet counts, and
 	anything that is neither is treated as Medium (which also covers the known
 	"Meduim" typo group).
