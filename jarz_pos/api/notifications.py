@@ -435,6 +435,8 @@ NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE = "negative_stock_reminder"
 SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE = "shift_close_reminder"
 #: A shift closed while online orders it dispatched were still awaiting payment.
 SHIFT_ONLINE_CARRIED_NOTIFICATION_TYPE = "shift_online_carried"
+#: A manager allowed one open shift to close over its open items (Shift Monitor).
+SHIFT_CLOSE_ALLOWED_NOTIFICATION_TYPE = "shift_close_allowed"
 #: Push types that belong on the approvals channel.
 APPROVAL_NOTIFICATION_TYPES = (
 	EXPENSE_APPROVAL_NOTIFICATION_TYPE,
@@ -451,6 +453,7 @@ APPROVAL_NOTIFICATION_TYPES = (
 	NEGATIVE_STOCK_REMINDER_NOTIFICATION_TYPE,
 	SHIFT_CLOSE_REMINDER_NOTIFICATION_TYPE,
 	SHIFT_ONLINE_CARRIED_NOTIFICATION_TYPE,
+	SHIFT_CLOSE_ALLOWED_NOTIFICATION_TYPE,
 )
 
 

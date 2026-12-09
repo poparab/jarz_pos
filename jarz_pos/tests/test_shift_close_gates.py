@@ -175,7 +175,7 @@ class CollectorTests(unittest.TestCase):
 	def test_shape_and_category_order(self):
 		result, _ = self._collect()
 		self.assertEqual([c["key"] for c in result["categories"]], list(gates.CATEGORY_KEYS))
-		self.assertEqual(set(result), {"enabled", "blocked", "total", "categories", "carried"})
+		self.assertEqual(set(result), {"enabled", "blocked", "total", "categories", "carried", "allowed"})
 		for cat in result["categories"]:
 			self.assertEqual(cat["count"], len(cat["items"]))
 			for item in cat["items"]:
@@ -1679,7 +1679,7 @@ class OnlineCarryCloseTests(_LiveRunMixin, unittest.TestCase):
 		):
 			result = end_shift("POS-OPE-1", [{"closing_amount": 100, "mode_of_payment": "Cash"}])
 		self.assertEqual(result["closing_entry"], "POS-CLO-1")
-		collect.assert_called_once_with("Dokki", SHIFT_START)
+		self.assertEqual(collect.call_args.args, ("Dokki", SHIFT_START))
 		record.assert_called_once()
 		self.assertIs(record.call_args.kwargs["blockers"], blockers)
 		self.assertEqual(record.call_args.kwargs["actor"], "staff@example.com")
@@ -1730,3 +1730,219 @@ class OnlineCarryCloseTests(_LiveRunMixin, unittest.TestCase):
 		self.assertEqual(push.call_args.args[0], ["belal@x"])
 		self.assertIn("23426", push.call_args.kwargs["body"])
 		self.assertEqual(push.call_args.kwargs["msg_type"], "shift_online_carried")
+
+
+# ---------------------------------------------------------------------------
+# Shift Monitor "Allow close": a manager lets ONE shift close over its open items
+# ---------------------------------------------------------------------------
+
+import json as _json
+
+
+def _allowance_row(keys, by="belal@x"):
+	return {
+		"name": "POS-OPE-1",
+		"pos_profile": "A",
+		"status": "Open",
+		"docstatus": 1,
+		"period_start_date": SHIFT_START,
+		"custom_close_allowed_by": by,
+		"custom_close_allowed_at": datetime(2026, 12, 9, 0, 40),
+		"custom_close_allowed_reason": "courier will not come back",
+		"custom_close_allowed_items": _json.dumps([{"key": k, "ref": r} for k, r in keys]),
+	}
+
+
+class AllowanceTests(unittest.TestCase):
+	def test_read_allowance_parses_the_snapshot(self):
+		allowance = gates.read_allowance(_allowance_row([("payment_receipts", "RCPT-1")]))
+		self.assertEqual(allowance["keys"], {("payment_receipts", "RCPT-1")})
+		self.assertEqual(allowance["by"], "belal@x")
+		self.assertEqual(allowance["at"], "2026-12-09T00:40:00")
+
+	def test_read_allowance_fails_closed(self):
+		for raw in (None, "", "not json", "{}", "[]", _json.dumps([{"key": "x"}])):
+			self.assertIsNone(gates.read_allowance({"custom_close_allowed_items": raw}), raw)
+		self.assertIsNone(gates.read_allowance(MagicMock()))
+
+	def _collect(self, keys, extra_tables=None, shift_start=SHIFT_START, allowance="row"):
+		tables = _tables()
+		tables.update(extra_tables or {})
+		fake = _CarryFake(
+			tables, {"A": []}, sql_rows=_online_rows(), pos_profile_warehouse={"A": "WH-A", "B": "WH-B"}
+		)
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}.single_flag", return_value=False):
+			if allowance == "row":
+				allowance = gates.read_allowance(_allowance_row(keys))
+			return gates.collect_close_blockers("A", shift_start, allowance=allowance)
+
+	def test_allowed_items_stop_blocking(self):
+		every = [
+			("negative_stock", "MANGO"),
+			("stock_movements", "H-1"),
+			("stock_movements", "H-2"),
+			("drawer_expenses", "EXP-1"),
+			("payment_receipts", "RCPT-1"),
+			("online_payments", "SI-7"),
+		]
+		result = self._collect(every)
+		self.assertFalse(result["blocked"])
+		self.assertEqual(result["total"], 0)
+		self.assertEqual(result["allowed"]["count"], 6)
+		self.assertEqual(result["allowed"]["by"], "belal@x")
+		self.assertEqual({(i["key"], i["ref"]) for i in result["allowed"]["items"]}, set(every))
+
+	def test_an_item_opened_after_the_allowance_still_blocks(self):
+		result = self._collect([("negative_stock", "MANGO"), ("stock_movements", "H-1")])
+		self.assertTrue(result["blocked"])
+		by = {c["key"]: c["count"] for c in result["categories"]}
+		self.assertEqual(by["negative_stock"], 0)
+		self.assertEqual(by["stock_movements"], 1)  # H-2 was not in the snapshot
+		self.assertEqual(result["total"], 4)
+		self.assertEqual(result["allowed"]["count"], 2)
+
+	def test_no_allowance_keeps_the_empty_shape(self):
+		result = self._collect([], allowance=None)
+		self.assertEqual(result["allowed"]["count"], 0)
+		self.assertTrue(result["blocked"])
+
+	def test_allowance_is_looked_up_from_the_open_shift(self):
+		row = _allowance_row([("negative_stock", "MANGO")])
+		result = self._collect(
+			[], extra_tables={"POS Opening Entry": [row]}, shift_start=None, allowance=None
+		)
+		self.assertEqual(result["allowed"]["count"], 1)
+		self.assertEqual(result["allowed"]["items"][0]["ref"], "MANGO")
+
+
+class GrantAllowanceTests(_LiveRunMixin, unittest.TestCase):
+	def test_grant_stores_every_open_item_comments_and_queues_one_push(self):
+		fake = _fake()
+		fake.db.get_value.side_effect = lambda *a, **k: "Belal"
+		opening = MagicMock()
+		opening.name, opening.pos_profile, opening.user = "POS-OPE-1", "Dokki", "hassan@x"
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}.now_datetime", return_value=SHIFT_START):
+			count = gates.grant_close_allowance(
+				opening=opening, blockers=_blocked(), actor="belal@x", reason="courier stays out"
+			)
+		self.assertEqual(count, 2)
+		doctype, name, values = fake.db.set_value.call_args.args
+		self.assertEqual((doctype, name), ("POS Opening Entry", "POS-OPE-1"))
+		self.assertEqual(values["custom_close_allowed_by"], "belal@x")
+		self.assertEqual(values["custom_close_allowed_reason"], "courier stays out")
+		self.assertEqual(
+			_json.loads(values["custom_close_allowed_items"]),
+			[{"key": "negative_stock", "ref": "MANGO"}, {"key": "stock_movements", "ref": "H-1"}],
+		)
+		opening.add_comment.assert_called_once()
+		fake.enqueue.assert_called_once()
+		self.assertEqual(fake.enqueue.call_args.kwargs["opener"], "hassan@x")
+
+	def test_alert_reaches_the_opener_managers_and_owner(self):
+		fake = _FakeFrappe({})
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch(f"{GATES}.resolve_recipients", return_value=["owner@x"]) as resolve,
+			patch("jarz_pos.api.notifications.send_push_to_users", return_value={"ok": True}) as push,
+		):
+			gates.send_close_allowed_alert(
+				"Dokki", "POS-OPE-1", "hassan@x", "belal@x", "r", {"payment_receipts": 1}
+			)
+		self.assertEqual(resolve.call_args.kwargs, {"managers": True, "owner": True, "exclude": "belal@x"})
+		self.assertEqual(push.call_args.args[0], ["hassan@x", "owner@x"])
+		self.assertEqual(push.call_args.kwargs["msg_type"], "shift_close_allowed")
+
+	def test_record_allowed_close_notes_the_closing_entry(self):
+		closing = MagicMock()
+		blockers = _clear()
+		blockers["allowed"] = {
+			"count": 1,
+			"items": [{**gates._item("MANGO", "Mango Jar", "-3"), "key": "negative_stock"}],
+			"by": "belal@x",
+			"by_name": "Belal",
+			"at": "2026-12-09T00:40:00",
+			"reason": "r",
+		}
+		with patch(f"{GATES}.frappe", _fake()):
+			gates.record_allowed_close(closing=closing, blockers=blockers)
+		closing.add_comment.assert_called_once()
+		self.assertIn("Belal", closing.add_comment.call_args.args[1])
+		self.assertIn("MANGO", closing.add_comment.call_args.args[1])
+
+
+class AllowShiftCloseEndpointTests(unittest.TestCase):
+	def _call(self, collect_results, reason="courier stays out", columns=True, status="Open"):
+		from jarz_pos.api.shift import allow_shift_close
+
+		mock_frappe = _frappe_mock("belal@x")
+		opening, _ = _shift_world(mock_frappe)
+		opening.status = status
+		opening.period_start_date = SHIFT_START
+		mock_frappe._dict.side_effect = lambda d: d
+		with (
+			patch("jarz_pos.api.shift.frappe", mock_frappe),
+			patch("jarz_pos.api.manager._ensure_shift_monitor_access") as access,
+			patch("jarz_pos.utils.access_control.ensure_profile_scoped_invoice_access") as scope,
+			patch(f"{GATES}.allowance_columns_available", return_value=columns),
+			patch(f"{GATES}.read_allowance", return_value=None),
+			patch(f"{GATES}.collect_close_blockers", side_effect=collect_results) as collect,
+			patch(f"{GATES}.grant_close_allowance", return_value=2) as grant,
+		):
+			result = allow_shift_close("POS-OPE-1", reason)
+		return result, grant, collect, access, scope
+
+	def test_grants_when_blocked_and_returns_the_new_blockers(self):
+		after = _clear()
+		after["allowed"] = {"count": 2, "by_name": "Belal", "at": "2026-12-09T00:40:00"}
+		result, grant, collect, access, scope = self._call([_blocked(), _blocked(), after])
+		access.assert_called_once()
+		scope.assert_called_once()
+		grant.assert_called_once()
+		self.assertEqual(grant.call_args.kwargs["actor"], "belal@x")
+		self.assertEqual(grant.call_args.kwargs["reason"], "courier stays out")
+		# The snapshot is taken with NO allowance applied.
+		self.assertNotIn("allowance", collect.call_args_list[1].kwargs)
+		self.assertEqual(result["allowed_count"], 2)
+		self.assertIs(result["close_blockers"], after)
+
+	def test_refuses_when_nothing_blocks(self):
+		with self.assertRaises(Exception) as ctx:
+			self._call([_clear()])
+		self.assertIn("Nothing is blocking", str(ctx.exception))
+
+	def test_refuses_without_a_reason(self):
+		with self.assertRaises(Exception):
+			self._call([_blocked()], reason=" a ")
+
+	def test_refuses_a_closed_shift_and_a_premigrate_server(self):
+		with self.assertRaises(Exception):
+			self._call([_blocked()], status="Closed")
+		with self.assertRaises(Exception):
+			self._call([_blocked()], columns=False)
+
+
+class AllowedCloseWiringTests(unittest.TestCase):
+	def test_end_shift_under_an_allowance_closes_and_notes_it(self):
+		from jarz_pos.api.shift import end_shift
+
+		mock_frappe = _frappe_mock()
+		opening, closing = _shift_world(mock_frappe)
+		opening.period_start_date = SHIFT_START
+		blockers = _clear()
+		blockers["allowed"] = {"count": 1, "items": [{"key": "negative_stock", "ref": "MANGO"}]}
+		ps = CloseShiftWiringTests._patches(None, mock_frappe, closing, blockers)
+		with (
+			ps[0],
+			ps[1],
+			ps[2],
+			ps[3],
+			ps[4],
+			ps[5],
+			ps[6],
+			ps[7],
+			patch("jarz_pos.api.shift._throw_if_shift_has_unsettled_courier_transactions"),
+			patch("jarz_pos.api.shift.shift_close_gates.record_allowed_close") as record,
+		):
+			result = end_shift("POS-OPE-1", [{"closing_amount": 100, "mode_of_payment": "Cash"}])
+		self.assertEqual(result["closing_entry"], "POS-CLO-1")
+		record.assert_called_once_with(closing=closing, blockers=blockers)

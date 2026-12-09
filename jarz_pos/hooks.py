@@ -56,6 +56,9 @@ fixtures = [
 					# this app reads. Listing it here too would make two apps import the same
 					# fields on every migrate, with last-writer-wins deciding the definition.
 					"POS Profile",
+					# Shift Monitor "Allow close": who allowed a shift to close over open
+					# items, when, why, and which items (services.shift_close_gates).
+					"POS Opening Entry",
 				],
 			]
 		],

@@ -24,6 +24,11 @@ screenshot plus a manager checking the bank -- nothing the closer can do at
 recorded on the shift, and pushed to the managers. It carries ONCE: the next
 shift did not dispatch it, so it blocks that shift's close like any other item.
 
+A manager can also ALLOW one open shift to close over its open items (Shift
+Monitor, :func:`grant_close_allowance`). The allowance is a snapshot of the items
+open at that moment, stored on the POS Opening Entry; the opener then closes as
+usual. Anything that opens after the snapshot still blocks.
+
 The emergency switch is ``Jarz POS Settings.disable_shift_close_gates``. It is read
 through ``single_flag`` so that "never written" means blocking ON: a Single ignores
 the default of a Check field added after the row was created.
@@ -31,6 +36,7 @@ the default of a Check field added after the row was created.
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
@@ -395,19 +401,116 @@ def collect_online_payments(pos_profile: str) -> list[dict[str, Any]]:
 CARRYABLE_CATEGORIES = ("payment_receipts", "online_payments")
 
 
-def _open_shift_start(pos_profile: str) -> Any:
-	"""``period_start_date`` of the branch's open shift, or None."""
+ALLOWANCE_ITEMS_FIELD = "custom_close_allowed_items"
+ALLOWANCE_FIELDS = (
+	"custom_close_allowed_by",
+	"custom_close_allowed_at",
+	"custom_close_allowed_reason",
+	ALLOWANCE_ITEMS_FIELD,
+)
+
+
+def allowance_columns_available() -> bool:
+	"""The allowance fields exist (False in CI and in the deploy window before migrate)."""
+	try:
+		return bool(frappe.db.has_column("POS Opening Entry", ALLOWANCE_ITEMS_FIELD))
+	except Exception:
+		return False
+
+
+def _open_shift_row(pos_profile: str) -> dict[str, Any] | None:
+	"""The branch's open shift: ``period_start_date`` plus the allowance fields when present."""
+	fields = ["name", "period_start_date"]
+	if allowance_columns_available():
+		fields += list(ALLOWANCE_FIELDS)
 	try:
 		rows = frappe.get_all(
 			"POS Opening Entry",
 			filters={"pos_profile": pos_profile, "status": "Open", "docstatus": 1},
-			fields=["period_start_date"],
+			fields=fields,
 			order_by="period_start_date desc",
 			limit_page_length=1,
 		)
 	except Exception:
 		return None
-	return (rows[0].get("period_start_date") if rows else None) or None
+	return rows[0] if rows else None
+
+
+def _field(source: Any, fieldname: str) -> Any:
+	if source is None:
+		return None
+	if isinstance(source, dict):
+		return source.get(fieldname)
+	return getattr(source, fieldname, None)
+
+
+def read_allowance(source: Any) -> dict[str, Any] | None:
+	"""The close allowance stored on a POS Opening Entry (doc or row), or None.
+
+	Fails closed: anything unreadable means "no allowance", so the items block.
+	"""
+	raw = _field(source, ALLOWANCE_ITEMS_FIELD)
+	if not isinstance(raw, str) or not raw.strip():
+		return None
+	try:
+		parsed = json.loads(raw)
+	except Exception:
+		return None
+	keys = set()
+	for entry in parsed if isinstance(parsed, list) else []:
+		if isinstance(entry, dict) and entry.get("key") and entry.get("ref") not in (None, ""):
+			keys.add((str(entry["key"]), str(entry["ref"])))
+	if not keys:
+		return None
+	by = _field(source, "custom_close_allowed_by")
+	return {
+		"keys": keys,
+		"by": by if isinstance(by, str) else None,
+		"at": _iso(_field(source, "custom_close_allowed_at")),
+		"reason": str(_field(source, "custom_close_allowed_reason") or ""),
+	}
+
+
+def _empty_allowed() -> dict[str, Any]:
+	return {"count": 0, "items": [], "by": None, "by_name": None, "at": None, "reason": None}
+
+
+def apply_allowance(blockers: dict[str, Any], allowance: dict[str, Any] | None) -> dict[str, Any]:
+	"""Move the items *allowance* covers out of the blocking categories, in place."""
+	blockers["allowed"] = _empty_allowed()
+	if not allowance or not allowance.get("keys"):
+		return blockers
+	keys = allowance["keys"]
+	allowed: list[dict[str, Any]] = []
+	total = 0
+	for cat in blockers.get("categories") or []:
+		kept = []
+		for it in cat.get("items") or []:
+			if (cat["key"], str(it.get("ref") or "")) in keys:
+				allowed.append({**it, "key": cat["key"]})
+			else:
+				kept.append(it)
+		cat["items"] = kept
+		cat["count"] = len(kept)
+		total += len(kept)
+	by = allowance.get("by")
+	by_name = None
+	if by:
+		try:
+			by_name = frappe.db.get_value("User", by, "full_name") or by
+		except Exception:
+			by_name = by
+	blockers["allowed"] = {
+		"count": len(allowed),
+		"items": allowed,
+		"by": by,
+		"by_name": by_name,
+		"at": allowance.get("at"),
+		"reason": allowance.get("reason"),
+	}
+	blockers["total"] = total
+	blockers["blocked"] = bool(blockers.get("enabled") and total > 0)
+	return blockers
 
 
 def online_dispatched_since(pos_profile: str, shift_start: Any) -> set[str]:
@@ -437,12 +540,16 @@ def online_dispatched_since(pos_profile: str, shift_start: Any) -> set[str]:
 	return {r["name"] for r in rows or [] if r.get("name")}
 
 
-def collect_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[str, Any]:
+def collect_close_blockers(
+	pos_profile: str, shift_start: Any = None, *, allowance: dict[str, Any] | None = None
+) -> dict[str, Any]:
 	"""Everything open on *pos_profile* that stops its shift from closing.
 
-	*shift_start* is the open shift's ``period_start_date`` (looked up when not
-	given). Online orders dispatched since then and still awaiting payment are
-	moved out of the blocking categories into ``carried`` -- see the module doc.
+	*shift_start* is the open shift's ``period_start_date``; *allowance* is
+	:func:`read_allowance` of that shift. When *shift_start* is not given both are
+	looked up from the branch's open shift. Online orders dispatched since the
+	start and still awaiting payment move into ``carried``; items a manager
+	allowed move into ``allowed`` -- see the module doc.
 
 	A failing category query is logged and counted as empty: a broken query must
 	not lock every branch out of closing -- that is what the emergency switch is
@@ -457,8 +564,14 @@ def collect_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[st
 	)
 	enabled = gates_enabled()
 	in_flight: set[str] = set()
+	start = shift_start
+	if not start:
+		row = _open_shift_row(pos_profile)
+		if row:
+			start = row.get("period_start_date")
+			if allowance is None:
+				allowance = read_allowance(row)
 	try:
-		start = shift_start or _open_shift_start(pos_profile)
 		in_flight = online_dispatched_since(pos_profile, start) if start else set()
 	except Exception:
 		_safe_log("shift_close_gates_carry_failed")
@@ -486,23 +599,31 @@ def collect_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[st
 			items = kept
 		total += len(items)
 		categories.append({"key": key, "count": len(items), "items": items})
-	return {
+	blockers = {
 		"enabled": enabled,
 		"blocked": bool(enabled and total > 0),
 		"total": total,
 		"categories": categories,
 		"carried": {"count": len(carried), "items": carried},
 	}
+	try:
+		return apply_allowance(blockers, allowance)
+	except Exception:
+		_safe_log("shift_close_gates_allowance_failed")
+		blockers["allowed"] = _empty_allowed()
+		return blockers
 
 
 def counts_of(blockers: dict[str, Any]) -> dict[str, int]:
 	return {c["key"]: int(c.get("count") or 0) for c in (blockers.get("categories") or [])}
 
 
-def safe_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[str, Any]:
+def safe_close_blockers(
+	pos_profile: str, shift_start: Any = None, *, allowance: dict[str, Any] | None = None
+) -> dict[str, Any]:
 	"""``collect_close_blockers`` for read-only screens: never raises."""
 	try:
-		return collect_close_blockers(pos_profile, shift_start)
+		return collect_close_blockers(pos_profile, shift_start, allowance=allowance)
 	except Exception:
 		_safe_log("shift_close_gates_collect_failed")
 		return {
@@ -511,6 +632,7 @@ def safe_close_blockers(pos_profile: str, shift_start: Any = None) -> dict[str, 
 			"total": 0,
 			"categories": [{"key": k, "count": 0, "items": []} for k in CATEGORY_KEYS],
 			"carried": {"count": 0, "items": []},
+			"allowed": _empty_allowed(),
 		}
 
 
@@ -916,6 +1038,120 @@ def send_online_carry_alert(
 	except Exception:
 		_safe_log("shift_online_carry_alert_failed")
 		return {"ok": False, "status": "failed_exception"}
+
+
+def grant_close_allowance(*, opening, blockers: dict[str, Any], actor: str, reason: str) -> int:
+	"""Store a manager's "allow close" for *opening*: a snapshot of every item open now.
+
+	*blockers* must be collected WITHOUT any allowance, so a second grant covers
+	whatever the first one did plus anything opened since. Returns the count.
+	"""
+	snapshot = [
+		{"key": cat["key"], "ref": str(it.get("ref") or "")}
+		for cat in blockers.get("categories") or []
+		for it in cat.get("items") or []
+		if it.get("ref") not in (None, "")
+	]
+	now = now_datetime()
+	frappe.db.set_value(
+		"POS Opening Entry",
+		opening.name,
+		{
+			"custom_close_allowed_by": actor,
+			"custom_close_allowed_at": now,
+			"custom_close_allowed_reason": reason,
+			ALLOWANCE_ITEMS_FIELD: json.dumps(snapshot, ensure_ascii=False),
+		},
+		update_modified=False,
+	)
+	try:
+		actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+		lines = [
+			f"{actor_name} ({actor}) allowed this shift to close with {len(snapshot)} open item(s).",
+			f"Reason: {reason}",
+		]
+		for cat in blockers.get("categories") or []:
+			if not cat.get("count"):
+				continue
+			label = CATEGORY_LABELS.get(cat["key"], (cat["key"],))[0]
+			lines.append(f"<b>{label} ({cat['count']})</b>")
+			for it in cat.get("items") or []:
+				lines.append(f"- {it.get('ref')} · {it.get('label')} · {it.get('detail')}")
+		opening.add_comment("Comment", "<br>".join(lines))
+	except Exception:
+		_safe_log("shift_close_allowance_audit_failed")
+	try:
+		if not _test_run_suppresses("shift_close_allowed"):
+			frappe.enqueue(
+				"jarz_pos.services.shift_close_gates.send_close_allowed_alert",
+				queue="short",
+				enqueue_after_commit=True,
+				pos_profile=opening.pos_profile,
+				opening_entry=opening.name,
+				opener=opening.user,
+				actor=actor,
+				reason=reason,
+				counts=counts_of(blockers),
+			)
+	except Exception:
+		_safe_log("shift_close_allowance_enqueue_failed")
+	return len(snapshot)
+
+
+def send_close_allowed_alert(
+	pos_profile: str,
+	opening_entry: str,
+	opener: str,
+	actor: str,
+	reason: str,
+	counts: dict[str, int],
+) -> dict[str, Any]:
+	"""Worker: tell the opener they can close now, and the owner + managers who allowed it."""
+	try:
+		from jarz_pos.api.notifications import SHIFT_CLOSE_ALLOWED_NOTIFICATION_TYPE, send_push_to_users
+
+		recipients = set(resolve_recipients(pos_profile, managers=True, owner=True, exclude=actor))
+		if opener and opener != actor:
+			recipients.add(opener)
+		actor_name = frappe.db.get_value("User", actor, "full_name") or actor
+		summary = "، ".join(
+			f"{CATEGORY_LABELS[k][1]}: {n}" for k, n in (counts or {}).items() if k in CATEGORY_LABELS and n
+		)
+		body = f"{pos_profile} · سمح {actor_name} بإغلاق الوردية رغم البنود المفتوحة · {summary}"
+		if reason:
+			body += f" · السبب: {reason}"
+		return send_push_to_users(
+			sorted(recipients),
+			msg_type=SHIFT_CLOSE_ALLOWED_NOTIFICATION_TYPE,
+			title="مسموح بإغلاق الوردية",
+			body=body,
+			notification_id=f"shift_close_allowed:{opening_entry}",
+			context="shift_close_allowed",
+			extra={"pos_profile": pos_profile, "opening_entry": opening_entry},
+		)
+	except Exception:
+		_safe_log("shift_close_allowed_alert_failed")
+		return {"ok": False, "status": "failed_exception"}
+
+
+def record_allowed_close(*, closing, blockers: dict[str, Any]) -> None:
+	"""The opener closed under a manager's allowance: note it on the closing entry. Never raises."""
+	allowed = (blockers or {}).get("allowed") or {}
+	items = allowed.get("items") or []
+	if not items:
+		return
+	try:
+		lines = [
+			f"Closed with {len(items)} open item(s) allowed by "
+			f"{allowed.get('by_name') or allowed.get('by')} at {allowed.get('at')}.",
+			f"Reason: {allowed.get('reason') or ''}",
+		]
+		for it in items:
+			label = CATEGORY_LABELS.get(it.get("key"), (it.get("key"),))[0]
+			lines.append(f"- {label}: {it.get('ref')} · {it.get('label')} · {it.get('detail')}")
+		closing.add_comment("Comment", "<br>".join(lines))
+	except Exception:
+		_safe_log("shift_close_allowed_record_failed")
 
 
 # ---------------------------------------------------------------------------

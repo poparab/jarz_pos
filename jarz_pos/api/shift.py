@@ -720,7 +720,11 @@ def get_shift_summary(pos_opening_entry: str):
 		end_date=now_datetime(),
 	)
 	courier_close_block = _get_shift_courier_close_block(opening.pos_profile)
-	close_blockers = shift_close_gates.safe_close_blockers(opening.pos_profile, opening.period_start_date)
+	close_blockers = shift_close_gates.safe_close_blockers(
+		opening.pos_profile,
+		opening.period_start_date,
+		allowance=shift_close_gates.read_allowance(opening),
+	)
 
 	sales_vouchers = {
 		row.get("voucher_no")
@@ -1026,7 +1030,11 @@ def _close_shift(
 		frappe.throw(_("Selected POS Opening Entry should be open."), title=_("Invalid Opening Entry"))
 
 	# Checked before any courier handling so a refusal has no side effects.
-	close_blockers = shift_close_gates.collect_close_blockers(opening.pos_profile, opening.period_start_date)
+	close_blockers = shift_close_gates.collect_close_blockers(
+		opening.pos_profile,
+		opening.period_start_date,
+		allowance=shift_close_gates.read_allowance(opening),
+	)
 	override_blockers = None
 	if close_blockers.get("blocked"):
 		if close_blockers_override_by:
@@ -1109,6 +1117,10 @@ def _close_shift(
 			actor=close_blockers_override_by,
 			reason=reason,
 		)
+
+	# A manager allowed these items in Shift Monitor; say so on the closing entry.
+	if (close_blockers.get("allowed") or {}).get("items"):
+		shift_close_gates.record_allowed_close(closing=closing, blockers=close_blockers)
 
 	# Online orders this shift dispatched and nobody could confirm yet: they did
 	# not hold the close, so leave the trail and put them in front of a manager.
@@ -1486,8 +1498,71 @@ def get_force_close_preview(pos_opening_entry: str) -> dict[str, Any]:
 		"account": account,
 		"courier_block": courier_block,
 		"close_blockers": shift_close_gates.safe_close_blockers(
-			opening.pos_profile, opening.period_start_date
+			opening.pos_profile,
+			opening.period_start_date,
+			allowance=shift_close_gates.read_allowance(opening),
 		),
+	}
+
+
+@frappe.whitelist(allow_guest=False, methods=["POST"])
+def allow_shift_close(pos_opening_entry: str, reason: str | None = None) -> dict[str, Any]:
+	"""Let the opener of ONE open shift close it over the branch's open items.
+
+	A shift-monitor manager, on a branch they are assigned to, writes a reason;
+	the items open right now are stored on the POS Opening Entry, and the opener
+	then closes as usual with their own blind count. Anything that opens after
+	this call still blocks. The opener, the managers and the owner are pushed.
+	"""
+	from jarz_pos.api.manager import _ensure_shift_monitor_access
+	from jarz_pos.utils.access_control import ensure_profile_scoped_invoice_access
+
+	if not pos_opening_entry:
+		frappe.throw(_("POS Opening Entry is required"))
+	reason = (reason or "").strip()
+	if len(reason) < 3:
+		frappe.throw(_("Write the reason for allowing this shift to close (at least 3 characters)."))
+
+	_ensure_shift_monitor_access()
+	opening = frappe.get_doc("POS Opening Entry", pos_opening_entry)
+	ensure_profile_scoped_invoice_access(
+		frappe._dict({"custom_kanban_profile": opening.pos_profile}),
+		action_label="allowing a shift to close on this branch",
+	)
+	if opening.status != "Open" or opening.docstatus != 1:
+		frappe.throw(_("This shift is not open."), title=_("Invalid Opening Entry"))
+	if not shift_close_gates.allowance_columns_available():
+		frappe.throw(_("Allowing a close is not available yet on this server (pending migrate)."))
+
+	current = shift_close_gates.collect_close_blockers(
+		opening.pos_profile,
+		opening.period_start_date,
+		allowance=shift_close_gates.read_allowance(opening),
+	)
+	if not current.get("blocked"):
+		frappe.throw(_("Nothing is blocking this shift. It can be closed as usual."))
+
+	# Everything open now, with no allowance applied, so a second grant still
+	# covers what the first one did.
+	raw = shift_close_gates.collect_close_blockers(opening.pos_profile, opening.period_start_date)
+	actor = frappe.session.user
+	count = shift_close_gates.grant_close_allowance(opening=opening, blockers=raw, actor=actor, reason=reason)
+	opening.reload()
+	after = shift_close_gates.collect_close_blockers(
+		opening.pos_profile,
+		opening.period_start_date,
+		allowance=shift_close_gates.read_allowance(opening),
+	)
+	allowed = after.get("allowed") or {}
+	return {
+		"success": True,
+		"opening_entry": opening.name,
+		"pos_profile": opening.pos_profile,
+		"allowed_count": count,
+		"allowed_by": actor,
+		"allowed_by_name": allowed.get("by_name") or actor,
+		"allowed_at": allowed.get("at"),
+		"close_blockers": after,
 	}
 
 
