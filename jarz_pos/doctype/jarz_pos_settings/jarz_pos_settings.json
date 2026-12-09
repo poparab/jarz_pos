@@ -48,6 +48,7 @@
   "require_address_pin_for_delivery",
   "require_delivery_code",
   "enforce_courier_action_gate",
+  "require_photo_on_failed_delivery",
   "column_break_courier_launch",
   "courier_action_radius_m",
   "courier_action_max_fix_age_sec",
@@ -427,6 +428,13 @@
    "fieldname": "enforce_courier_action_gate",
    "fieldtype": "Check",
    "label": "Enforce Courier Action Gate"
+  },
+  {
+   "default": "0",
+   "description": "The courier must take a photo with the camera before marking a delivery as failed. Stops fake 'customer unavailable' reports. Read by the courier app backend; supervisors are exempt. Instant rollback lever: no deploy, no restart.",
+   "fieldname": "require_photo_on_failed_delivery",
+   "fieldtype": "Check",
+   "label": "Require Photo On Failed Delivery"
   },
   {
    "fieldname": "column_break_courier_launch",
@@ -989,7 +997,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-08 12:00:00.000000",
+ "modified": "2026-12-10 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",
