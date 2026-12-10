@@ -357,7 +357,7 @@ def ensure_open_shift(pos_profile: str, *, action_label: str) -> None:
 	back-office users configured without the flag are unaffected.
 
 	Never for the Factory Desk: the desk has no shift at all (owner,
-	2026-12-10; a weekly till count replaces it), so a shift could never be
+	2026-12-10; its cash goes to the regular cash account), so a shift could never be
 	open and every desk action would be refused. Checked after the user flag so
 	a user who needs no shift costs no extra read (feature factory-desk).
 	"""

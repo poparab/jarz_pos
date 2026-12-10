@@ -173,6 +173,64 @@ class TestManagerAPI(unittest.TestCase):
 			{"success": True, "branches": [{"name": "Dokki", "title": "Dokki"}]},
 		)
 
+	def _dashboard_with(self, profiles, desks):
+		"""Run get_manager_dashboard_summary over ``profiles`` with ``desks`` as the desk rows.
+
+		Every profile, the desk included, resolves to a cash account: since
+		7bee5be the desk resolves to the company's regular ``Cash - J``, which is
+		exactly why it must not reach the dashboard (feature factory-desk).
+		"""
+		from jarz_pos.api.manager import get_manager_dashboard_summary
+		from jarz_pos.utils import branches as br
+
+		accounts = {"Dokki": "Dokki Cash - J", "Nasr city": "Nasr city Cash - J", "Factory Desk": "Cash - J"}
+		balances = {"Dokki Cash - J": 100.0, "Nasr city Cash - J": 50.0, "Cash - J": 250000.0}
+		cash_lookups = []
+
+		def _cash_account(profile, company):
+			cash_lookups.append(profile)
+			return accounts[profile]
+
+		br.clear_cache()
+		self.addCleanup(br.clear_cache)
+		with (
+			patch.object(br, "_read_desk_rows", return_value=dict(desks)),
+			patch("jarz_pos.api.manager._ensure_manager_dashboard_access"),
+			patch("jarz_pos.api.manager._current_user_allowed_profiles", return_value=list(profiles)),
+			patch("jarz_pos.api.manager.get_pos_cash_account", side_effect=_cash_account),
+			patch(
+				"jarz_pos.api.manager.get_balance_on",
+				side_effect=lambda account, date, company: balances[account],
+			),
+			patch(
+				"jarz_pos.services.courier_carry.get_carried_balances",
+				return_value=dict(_EMPTY_COURIER_OUTSTANDING),
+			),
+			patch("jarz_pos.services.branch_cash_projection.project_today_cash", return_value={}),
+		):
+			result = get_manager_dashboard_summary(company="JARZ")
+		return result, cash_lookups
+
+	def test_get_manager_dashboard_summary_leaves_out_the_factory_desk(self):
+		"""A manager who is a desk member must not see the company's whole cash as a desk row."""
+		desk_on = {"Factory Desk": {"disabled": False, "warehouse": "Finished Goods - J"}}
+
+		result, cash_lookups = self._dashboard_with(["Dokki", "Factory Desk", "Nasr city"], desk_on)
+
+		self.assertTrue(result["success"])
+		self.assertEqual(["Dokki", "Nasr city"], [row["name"] for row in result["branches"]])
+		self.assertNotIn("Factory Desk", cash_lookups)
+		self.assertAlmostEqual(150.0, result["total_balance"], places=2)
+		self.assertAlmostEqual(150.0, result["total_combined_balance"], places=2)
+		self.assertAlmostEqual(150.0, result["total_expected_end_of_day"], places=2)
+
+	def test_get_manager_dashboard_summary_unchanged_without_a_desk(self):
+		"""With no desk on the site every assigned branch is still listed and summed."""
+		result, _ = self._dashboard_with(["Dokki", "Nasr city"], {})
+
+		self.assertEqual(["Dokki", "Nasr city"], [row["name"] for row in result["branches"]])
+		self.assertAlmostEqual(150.0, result["total_balance"], places=2)
+
 	def test_get_manager_orders_structure(self):
 		"""Test that get_manager_orders returns correct structure."""
 		from jarz_pos.api.manager import get_manager_orders

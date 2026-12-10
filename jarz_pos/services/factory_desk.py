@@ -45,7 +45,6 @@ DESK_PROFILE_NAME = "Factory Desk"
 DESK_TILL_NAME = DESK_PROFILE_NAME
 SETTINGS = _ff.SETTINGS
 SETTING_ENABLED = "factory_desk_enabled"
-TILL_COUNT_DOCTYPE = "Jarz Till Count"
 
 #: Scalar POS Profile fields copied from a branch so the desk invoices, prices
 #: and posts exactly like one. The shift location and the members are NOT
@@ -77,8 +76,6 @@ _COPIED_FIELDS = (
 
 #: Board states whose goods will never leave (same as phase 1).
 _CLOSED_STATES = ("Cancelled", "Returned")
-
-MAX_TILL_COUNTS = 100
 
 #: A desk order booked with a date only covers the working day: 10:00 for 12 h.
 DESK_DAY_START = "10:00:00"

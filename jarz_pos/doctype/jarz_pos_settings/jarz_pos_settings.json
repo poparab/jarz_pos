@@ -1010,7 +1010,7 @@
   },
   {
    "default": "0",
-   "description": "Factory Desk: B2B Supply orders booked on the \"Factory Desk\" POS Profile ship from the store above, with their own board and till and no shift. While on, a NEW branch order can no longer use \"Ship from factory\". Switched from the app (Factory settings); switching off is refused while desk orders await dispatch.",
+   "description": "Factory Desk: B2B Supply orders booked on the \"Factory Desk\" POS Profile ship from the store above, with their own board and no shift; their cash goes to the regular cash account. While on, a NEW branch order can no longer use \"Ship from factory\". Switched from the app (Factory settings); switching off is refused while desk orders await dispatch.",
    "fieldname": "factory_desk_enabled",
    "fieldtype": "Check",
    "label": "Factory Desk Enabled",

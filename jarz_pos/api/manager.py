@@ -4205,6 +4205,14 @@ def get_manager_dashboard_summary(company: str | None = None) -> dict[str, Any]:
 			),
 		}
 
+	# The Factory Desk has no cash account of its own since 7bee5be: its profile
+	# resolves to the company's regular cash account, so a desk row would show
+	# (and add to the total) the whole company's cash. Branches only here
+	# (feature factory-desk).
+	from jarz_pos.utils.branches import exclude_desks
+
+	profiles = exclude_desks(profiles)
+
 	# Try to get company if not given
 	if not company:
 		try:
