@@ -856,6 +856,29 @@ class TestDeskBooking(_Base):
 		self.assertIsNone(self._endpoint(form))
 		self.assertNotIn("delivery_end_datetime", form)
 
+	def test_desk_midnight_without_end_is_date_only(self):
+		# The app's desk cart sends a date-only order as "<date> 00:00:00", no end.
+		self.use(DESK_ON)
+		form = {"cart_json": "[]", "customer_name": "Shop", "pos_profile_name": DESK,
+			"required_delivery_datetime": "2026-12-20 00:00:00"}
+		self.assertEqual("2026-12-20 10:00:00", self._endpoint(form))
+		self.assertEqual("2026-12-20 22:00:00", form["delivery_end_datetime"])
+
+	def test_desk_midnight_with_end_is_kept(self):
+		self.use(DESK_ON)
+		form = {"cart_json": "[]", "customer_name": "Shop", "pos_profile_name": DESK,
+			"required_delivery_datetime": "2026-12-20 00:00:00",
+			"delivery_end_datetime": "2026-12-20 02:00:00"}
+		self.assertEqual("2026-12-20 00:00:00", self._endpoint(form))
+		self.assertEqual("2026-12-20 02:00:00", form["delivery_end_datetime"])
+
+	def test_branch_midnight_is_unchanged(self):
+		self.use(DESK_ON)
+		form = {"cart_json": "[]", "customer_name": "Shop", "pos_profile_name": "Dokki",
+			"required_delivery_datetime": "2026-12-20 00:00:00"}
+		self.assertEqual("2026-12-20 00:00:00", self._endpoint(form))
+		self.assertNotIn("delivery_end_datetime", form)
+
 	def test_date_only_window_is_ten_to_ten(self):
 		self.assertEqual(("2026-12-20 10:00:00", "2026-12-20 22:00:00"), fd.date_only_window("2026-12-20"))
 		self.assertEqual(43200, fd.DESK_DAY_SECONDS)

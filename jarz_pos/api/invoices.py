@@ -37,6 +37,24 @@ def _is_truthy_flag(value) -> bool:
 	return bool(value)
 
 
+def _is_desk_date_only(pos_profile: str | None, required_delivery_datetime) -> bool:
+	"""A Factory Desk order sent as midnight with no end or duration = "date only".
+
+	Branch orders never match (slot grid untouched); a desk order with an explicit
+	window carries ``delivery_end_datetime`` / ``delivery_duration`` and keeps it.
+	"""
+	value = str(required_delivery_datetime or "").strip()
+	if not value:
+		return False
+	if not (len(value) == 10 or value[10:].strip() in {"00:00:00", "00:00"}):
+		return False
+	if frappe.form_dict.get("delivery_end_datetime") or frappe.form_dict.get("delivery_duration"):
+		return False
+	from jarz_pos.utils.branches import is_factory_desk
+
+	return bool(is_factory_desk(pos_profile))
+
+
 def _guard_branch_sale(pos_profile: str | None, *, action_label: str) -> None:
 	"""Assert the selling branch belongs to this user and currently has a shift."""
 	profile = str(pos_profile or "").strip()
@@ -227,6 +245,14 @@ RAW PARAMETERS:
 					frappe.form_dict.get("delivery_end_datetime") or frappe.form_dict.get("delivery_duration")
 				):
 					frappe.form_dict["delivery_end_datetime"] = day_end
+		elif _is_desk_date_only(pos_profile_name, required_delivery_datetime):
+			# The app's desk cart sends a date-only order as
+			# ``required_delivery_datetime = "<date> 00:00:00"`` with no end: same
+			# working-day window as the ``delivery_date`` form above.
+			from jarz_pos.services.factory_desk import date_only_window
+
+			required_delivery_datetime, day_end = date_only_window(str(required_delivery_datetime)[:10])
+			frappe.form_dict["delivery_end_datetime"] = day_end
 
 		# Call the refactored service function
 		result = _create_invoice(
