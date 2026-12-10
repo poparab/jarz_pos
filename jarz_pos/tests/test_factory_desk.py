@@ -933,6 +933,9 @@ class TestTillCount(_Base):
 		self.p(fd, "_balance", return_value=balance)
 		self.p(fd, "_over_short_account", return_value=OVER_SHORT)
 		self.p(fd, "_full_name", return_value="Manager")
+		# frappe.db.sql is patched below, so a real nowdate() would read the system
+		# timezone through it and try to cache the MagicMock it gets back.
+		self.p(frappe.utils, "nowdate", return_value="2026-12-10")
 		self.lock = self.p(frappe.db, "sql")
 		self.count_doc = None
 
@@ -940,7 +943,9 @@ class TestTillCount(_Base):
 			# Real Frappe (CI) also calls get_doc with a doctype name string from
 			# inside framework helpers; only the till-count dict is ours.
 			if not isinstance(arg, dict):
-				return MagicMock()
+				# A plain, picklable dict: real Frappe caches some of these docs
+				# (a MagicMock cannot be pickled into the cache).
+				return _AttrDict(doctype=arg, name=(a[0] if a else arg))
 			self.count_doc = _FakeDoc(**arg)
 			self.count_doc.name = "JTC-00001"
 			return self.count_doc
