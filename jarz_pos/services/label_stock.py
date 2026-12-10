@@ -45,6 +45,21 @@ LABEL_DOCTYPE = "Jarz Customer Label"
 MOVEMENT_DOCTYPE = "Jarz Label Movement"
 PRINT_ORDER_DOCTYPE = "Jarz Label Print Order"
 SETTINGS_DOCTYPE = "Jarz POS Settings"
+SWAP_DOCTYPE = "Jarz Label Swap"
+#: Item group that holds OUR printed labels AND other cards (e.g. "Molten
+#: Instruction Card 212") that stay in the jar whichever label goes on.
+LABEL_ITEM_GROUP = "Labels"
+
+
+def is_our_jar_label(item_group: Any, item_name: Any) -> bool:
+	"""True only for OUR printed jar label: group "Labels" AND name has "jar label".
+
+	Names are inconsistent ("Pistachio Jar Label 212", "Jar label", "Mango  Jar
+	Label 330"), so the name is compared lower-cased with whitespace removed.
+	"""
+	if (item_group or "") != LABEL_ITEM_GROUP:
+		return False
+	return "jarlabel" in "".join(str(item_name or "").lower().split())
 
 #: Movement types whose sign is fixed. ``Adjustment`` and ``Opening`` are
 #: deliberately absent: a stock count corrects in either direction.
@@ -1603,6 +1618,94 @@ def list_label_snapshots(
 		)
 	)
 	return snapshots
+
+
+# ---------------------------------------------------------------------------
+# Label swaps (our label peeled off, the customer's put on) -- record only
+# ---------------------------------------------------------------------------
+def resolve_our_label(flavour_item: str | None) -> dict[str, Any]:
+	"""Our jar label for a flavour item, from its default active BOM.
+
+	Returns ``{"item_code", "source_warehouse"}``; ``item_code`` is None when no
+	BOM or no jar label row is found (the swap is still recorded, at zero cost).
+	Instruction cards in the same item group are ignored (:func:`is_our_jar_label`).
+	"""
+	empty: dict[str, Any] = {"item_code": None, "source_warehouse": None}
+	if not flavour_item:
+		return empty
+	bom = frappe.db.get_value(
+		"BOM", {"item": flavour_item, "is_default": 1, "is_active": 1, "docstatus": 1}, "name"
+	) or frappe.db.get_value("BOM", {"item": flavour_item, "is_active": 1, "docstatus": 1}, "name")
+	if not bom:
+		return empty
+	rows = frappe.get_all(
+		"BOM Item",
+		filters={"parent": bom, "parenttype": "BOM"},
+		fields=["item_code", "source_warehouse"],
+		limit_page_length=0,
+	)
+	codes = [r.get("item_code") for r in rows or [] if r.get("item_code")]
+	if not codes:
+		return empty
+	items = frappe.get_all(
+		"Item",
+		filters={"name": ["in", codes], "item_group": LABEL_ITEM_GROUP},
+		fields=["name", "item_name", "item_group"],
+		limit_page_length=0,
+	)
+	ours = {i.get("name") for i in items or [] if is_our_jar_label(i.get("item_group"), i.get("item_name"))}
+	for r in rows:
+		if r.get("item_code") in ours:
+			return {"item_code": r["item_code"], "source_warehouse": r.get("source_warehouse")}
+	return empty
+
+
+def our_label_unit_cost(item_code: str | None, warehouse: str | None = None) -> float:
+	"""Valuation of one of our labels: Bin rate, else Item valuation, else last purchase."""
+	if not item_code:
+		return 0.0
+	if warehouse:
+		rate = _float(frappe.db.get_value("Bin", {"item_code": item_code, "warehouse": warehouse}, "valuation_rate"))
+		if rate > 0:
+			return rate
+	bins = frappe.get_all(
+		"Bin",
+		filters={"item_code": item_code, "actual_qty": [">", 0]},
+		fields=["valuation_rate"],
+		order_by="actual_qty desc",
+		limit_page_length=1,
+	)
+	if bins and _float(bins[0].get("valuation_rate")) > 0:
+		return _float(bins[0]["valuation_rate"])
+	item = frappe.db.get_value("Item", item_code, ["valuation_rate", "last_purchase_rate"], as_dict=True) or {}
+	return _float(item.get("valuation_rate")) or _float(item.get("last_purchase_rate")) or 0.0
+
+
+def swap_month_summary(label_names: Sequence[str]) -> tuple[dict[str, float], dict[str, int]]:
+	"""This calendar month's swaps for the given labels.
+
+	Returns ``({"qty", "value"}, {label_name: qty})``.  Zeros before the DocType
+	exists (the code ships ahead of ``bench migrate``).
+	"""
+	total: dict[str, float] = {"qty": 0, "value": 0.0}
+	per_label: dict[str, int] = {}
+	names = [n for n in label_names if n]
+	if not names or not _doctype_exists(SWAP_DOCTYPE):
+		return total, per_label
+	today = _today()
+	rows = frappe.get_all(
+		SWAP_DOCTYPE,
+		filters={"customer_label": ["in", names], "posting_date": ["between", [today.replace(day=1), today]]},
+		fields=["customer_label", "qty", "value"],
+		limit_page_length=0,
+	)
+	for r in rows or []:
+		qty = _int(r.get("qty"))
+		total["qty"] += qty
+		total["value"] += _float(r.get("value"))
+		per_label[r.get("customer_label")] = per_label.get(r.get("customer_label"), 0) + qty
+	total["value"] = round(total["value"], 2)
+	return total, per_label
 
 
 def summarise(snapshots: Sequence[dict[str, Any]]) -> dict[str, int]:

@@ -27,6 +27,7 @@ from jarz_pos.services import label_stock
 LABEL_DOCTYPE = label_stock.LABEL_DOCTYPE
 MOVEMENT_DOCTYPE = label_stock.MOVEMENT_DOCTYPE
 PRINT_ORDER_DOCTYPE = label_stock.PRINT_ORDER_DOCTYPE
+SWAP_DOCTYPE = label_stock.SWAP_DOCTYPE
 
 _ACCESS_ROLES = {
 	"B2B Sales Rep",
@@ -130,7 +131,12 @@ def get_label_dashboard(customer=None, storage_location=None, only_attention=0, 
 
 	locations = sorted({s["storage_location"] for s in snapshots if s.get("storage_location")})
 
+	swaps_total, swaps_by_label = label_stock.swap_month_summary([s.get("name") for s in snapshots])
+	for snap in snapshots:
+		snap["swapped_qty_month"] = _int(swaps_by_label.get(snap.get("name")))
+
 	return {
+		"swaps_this_month": swaps_total,
 		"summary": label_stock.summarise(snapshots),
 		"labels": snapshots,
 		"locations": locations,
@@ -265,7 +271,35 @@ def get_label_detail(label, movement_limit=40):
 		for m in movements or []
 	]
 	snapshot["print_orders"] = [_print_order_payload(p) for p in print_orders or []]
+	snapshot["swaps"] = _recent_swaps(name)
+	_, month = label_stock.swap_month_summary([name])
+	snapshot["swapped_qty_month"] = _int(month.get(name))
 	return snapshot
+
+
+def _recent_swaps(label: str, limit: int = 20) -> list[dict[str, Any]]:
+	"""Last swaps for one label (empty before the DocType is migrated)."""
+	if not frappe.db.exists("DocType", SWAP_DOCTYPE):
+		return []
+	rows = frappe.get_all(
+		SWAP_DOCTYPE,
+		filters={"customer_label": label},
+		fields=["name", "posting_date", "qty", "value", "our_label_item", "remarks", "owner"],
+		order_by="posting_date desc, creation desc",
+		limit_page_length=limit,
+	)
+	return [
+		{
+			"name": r.get("name"),
+			"posting_date": str(r.get("posting_date") or "") or None,
+			"qty": _int(r.get("qty")),
+			"value": _float(r.get("value")),
+			"our_label_item": r.get("our_label_item"),
+			"remarks": r.get("remarks"),
+			"owner": r.get("owner"),
+		}
+		for r in rows or []
+	]
 
 
 def _print_order_payload(p: dict[str, Any]) -> dict[str, Any]:
@@ -1227,6 +1261,97 @@ def record_bought_batch(
 		"label": get_label_detail(name),
 		"deduplicated": False,
 	}
+
+
+# ---------------------------------------------------------------------------
+# Label swaps: our label removed, the customer's put on (record only)
+# ---------------------------------------------------------------------------
+def _swap_for_request(request_id: str, lock: bool = False) -> str | None:
+	if not request_id:
+		return None
+	return frappe.db.get_value(SWAP_DOCTYPE, {"client_request_id": request_id}, "name", for_update=lock)
+
+
+def _swap_result(name: str, deduplicated: bool) -> dict[str, Any]:
+	row = (
+		frappe.db.get_value(
+			SWAP_DOCTYPE,
+			name,
+			["customer_label", "qty", "our_label_item", "unit_cost", "value", "posting_date"],
+			as_dict=True,
+		)
+		or {}
+	)
+	return {
+		"name": name,
+		"label": row.get("customer_label"),
+		"qty": _int(row.get("qty")),
+		"our_label_item": row.get("our_label_item"),
+		"unit_cost": _float(row.get("unit_cost")),
+		"value": _float(row.get("value")),
+		"posting_date": str(row.get("posting_date") or "") or None,
+		"deduplicated": deduplicated,
+	}
+
+
+@frappe.whitelist()
+def record_label_swap(label, qty, posting_date=None, remarks=None, client_request_id=None):
+	"""Log that a branch peeled OUR label off ``qty`` jars and put the customer's on.
+
+	Record only: no Stock Entry, no GL (the BOM already consumed our label).  It
+	exists to show how many of our labels, and how much money, were wasted.
+	``client_request_id`` makes a retry return the first record unchanged.
+	"""
+	_ensure_access()
+
+	request_id = _clean(client_request_id)
+	if request_id:
+		existing = _swap_for_request(request_id)
+		if existing:
+			return _swap_result(existing, deduplicated=True)
+
+	name = _require_label(label)
+	amount = _int(qty)
+	if amount <= 0:
+		frappe.throw("Enter how many jars were swapped (at least 1).")
+	day = _date_or_none(posting_date, "Date") or frappe.utils.today()
+
+	row = frappe.db.get_value(LABEL_DOCTYPE, name, ["item", "storage_location"], as_dict=True) or {}
+	ours = label_stock.resolve_our_label(row.get("item"))
+	unit_cost = label_stock.our_label_unit_cost(ours.get("item_code"), ours.get("source_warehouse"))
+
+	doc = frappe.new_doc(SWAP_DOCTYPE)
+	doc.posting_date = day
+	doc.customer_label = name
+	doc.flavour_item = row.get("item")
+	doc.our_label_item = ours.get("item_code")
+	doc.qty = amount
+	doc.unit_cost = unit_cost
+	doc.value = round(amount * unit_cost, 2)
+	doc.warehouse = row.get("storage_location")
+	doc.remarks = _clean(remarks)
+	if request_id:
+		doc.client_request_id = request_id
+	try:
+		doc.insert(ignore_permissions=True)
+	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
+		existing = _swap_for_request(request_id, lock=True) if request_id else None
+		if not existing:
+			raise
+		return _swap_result(existing, deduplicated=True)
+	return _swap_result(doc.name, deduplicated=False)
+
+
+@frappe.whitelist()
+def delete_label_swap(name):
+	"""Undo a mistaken swap record (manager only). Nothing else is affected."""
+	_ensure_manager()
+	swap = _clean(name)
+	if not swap or not frappe.db.exists(SWAP_DOCTYPE, swap):
+		frappe.throw(f"Label swap {name!r} not found.")
+	label = frappe.db.get_value(SWAP_DOCTYPE, swap, "customer_label")
+	frappe.delete_doc(SWAP_DOCTYPE, swap, ignore_permissions=True)
+	return {"name": swap, "label": label, "deleted": True}
 
 
 @frappe.whitelist()

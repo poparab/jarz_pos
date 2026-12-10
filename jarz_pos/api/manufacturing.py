@@ -19,6 +19,7 @@ from jarz_pos.constants import DEFAULT_UOM, QUERY_LIMITS, ROLES
 # DEFAULT_UOM).  Module scope is safe and is the sanctioned direction:
 # ``production_planning`` is the shared layer and reaches back here only through
 # a deferred import inside a function body, so there is no cycle.
+from jarz_pos.services import label_stock
 from jarz_pos.services.production_planning import (
 	attach_stock_elsewhere,
 	component_uom,
@@ -2426,6 +2427,96 @@ def _clamp_consumption_to_transferred(se: Any, work_order: str) -> list[dict[str
 		return []
 
 
+LABEL_ITEM_GROUP = label_stock.LABEL_ITEM_GROUP
+# The one definition of "our jar label" lives in label_stock (shared with the
+# label swap log): item group "Labels" AND the name says "jar label".
+_is_our_jar_label = label_stock.is_our_jar_label
+
+
+def _our_jar_label_codes(item_codes: Any) -> set[str]:
+	"""Subset of ``item_codes`` that are our jar label.  One query for all."""
+	codes = sorted({c for c in (item_codes or []) if c})
+	if not codes:
+		return set()
+	rows = frappe.get_all(
+		"Item",
+		filters={"name": ["in", codes], "item_group": LABEL_ITEM_GROUP},
+		fields=["name", "item_name", "item_group"],
+		limit_page_length=len(codes) + 1,
+	)
+	return {r.get("name") for r in rows or [] if _is_our_jar_label(r.get("item_group"), r.get("item_name"))}
+
+
+def _reduce_label_rows(
+	items: Any, unlabelled_qty: float, actual_qty: float, label_codes: set[str]
+) -> list[dict[str, Any]]:
+	"""Cut our-label consumption by its per-jar share for jars made without it.
+
+	Pure on the rows it is given.  Each raw-material row (``s_warehouse`` set,
+	not finished/scrap) whose item is in ``label_codes`` loses
+	``unlabelled_qty * row.qty / actual_qty`` (floored at 0); ``transfer_qty``
+	follows ``conversion_factor`` and a costed row's amounts follow.  Returns
+	``[{item_code, warehouse, qty}]`` with ``qty`` in STOCK units - what is now
+	left over in WIP.
+	"""
+	out: list[dict[str, Any]] = []
+	if unlabelled_qty <= 0 or actual_qty <= 0 or not label_codes:
+		return out
+
+	def _get(row: Any, key: str) -> Any:
+		return row.get(key) if hasattr(row, "get") else getattr(row, key, None)
+
+	def _set(row: Any, key: str, value: Any) -> None:
+		if isinstance(row, dict):
+			row[key] = value
+		else:
+			setattr(row, key, value)
+
+	for row in items or []:
+		if not _get(row, "s_warehouse") or _get(row, "t_warehouse"):
+			continue
+		if _get(row, "is_finished_item") or _get(row, "is_scrap_item"):
+			continue
+		code = _get(row, "item_code")
+		if code not in label_codes:
+			continue
+		qty = _flt(_get(row, "qty"))
+		if qty <= 0:
+			continue
+		cf = _flt(_get(row, "conversion_factor")) or 1.0
+		reduction = min(qty, unlabelled_qty * qty / actual_qty)
+		new_qty = max(0.0, round(qty - reduction, 6))
+		_set(row, "qty", new_qty)
+		_set(row, "transfer_qty", round(new_qty * cf, 6))
+		rate = _flt(_get(row, "basic_rate"))
+		if rate:
+			_set(row, "basic_amount", round(rate * new_qty * cf, 6))
+			_set(row, "amount", round(rate * new_qty * cf, 6))
+		out.append({"item_code": code, "warehouse": _get(row, "s_warehouse"), "qty": round((qty - new_qty) * cf, 6)})
+	return out
+
+
+def _apply_unlabelled_reduction(
+	se: Any, unlabelled_qty: float, actual_qty: float, label_reductions: list[dict[str, Any]] | None
+) -> None:
+	"""Reduce our-label rows on the Manufacture entry and note it in remarks."""
+	is_map = isinstance(se, (dict, FrappeDict))
+	items = se.get("items") if is_map else getattr(se, "items", None)
+	codes = _our_jar_label_codes(
+		[(r.get("item_code") if hasattr(r, "get") else getattr(r, "item_code", None)) for r in items or []]
+	)
+	reduced = _reduce_label_rows(items, unlabelled_qty, actual_qty, codes)
+	if label_reductions is not None:
+		label_reductions.extend(reduced)
+	line = f"{int(unlabelled_qty)} jars made without our label."
+	current = se.get("remarks") if is_map else getattr(se, "remarks", None)
+	text = f"{current}\n{line}" if current else line
+	if is_map:
+		se["remarks"] = text
+	else:
+		se.remarks = text
+
+
 def _make_and_submit_se(
 	work_order: str,
 	purpose: str,
@@ -2433,6 +2524,8 @@ def _make_and_submit_se(
 	scheduled_dt: Any,
 	material_selections: Any = None,
 	company: str = "",
+	unlabelled_qty: float | None = None,
+	label_reductions: list[dict[str, Any]] | None = None,
 ) -> str:
 	creator = _resolve_make_stock_entry()
 	if not creator:
@@ -2467,6 +2560,8 @@ def _make_and_submit_se(
 	_apply_posting_datetime(se, scheduled_dt)
 	if purpose == "Manufacture":
 		_clamp_consumption_to_transferred(se, work_order)
+		if unlabelled_qty and unlabelled_qty > 0:
+			_apply_unlabelled_reduction(se, unlabelled_qty, qty, label_reductions)
 	# Ensure finished qty is set for Manufacture
 	try:
 		if purpose == "Manufacture":
@@ -3339,6 +3434,7 @@ def finish_production_batch(
 	scheduled_at: str | None = None,
 	notes: str | None = None,
 	return_leftover: Any = 0,
+	unlabelled_qty: Any = 0,
 ) -> dict[str, Any]:
 	"""Close a batch: post the Manufacture entry for what was ACTUALLY made.
 
@@ -3363,6 +3459,16 @@ def finish_production_batch(
 	  against material that is no longer there.  Nothing on this side can tell
 	  the two apart; only the person holding the tray can, which is why they
 	  are asked.
+
+	``unlabelled_qty`` is how many of the ``actual_qty`` jars were made WITHOUT
+	our label (customer's label, or labelled later at the branch).  The
+	Manufacture entry then consumes that many fewer of our jar label (only the
+	item whose name says "jar label" in item group "Labels"; instruction cards
+	are untouched) and the unused labels are sent back to the store they came
+	from, best effort, BEFORE any ``return_leftover`` return - that return nets
+	earlier transfers off, so the labels are never sent home twice.  Response:
+	``unlabelled_qty``, ``labels_returned`` ([{item_code, qty}]) and
+	``labels_return_error`` on failure.
 
 	When it IS asked for, the return is BEST EFFORT and never rolls back the
 	Manufacture entry: the goods are made, and that fact must survive a failed
@@ -3442,12 +3548,28 @@ def finish_production_batch(
 	scrap = max(0.0, _flt(scrap_qty))
 	notes_text = notes if isinstance(notes, str) else None
 
+	unlabelled = float(math.floor(max(0.0, _flt(unlabelled_qty)) + 1e-9)) if _flt(unlabelled_qty) > 0 else 0.0
+	if _flt(unlabelled_qty) < 0 or unlabelled > actual + QTY_TOLERANCE:
+		frappe.throw(_("Jars without our label can't be more than the jars made."))
+		return {}
+
 	scheduled_dt = _resolve_scheduled_datetime(scheduled_at)
 	_assert_posting_date_allowed(scheduled_dt)
 	_assert_finish_not_before_transfer(work_order, scheduled_dt)
 
 	# The ACTUAL quantity, never wo.qty.
-	manufacture_entry = _make_and_submit_se(work_order, "Manufacture", actual, scheduled_dt)
+	label_reductions: list[dict[str, Any]] = []
+	if unlabelled > 0:
+		manufacture_entry = _make_and_submit_se(
+			work_order,
+			"Manufacture",
+			actual,
+			scheduled_dt,
+			unlabelled_qty=unlabelled,
+			label_reductions=label_reductions,
+		)
+	else:
+		manufacture_entry = _make_and_submit_se(work_order, "Manufacture", actual, scheduled_dt)
 	_debug_log(f"batch finish: WO {work_order} actual={actual} scrap={scrap}")
 
 	_stamp_work_order(
@@ -3495,12 +3617,72 @@ def finish_production_batch(
 		# distinguishable from the response alone.
 		"wip_leftover_qty": wip_leftover_qty,
 		"cost": _compute_batch_cost(work_order, produced_qty=produced_after, bom_no=bom_no),
+		"unlabelled_qty": int(unlabelled),
+		"labels_returned": [],
 	}
+
+	if label_reductions:
+		_return_labels_on_finish(out, wo, work_order, label_reductions)
 
 	if _coerce_flag(return_leftover, default=False) and wip_leftover_qty > QTY_TOLERANCE:
 		_return_leftover_on_finish(out, wo, work_order, wip_leftover_qty)
 
 	return out
+
+
+def _return_labels_on_finish(
+	out: dict[str, Any], wo: Any, work_order: str, reductions: list[dict[str, Any]]
+) -> None:
+	"""Send the labels this batch did not use back to the store, best effort.
+
+	Same contract as :func:`_return_leftover_on_finish`: own savepoint, never
+	rolls back the Manufacture entry, failure logged and surfaced as
+	``labels_return_error``.  Posted BEFORE the leftover return, whose
+	:func:`_get_wip_leftover_rows` nets this Material Transfer off.
+	"""
+	caps: dict[str, float] = {}
+	for r in reductions:
+		if _flt(r.get("qty")) > QTY_TOLERANCE:
+			caps[r["item_code"]] = caps.get(r["item_code"], 0.0) + _flt(r.get("qty"))
+	if not caps:
+		return
+	save_point = "jarz_label_return_on_finish"
+	try:
+		frappe.db.savepoint(save_point)
+	except Exception:
+		save_point = ""
+	try:
+		returned = _post_wip_return(
+			wo,
+			work_order,
+			remarks=f"Jarz: unused jar labels returned on finishing Work Order {work_order}",
+			only_items=caps,
+		)
+		out["labels_returned"] = [
+			{"item_code": row["item_code"], "qty": _flt(row.get("qty"))}
+			for row in (returned.get("returned_items") or [])
+		]
+	except Exception as exc:
+		if save_point:
+			try:
+				frappe.db.rollback(save_point=save_point)
+			except Exception:
+				pass
+		try:
+			frappe.log_error(
+				title="JARZ – label return on finish failed",
+				message=f"work_order={work_order}\nlabels={caps}\nError: {exc}",
+			)
+		except Exception:
+			pass
+		out["labels_return_error"] = str(exc)
+	else:
+		release = getattr(frappe.db, "release_savepoint", None)
+		if save_point and callable(release):
+			try:
+				release(save_point)
+			except Exception:
+				pass
 
 
 def _return_leftover_on_finish(out: dict[str, Any], wo: Any, work_order: str, leftover_qty: float) -> None:
@@ -3600,6 +3782,7 @@ def list_running_work_orders(limit: Any = 50) -> list[dict[str, Any]]:
 	rows = _fetch_running_work_orders(filters, limit)
 
 	now = _resolve_now_datetime()
+	uses_label = _work_orders_using_jar_label([r.get("name") for r in rows or []])
 	out: list[dict[str, Any]] = []
 	for r in rows or []:
 		transferred = _flt(r.get("material_transferred_for_manufacturing"))
@@ -3621,6 +3804,7 @@ def list_running_work_orders(limit: Any = 50) -> list[dict[str, Any]]:
 				"fg_warehouse": r.get("fg_warehouse"),
 				"stock_uom": r.get("stock_uom") or DEFAULT_UOM,
 				"material_transferred_qty": transferred,
+				"uses_jar_label": r.get("name") in uses_label,
 				# What is still sitting in WIP against this batch — the number
 				# that turns stranded material into something visible.
 				#
@@ -3636,6 +3820,30 @@ def list_running_work_orders(limit: Any = 50) -> list[dict[str, Any]]:
 			}
 		)
 	return out
+
+
+def _work_orders_using_jar_label(work_orders: list[Any]) -> set[str]:
+	"""Names of the given Work Orders whose required items include our jar label.
+
+	Two batched queries for the whole board (required items, then their items),
+	never one per row.  A failure is logged and reads as "no label" so the
+	board still loads.
+	"""
+	names = [n for n in work_orders if n]
+	if not names:
+		return set()
+	try:
+		req = frappe.get_all(
+			"Work Order Item",
+			filters={"parent": ["in", names], "parenttype": "Work Order"},
+			fields=["parent", "item_code"],
+			limit_page_length=0,
+		)
+		label_codes = _our_jar_label_codes([r.get("item_code") for r in req or []])
+		return {r.get("parent") for r in req or [] if r.get("item_code") in label_codes}
+	except Exception:
+		frappe.log_error(title="JARZ – uses_jar_label lookup failed", message=frappe.get_traceback())
+		return set()
 
 
 def _running_wip_leftover(work_order: Any, transferred: float, produced: float) -> float:
@@ -3747,7 +3955,9 @@ def return_wip_to_store(work_order: str) -> dict[str, Any]:
 	)
 
 
-def _post_wip_return(wo: Any, work_order: str, remarks: str) -> dict[str, Any]:
+def _post_wip_return(
+	wo: Any, work_order: str, remarks: str, only_items: dict[str, float] | None = None
+) -> dict[str, Any]:
 	"""Post the WIP -> source-warehouse Material Transfer for one Work Order.
 
 	Shared by :func:`return_wip_to_store` (a manager clearing stranded material
@@ -3757,6 +3967,19 @@ def _post_wip_return(wo: Any, work_order: str, remarks: str) -> dict[str, Any]:
 	the netting-off of previous returns silently drifted.
 	"""
 	leftover = _get_wip_leftover_rows(work_order)
+	if only_items is not None:
+		# Scoped return: just these items, never more than the given quantity
+		# (a part-finished batch still needs the rest of its WIP).
+		scoped: list[dict[str, Any]] = []
+		left = dict(only_items)
+		for row in leftover:
+			cap = left.get(row["item_code"], 0.0)
+			if cap <= QTY_TOLERANCE:
+				continue
+			take = min(_flt(row["qty"]), cap)
+			left[row["item_code"]] = cap - take
+			scoped.append(dict(row, qty=take))
+		leftover = scoped
 	if not leftover:
 		frappe.throw(_("Nothing is left in WIP for Work Order {0}").format(work_order))
 		return {}
