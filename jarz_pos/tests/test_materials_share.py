@@ -446,5 +446,132 @@ class TestPreviewMaterialShare(unittest.TestCase):
 		get_all.assert_not_called()
 
 
+
+class TestLeadOwnedMaterials(unittest.TestCase):
+	"""A material with a ``lead`` shows on, and ships to, that lead only."""
+
+	def _row(self, name, lead=None):
+		import frappe
+
+		return frappe._dict(
+			name=name,
+			title=name,
+			title_ar="",
+			display_title=name,
+			material_type="White Label",
+			attachment="/files/x.pdf",
+			enabled=1,
+			is_default=0,
+			sort_order=0,
+			page_count=1,
+			render_status="Ready",
+			source_type="Uploaded File",
+			lead=lead,
+		)
+
+	def _list(self, rows, **kwargs):
+		from unittest import mock
+
+		import frappe
+
+		from jarz_pos.api import materials as api
+
+		with (
+			mock.patch.object(api, "_ensure_b2b_access"),
+			mock.patch.object(api, "_can_edit_sheets", return_value=False),
+			mock.patch.object(frappe, "get_all", return_value=rows) as get_all,
+		):
+			out = api.get_sales_materials(**kwargs)
+		return out, get_all.call_args.kwargs
+
+	def test_no_reference_asks_for_the_shared_library_only(self):
+		out, call = self._list([self._row("MAT-G")])
+		self.assertEqual(call["filters"]["lead"], ["is", "not set"])
+		self.assertIsNone(call["or_filters"])
+		self.assertIsNone(out["materials"][0]["lead"])
+
+	def test_lead_reference_asks_for_shared_plus_its_own(self):
+		out, call = self._list(
+			[self._row("MAT-G"), self._row("MAT-L", "LEAD-1")],
+			reference_name="LEAD-1",
+			reference_doctype="Lead",
+		)
+		self.assertNotIn("lead", call["filters"])
+		self.assertEqual(call["or_filters"], [["lead", "is", "not set"], ["lead", "=", "LEAD-1"]])
+		self.assertEqual([m["lead"] for m in out["materials"]], [None, "LEAD-1"])
+
+	def test_reference_doctype_defaults_to_lead(self):
+		_, call = self._list([], reference_name="LEAD-9")
+		self.assertEqual(call["or_filters"][1], ["lead", "=", "LEAD-9"])
+
+	def test_lead_is_resolved_from_opportunity_and_customer(self):
+		from unittest import mock
+
+		import frappe
+
+		from jarz_pos.api import materials as api
+
+		def get_value(doctype, name, fields, as_dict=False):
+			if doctype == "Opportunity":
+				return frappe._dict(opportunity_from="Lead", party_name="LEAD-2")
+			return "LEAD-3"
+
+		with mock.patch.object(frappe, "db", mock.Mock(get_value=get_value), create=True):
+			self.assertEqual(api._resolve_lead("Opportunity", "OPP-1"), "LEAD-2")
+			self.assertEqual(api._resolve_lead("Customer", "C-1"), "LEAD-3")
+			self.assertEqual(api._resolve_lead("Lead", "LEAD-1"), "LEAD-1")
+			self.assertIsNone(api._resolve_lead("Lead", ""))
+
+	def test_opportunity_not_from_a_lead_has_no_lead(self):
+		from unittest import mock
+
+		import frappe
+
+		from jarz_pos.api import materials as api
+
+		row = frappe._dict(opportunity_from="Customer", party_name="C-1")
+		with mock.patch.object(frappe, "db", mock.Mock(get_value=lambda *a, **k: row), create=True):
+			self.assertIsNone(api._resolve_lead("Opportunity", "OPP-1"))
+
+	def test_share_refused_for_another_leads_material(self):
+		from unittest import mock
+
+		import frappe
+
+		from jarz_pos.api import materials as api
+
+		rows = [self._row("MAT-G"), self._row("MAT-L", "LEAD-1")]
+		with (
+			mock.patch.object(api, "_ensure_b2b_access"),
+			mock.patch.object(api, "_ensure_reference"),
+			mock.patch.object(frappe, "get_all", return_value=rows),
+			mock.patch.object(frappe, "db", mock.Mock(), create=True),
+		):
+			for fn in (api.create_material_share, api.preview_material_share):
+				with self.subTest(fn=fn.__name__):
+					with self.assertRaises(frappe.ValidationError) as ctx:
+						fn("LEAD-2", ["MAT-G", "MAT-L"], "Lead")
+					self.assertIn("MAT-L", str(ctx.exception))
+
+	def test_own_and_shared_materials_pass_the_check(self):
+		from jarz_pos.api import materials as api
+
+		found = {"MAT-G": self._row("MAT-G"), "MAT-L": self._row("MAT-L", "LEAD-1")}
+		api._ensure_materials_for_lead(found, "Lead", "LEAD-1")
+
+	def test_customer_of_another_lead_is_refused(self):
+		from unittest import mock
+
+		import frappe
+
+		from jarz_pos.api import materials as api
+
+		found = {"MAT-L": self._row("MAT-L", "LEAD-1")}
+		db = mock.Mock(get_value=lambda *a, **k: "LEAD-2")
+		with mock.patch.object(frappe, "db", db, create=True):
+			with self.assertRaises(frappe.ValidationError):
+				api._ensure_materials_for_lead(found, "Customer", "C-1")
+
+
 if __name__ == "__main__":
 	unittest.main()

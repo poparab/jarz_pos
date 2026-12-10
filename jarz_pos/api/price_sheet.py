@@ -25,7 +25,7 @@ import frappe
 from frappe.utils import cint
 
 from jarz_pos.api.crm import _can_access_b2b, _ensure_b2b_access
-from jarz_pos.api.materials import _ensure_reference
+from jarz_pos.api.materials import _ensure_materials_for_lead, _ensure_reference
 from jarz_pos.api.pos import _has_manager_pricing_access
 from jarz_pos.api.price_lists import (
 	_ensure_full_manager_pricing_access,
@@ -85,6 +85,11 @@ def preview_price_sheet(
 	doc = _generated_material(material)
 	if reference_name:
 		_ensure_reference(reference_doctype or "", reference_name)
+	if doc.get("lead"):
+		# A lead-owned sheet previews only for its own lead (see api.materials).
+		_ensure_materials_for_lead(
+			{doc.name: doc}, reference_doctype or "Lead", reference_name or ""
+		)
 	snapshot = sheet.ensure_snapshot(doc, reference_doctype, reference_name)
 	return {
 		"pdf_url": snapshot["pdf_url"],

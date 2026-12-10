@@ -76,6 +76,7 @@ _MATERIAL_FIELDS = (
 	"page_count",
 	"render_status",
 	"source_type",
+	"lead",
 )
 
 
@@ -201,13 +202,63 @@ def _display_title(row: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_lead(reference_doctype: str | None, reference_name: str | None) -> str | None:
+	"""The Lead a reference belongs to, or ``None`` when it has none.
+
+	Lead -> itself; Opportunity -> ``party_name`` when it was raised from a Lead;
+	Customer -> its ``lead_name``. Drives which lead-owned materials a send sheet
+	may show and which a share may carry.
+	"""
+	name = (reference_name or "").strip()
+	if not name:
+		return None
+	doctype = (reference_doctype or "Lead").strip() or "Lead"
+	if doctype == "Lead":
+		return name
+	if doctype == "Opportunity":
+		row = frappe.db.get_value("Opportunity", name, ["opportunity_from", "party_name"], as_dict=True)
+		if row and row.get("opportunity_from") == "Lead":
+			return row.get("party_name") or None
+		return None
+	if doctype == "Customer":
+		return frappe.db.get_value("Customer", name, "lead_name") or None
+	return None
+
+
+def _ensure_materials_for_lead(found: dict[str, Any], reference_doctype: str, reference_name: str) -> None:
+	"""Refuse a material that belongs to a different lead than this share's.
+
+	A lead-owned material (a bespoke white-label pack) must never reach another
+	lead, so a hand-built call cannot smuggle one in past the send sheet. The
+	lead is only resolved when some material is lead-owned, so a share of shared
+	materials costs no extra query.
+	"""
+	owned = {name: row.get("lead") for name, row in found.items() if row.get("lead")}
+	if not owned:
+		return
+	lead = _resolve_lead(reference_doctype, reference_name)
+	foreign = [name for name, owner in owned.items() if owner != lead]
+	if foreign:
+		frappe.throw(
+			"These materials belong to a different lead and cannot be sent here: " + ", ".join(foreign)
+		)
+
+
 @frappe.whitelist()
-def get_sales_materials(include_disabled: Any = 0) -> dict[str, Any]:
+def get_sales_materials(
+	include_disabled: Any = 0,
+	reference_name: str | None = None,
+	reference_doctype: str | None = None,
+) -> dict[str, Any]:
 	"""The library the rep picks from, plus the message template.
 
 	Bundled into one call on purpose: the send sheet needs both the moment it
 	opens, and a rep standing in a cafe on a weak signal should pay one
 	round trip, not two.
+
+	Always the shared library (materials with no ``lead``). When a reference is
+	given, also the materials owned by that reference's lead, and no other
+	lead's. Without one, the shared library only (the old app).
 
 	Returns ``{"materials": [...], "message_template": str,
 	"name_placeholder": str, "link_placeholder": str, "name_fallback": str,
@@ -223,9 +274,17 @@ def get_sales_materials(include_disabled: Any = 0) -> dict[str, Any]:
 		filters["enabled"] = 1
 
 	try:
+		lead = _resolve_lead(reference_doctype, reference_name)
+		# ``lead`` is a Link, so "empty" is NULL or ''.
+		or_filters: list[Any] | None = None
+		if lead:
+			or_filters = [["lead", "is", "not set"], ["lead", "=", lead]]
+		else:
+			filters["lead"] = ["is", "not set"]
 		rows = frappe.get_all(
 			MATERIAL_DOCTYPE,
 			filters=filters,
+			or_filters=or_filters,
 			fields=list(_MATERIAL_FIELDS),
 			order_by="sort_order asc, title asc",
 			limit_page_length=0,
@@ -258,6 +317,7 @@ def get_sales_materials(include_disabled: Any = 0) -> dict[str, Any]:
 				if generated
 				else price_sheet_service.SOURCE_UPLOADED,
 				"generated": generated,
+				"lead": row.get("lead") or None,
 			}
 		)
 
@@ -329,13 +389,14 @@ def create_material_share(
 	rows = frappe.get_all(
 		MATERIAL_DOCTYPE,
 		filters={"name": ["in", names], "enabled": 1},
-		fields=["name", "title", "title_ar", "material_type", "render_status", "source_type"],
+		fields=["name", "title", "title_ar", "material_type", "render_status", "source_type", "lead"],
 		limit_page_length=0,
 	)
 	found = {row.name: row for row in rows}
 	missing = [name for name in names if name not in found]
 	if missing:
 		frappe.throw("These materials are unavailable: " + ", ".join(missing))
+	_ensure_materials_for_lead(found, reference_doctype, reference_name)
 
 	# Generated price lists are built NOW, for this recipient, BEFORE the share
 	# row exists. Order matters twice: a build failure must not leave behind a
@@ -428,13 +489,14 @@ def preview_material_share(
 	rows = frappe.get_all(
 		MATERIAL_DOCTYPE,
 		filters={"name": ["in", names], "enabled": 1},
-		fields=[*_PUBLIC_MATERIAL_FIELDS, "source_type"],
+		fields=[*_PUBLIC_MATERIAL_FIELDS, "source_type", "lead"],
 		limit_page_length=0,
 	)
 	found = {row.name: row for row in rows}
 	missing = [name for name in names if name not in found]
 	if missing:
 		frappe.throw("These materials are unavailable: " + ", ".join(missing))
+	_ensure_materials_for_lead(found, reference_doctype, reference_name)
 
 	snapshots = _build_snapshots(names, found, reference_doctype, reference_name)
 	items = []
