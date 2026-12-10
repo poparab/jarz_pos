@@ -4,6 +4,8 @@
 jarz_pos.patches.v0_0_4.remove_conflicting_territory_delivery_fields
 jarz_pos.Patches.v1_1.ensure_territory_delivery_fields
 
+# Sales Invoice is at the InnoDB row limit: the factory field must be Small Text, not Link (pre-sync repair).
+jarz_pos.Patches.v1_9.repoint_fulfilment_warehouse_to_small_text
 [post_model_sync]
 # Patches added in this section will be executed after doctypes are migrated
 # NOTE: The following legacy field-creation patches are intentionally disabled for CLEAN installs
