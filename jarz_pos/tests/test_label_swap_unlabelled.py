@@ -242,7 +242,7 @@ class TestSwap(unittest.TestCase):
 
 	def _record(self, **kw):
 		doc = types.SimpleNamespace(name="JLSW-00001", insert=MagicMock())
-		with patch.object(labels, "_ensure_access"), \
+		with patch.object(labels, "_can_access", return_value=True), \
 			patch.object(labels, "_require_label", return_value="LBL-1"), \
 			patch.object(frappe.db, "get_value", return_value={"item": "Pist M", "storage_location": "WH"}), \
 			patch.object(frappe, "new_doc", return_value=doc), \
@@ -271,10 +271,88 @@ class TestSwap(unittest.TestCase):
 	def test_qty_zero_and_future_date_refused(self):
 		with self.assertRaises(frappe.ValidationError):
 			self._record(qty=0)
-		with patch.object(labels, "_ensure_access"), patch.object(labels, "_require_label", return_value="L"), \
+		with patch.object(labels, "_can_access", return_value=True), patch.object(labels, "_require_label", return_value="L"), \
+			patch.object(frappe.db, "get_value", return_value={"item": "I", "storage_location": "W"}), \
 			patch.object(labels, "_swap_for_request", return_value=None):
 			with self.assertRaises(frappe.ValidationError):
 				labels.record_label_swap("L", 1, posting_date="2999-01-01")
+
+
+class TestBranchSwapAccess(unittest.TestCase):
+	def _record(self, label_wh, branch_wh, can_access=False):
+		doc = types.SimpleNamespace(name="JLSW-1", insert=MagicMock())
+		with patch.object(labels, "_can_access", return_value=can_access), \
+			patch.object(labels, "_user_branch_warehouses", return_value=branch_wh), \
+			patch.object(labels, "_require_label", return_value="LBL-1"), \
+			patch.object(frappe.db, "get_value", return_value={"item": "I", "storage_location": label_wh}), \
+			patch.object(frappe, "new_doc", return_value=doc), \
+			patch.object(ls, "resolve_our_label", return_value={"item_code": "L", "source_warehouse": "S"}), \
+			patch.object(ls, "our_label_unit_cost", return_value=1.0), \
+			patch.object(labels, "_swap_for_request", return_value=None), \
+			patch.object(labels, "_swap_result", side_effect=lambda n, deduplicated: {"name": n}):
+			res = labels.record_label_swap("LBL-1", 2)
+		return res, doc
+
+	def test_branch_user_allowed_on_own_branch(self):
+		res, doc = self._record("WH-A", {"WH-A"})
+		self.assertEqual(res["name"], "JLSW-1")
+		doc.insert.assert_called_once()
+
+	def test_branch_user_refused_on_other_branch(self):
+		with self.assertRaises(frappe.ValidationError) as cm:
+			self._record("WH-B", {"WH-A"})
+		self.assertIn("not stored at your branch", str(cm.exception))
+
+	def test_user_without_branch_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._record("WH-A", set())
+
+	def test_label_access_user_allowed_anywhere(self):
+		res, _ = self._record("WH-Z", None, can_access=True)
+		self.assertEqual(res["name"], "JLSW-1")
+
+
+class TestBranchSwapLabels(unittest.TestCase):
+	LABELS = [
+		{"name": "L3", "customer": "C2", "customer_name": "Zed", "item": "I2", "size": "M", "storage_location": "WH-A"},
+		{"name": "L1", "customer": "C1", "customer_name": "Acme", "item": "I2", "size": "M", "storage_location": "WH-A"},
+		{"name": "L2", "customer": "C1", "customer_name": "Acme", "item": "I1", "size": "S", "storage_location": "WH-A"},
+	]
+
+	def _call(self, warehouses):
+		def get_all(doctype, **kw):
+			if doctype == labels.LABEL_DOCTYPE:
+				get_all.filters = kw["filters"]
+				return list(self.LABELS)
+			return [{"name": "I1", "item_name": "Apple"}, {"name": "I2", "item_name": "Banana"}]
+		with patch.object(labels, "_user_branch_warehouses", return_value=warehouses), \
+			patch.object(frappe, "get_all", side_effect=get_all), \
+			patch.object(ls, "swap_month_summary", return_value=({}, {"L1": 4})):
+			res = labels.get_branch_swap_labels()
+		return res, get_all.filters
+
+	def test_branch_scoping_and_grouping(self):
+		res, filters = self._call({"WH-A"})
+		self.assertEqual(filters["storage_location"], ["in", ["WH-A"]])
+		self.assertEqual(filters["enabled"], 1)
+		self.assertTrue(res["can_record"])
+		self.assertEqual(res["branches"], ["WH-A"])
+		self.assertEqual([c["customer_name"] for c in res["customers"]], ["Acme", "Zed"])
+		acme = res["customers"][0]["labels"]
+		self.assertEqual([l["item_name"] for l in acme], ["Apple", "Banana"])
+		self.assertEqual(acme[1], {"name": "L1", "item": "I2", "item_name": "Banana", "size": "M",
+			"storage_location": "WH-A", "swapped_qty_month": 4})
+		self.assertEqual(acme[0]["swapped_qty_month"], 0)
+
+	def test_label_access_user_gets_all_unfiltered_by_branch(self):
+		res, filters = self._call(None)
+		self.assertNotIn("storage_location", filters)
+		self.assertEqual(res["branches"], [])
+
+	def test_no_branch_no_access_refused(self):
+		with self.assertRaises(frappe.ValidationError) as cm:
+			self._call(set())
+		self.assertIn("Not permitted", str(cm.exception))
 
 
 class TestDashboardMonth(unittest.TestCase):

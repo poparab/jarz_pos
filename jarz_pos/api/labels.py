@@ -54,6 +54,28 @@ def _ensure_access() -> None:
 		frappe.throw("Not permitted: B2B sales or manager access required.")
 
 
+def _user_branch_warehouses(user: str | None = None) -> set[str] | None:
+	"""Stock locations of the user's branches (POS Profile User membership).
+
+	``None`` means unrestricted (the user passes :func:`_can_access`). Otherwise
+	the set of POS Profile warehouses for the profiles resolved by
+	``access_control.get_user_pos_profiles`` -- empty when assigned to no branch.
+	"""
+	resolved = user or frappe.session.user
+	roles = set(frappe.get_roles(resolved) or [])
+	if roles.intersection(_ACCESS_ROLES):
+		return None
+	from jarz_pos.utils.access_control import get_user_pos_profiles
+
+	profiles = get_user_pos_profiles(resolved)
+	if not profiles:
+		return set()
+	rows = frappe.get_all(
+		"POS Profile", filters={"name": ["in", list(profiles)]}, fields=["warehouse"], limit_page_length=0
+	)
+	return {r.get("warehouse") for r in rows or [] if r.get("warehouse")}
+
+
 def _ensure_manager() -> None:
 	roles = set(frappe.get_roles(frappe.session.user) or [])
 	if not roles.intersection(_MANAGER_ROLES):
@@ -1302,7 +1324,12 @@ def record_label_swap(label, qty, posting_date=None, remarks=None, client_reques
 	exists to show how many of our labels, and how much money, were wasted.
 	``client_request_id`` makes a retry return the first record unchanged.
 	"""
-	_ensure_access()
+	name = _require_label(label)
+	row = frappe.db.get_value(LABEL_DOCTYPE, name, ["item", "storage_location"], as_dict=True) or {}
+	if not _can_access():
+		warehouses = _user_branch_warehouses() or set()
+		if not row.get("storage_location") or row.get("storage_location") not in warehouses:
+			frappe.throw("Not permitted: this label is not stored at your branch.")
 
 	request_id = _clean(client_request_id)
 	if request_id:
@@ -1310,13 +1337,11 @@ def record_label_swap(label, qty, posting_date=None, remarks=None, client_reques
 		if existing:
 			return _swap_result(existing, deduplicated=True)
 
-	name = _require_label(label)
 	amount = _int(qty)
 	if amount <= 0:
 		frappe.throw("Enter how many jars were swapped (at least 1).")
 	day = _date_or_none(posting_date, "Date") or frappe.utils.today()
 
-	row = frappe.db.get_value(LABEL_DOCTYPE, name, ["item", "storage_location"], as_dict=True) or {}
 	ours = label_stock.resolve_our_label(row.get("item"))
 	unit_cost = label_stock.our_label_unit_cost(ours.get("item_code"), ours.get("source_warehouse"))
 
@@ -1340,6 +1365,68 @@ def record_label_swap(label, qty, posting_date=None, remarks=None, client_reques
 			raise
 		return _swap_result(existing, deduplicated=True)
 	return _swap_result(doc.name, deduplicated=False)
+
+
+@frappe.whitelist()
+def get_branch_swap_labels():
+	"""Labels the caller may log swaps for, grouped by customer.
+
+	Label-access users get every enabled label; branch staff only labels stored
+	at their branch warehouse(s). Shape: ``{"can_record": True, "branches": [..],
+	"customers": [{"customer", "customer_name", "labels": [{"name", "item",
+	"item_name", "size", "storage_location", "swapped_qty_month"}]}]}``.
+	"""
+	warehouses = _user_branch_warehouses()
+	filters: dict[str, Any] = {"enabled": 1}
+	if warehouses is not None:
+		if not warehouses:
+			frappe.throw("Not permitted: you are not assigned to a branch.")
+		filters["storage_location"] = ["in", sorted(warehouses)]
+
+	rows = frappe.get_all(
+		LABEL_DOCTYPE,
+		filters=filters,
+		fields=["name", "customer", "customer_name", "item", "size", "storage_location"],
+		limit_page_length=0,
+	)
+	rows = rows or []
+
+	item_codes = list({r.get("item") for r in rows if r.get("item")})
+	item_names: dict[str, str] = {}
+	if item_codes:
+		for it in frappe.get_all(
+			"Item", filters={"name": ["in", item_codes]}, fields=["name", "item_name"], limit_page_length=0
+		) or []:
+			item_names[it.get("name")] = it.get("item_name")
+
+	_, month = label_stock.swap_month_summary([r.get("name") for r in rows])
+
+	grouped: dict[str, dict[str, Any]] = {}
+	for r in rows:
+		cust = r.get("customer")
+		group = grouped.setdefault(
+			cust,
+			{"customer": cust, "customer_name": r.get("customer_name") or cust, "labels": []},
+		)
+		group["labels"].append(
+			{
+				"name": r.get("name"),
+				"item": r.get("item"),
+				"item_name": item_names.get(r.get("item")) or r.get("item"),
+				"size": r.get("size"),
+				"storage_location": r.get("storage_location"),
+				"swapped_qty_month": _int(month.get(r.get("name"))),
+			}
+		)
+	customers = sorted(grouped.values(), key=lambda g: (str(g["customer_name"]).lower(), str(g["customer"])))
+	for g in customers:
+		g["labels"].sort(key=lambda x: str(x["item_name"] or "").lower())
+
+	return {
+		"can_record": True,
+		"branches": sorted(warehouses) if warehouses is not None else [],
+		"customers": customers,
+	}
 
 
 @frappe.whitelist()
