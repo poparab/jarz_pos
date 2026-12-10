@@ -128,10 +128,18 @@ def missing_pin_error(invoice_name: str) -> str:
 	Arabic once the string is in the translation file: a blocker that says only
 	"no pin" sends staff to a manager, whereas one that says *add a location pin
 	to the customer's address* sends them to the field they can actually fix.
+
+	Arabic first, English second, and under 240 characters with the words
+	"مطلوب" / "required": the POS app on an Arabic UI shows a server refusal
+	only when it reads as a validation sentence of that size, otherwise it
+	replaces it with a generic "something went wrong" (2026-12-10: a branch
+	could not tell why Out for Delivery kept failing). The Arabic names the
+	card's own "إضافة موقع" (Add pin) button.
 	"""
 	return _(
-		"Invoice {0}: the delivery address has no location pin. Add a location "
-		"pin to the customer's address before dispatch."
+		"الطلب {0}: مطلوب موقع على الخريطة لعنوان التوصيل، اضغط «إضافة موقع» "
+		"في كارت الطلب ثم حاول مرة أخرى. A location pin is required. Add a "
+		"location pin to the customer's address before dispatch."
 	).format(invoice_name)
 
 

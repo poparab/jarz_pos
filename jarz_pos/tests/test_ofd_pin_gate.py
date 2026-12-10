@@ -68,6 +68,25 @@ class OfdPinGateFlagTests(unittest.TestCase):
 		self.assertIn("INV-1", errors[0])
 		self.assertIn(FIX_TEXT, errors[0])
 
+	def test_message_survives_the_arabic_app_filter(self):
+		"""The POS app on Arabic shows a refusal only if it reads as validation.
+
+		user_error_message.dart keeps a server sentence when it is <= 240
+		characters, carries a validation word ("required" / "مطلوب") and no
+		snake_case token; anything else becomes a generic "something went
+		wrong", which is what the branches saw on 2026-12-10.
+		"""
+		import re
+
+		message = ofd_pin_gate.missing_pin_error("ACC-SINV-2026-20729")
+		self.assertLessEqual(len(message), 240, len(message))
+		self.assertIn("required", message.lower())
+		self.assertIn("مطلوب", message)
+		self.assertIn("إضافة موقع", message)
+		self.assertIsNone(re.search(r"[A-Za-z0-9]+_[A-Za-z0-9_]+", message))
+		self.assertNotIn("update ", message.lower())
+		self.assertIn(FIX_TEXT, message)
+
 	def test_flag_on_passes_when_address_has_a_pin(self):
 		with (
 			patch.object(ofd_pin_gate, "pin_gate_enabled", return_value=True),
