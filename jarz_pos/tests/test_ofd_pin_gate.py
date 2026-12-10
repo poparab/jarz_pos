@@ -330,3 +330,48 @@ class BothCallSitesEnforceTheGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class BranchCollectedExemptionTests(unittest.TestCase):
+	"""Pickup and Sales Partner (Talabat) orders are collected at the branch: no pin needed."""
+
+	def _exempt(self, invoice_row, has_field=True):
+		with patch.object(ofd_pin_gate, "frappe") as mock_frappe:
+			mock_frappe.get_meta.return_value.has_field.return_value = has_field
+			mock_frappe.db.get_value.return_value = invoice_row
+			return ofd_pin_gate.invoice_pin_exempt("INV-1")
+
+	def test_pickup_order_is_exempt(self):
+		self.assertTrue(self._exempt({"custom_is_pickup": 1, "sales_partner": None, "remarks": ""}))
+
+	def test_legacy_pickup_remark_is_exempt(self):
+		self.assertTrue(self._exempt({"sales_partner": None, "remarks": "x [Pickup] y"}, has_field=False))
+
+	def test_sales_partner_order_is_exempt(self):
+		self.assertTrue(self._exempt({"custom_is_pickup": 0, "sales_partner": "Talabat", "remarks": ""}))
+
+	def test_partner_order_flag_is_exempt(self):
+		self.assertTrue(
+			self._exempt({"custom_is_pickup": 0, "custom_is_partner_order": 1, "sales_partner": "", "remarks": ""})
+		)
+
+	def test_ordinary_delivery_is_not_exempt(self):
+		self.assertFalse(
+			self._exempt({"custom_is_pickup": 0, "custom_is_partner_order": 0, "sales_partner": None, "remarks": ""})
+		)
+
+	def test_lookup_failure_is_not_exempt(self):
+		with patch.object(ofd_pin_gate, "frappe") as mock_frappe:
+			mock_frappe.get_meta.side_effect = RuntimeError("no site")
+			self.assertFalse(ofd_pin_gate.invoice_pin_exempt("INV-1"))
+
+	def test_exempt_order_passes_the_armed_gate_without_a_pin(self):
+		with (
+			patch.object(ofd_pin_gate, "pin_gate_enabled", return_value=True),
+			patch.object(ofd_pin_gate, "invoice_pin_exempt", side_effect=lambda n: n == "PICKUP"),
+			patch.object(ofd_pin_gate, "invoice_has_delivery_pin", return_value=False),
+		):
+			errors = ofd_pin_gate.build_missing_pin_errors(_preview("PICKUP", "DOOR"))
+
+		self.assertEqual(len(errors), 1)
+		self.assertIn("DOOR", errors[0])

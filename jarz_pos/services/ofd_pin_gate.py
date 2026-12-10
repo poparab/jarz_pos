@@ -121,6 +121,53 @@ def invoice_has_delivery_pin(invoice_name: str) -> bool:
 	return address_has_pin(invoice_delivery_address(invoice_name))
 
 
+def _truthy(value: Any) -> bool:
+	try:
+		return bool(int(value or 0))
+	except Exception:
+		return str(value or "").strip().lower() in {"true", "yes", "y"}
+
+
+def invoice_pin_exempt(invoice_name: str) -> bool:
+	"""True when the order is collected AT the branch, so no door pin is needed.
+
+	Two kinds (owner, 2026-12-10):
+
+	* **Pickup orders** — the customer (or the customer's own driver) collects
+	  from the branch. Same flags ``api.kanban._is_pickup_invoice`` reads:
+	  ``custom_is_pickup`` and the legacy ``[pickup]`` remarks marker.
+	* **Sales Partner orders** (Talabat) — the partner's rider collects from the
+	  branch and delivers with the partner's own address. ``sales_partner`` set,
+	  or ``custom_is_partner_order`` ticked.
+
+	A courier we send to the customer's door still needs the pin.
+
+	Any lookup failure answers ``False`` (not exempt): the pin check then runs
+	as usual, so a broken exemption read can never quietly open the gate.
+	"""
+	name = str(invoice_name or "").strip()
+	if not name:
+		return False
+	try:
+		fields = ["sales_partner", "remarks"]
+		meta = frappe.get_meta("Sales Invoice")
+		for optional in ("custom_is_pickup", "custom_is_partner_order"):
+			if meta.has_field(optional):
+				fields.append(optional)
+		row = frappe.db.get_value("Sales Invoice", name, fields, as_dict=True)
+	except Exception:
+		return False
+	if not row or not isinstance(row, dict):
+		return False
+	if _truthy(row.get("custom_is_pickup")):
+		return True
+	if "[pickup]" in str(row.get("remarks") or "").lower():
+		return True
+	if str(row.get("sales_partner") or "").strip():
+		return True
+	return _truthy(row.get("custom_is_partner_order"))
+
+
 def missing_pin_error(invoice_name: str) -> str:
 	"""The blocker text. Names the fix, not just the problem.
 
@@ -162,7 +209,7 @@ def build_missing_pin_errors(preview: dict[str, Any] | None) -> list[str]:
 	errors: list[str] = []
 	for invoice_name in invoice_names:
 		try:
-			if invoice_has_delivery_pin(invoice_name):
+			if invoice_pin_exempt(invoice_name) or invoice_has_delivery_pin(invoice_name):
 				continue
 		except Exception:
 			# Schema behind the code, or a lookup failure. Fail open on THIS
