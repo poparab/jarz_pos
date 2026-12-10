@@ -937,6 +937,10 @@ class TestTillCount(_Base):
 		self.count_doc = None
 
 		def get_doc(arg, *a, **k):
+			# Real Frappe (CI) also calls get_doc with a doctype name string from
+			# inside framework helpers; only the till-count dict is ours.
+			if not isinstance(arg, dict):
+				return MagicMock()
 			self.count_doc = _FakeDoc(**arg)
 			self.count_doc.name = "JTC-00001"
 			return self.count_doc

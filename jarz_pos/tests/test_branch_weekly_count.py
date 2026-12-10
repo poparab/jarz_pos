@@ -940,6 +940,9 @@ class TestApprover(_Base):
 
 	def test_a_listed_approver_covers_every_enabled_branch(self):
 		self.patch(bwc, "listed_count_approvers", return_value={"kareem@jarz.test"})
+		# The Factory Desk filter reads POS Profiles itself; with no desk it is the
+		# identity, so take it out of this get_all call count.
+		self.patch(bwc, "exclude_desks", side_effect=lambda rows: rows)
 		get_all = self.patch(bwc.frappe, "get_all", return_value=["Dokki", "Nasr city", "Zayed"], create=True)
 		self.assertEqual(bwc.count_scope("kareem@jarz.test"), ["Dokki", "Nasr city", "Zayed"])
 		get_all.assert_called_once_with("POS Profile", filters={"disabled": 0}, pluck="name")
