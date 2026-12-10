@@ -16,6 +16,7 @@ from frappe.query_builder.functions import Count
 from jarz_pos.constants import ACCOUNTS, PAYMENT_MODES, QUERY_LIMITS, ROLES, STATUS, WS_EVENTS
 from jarz_pos.services import ofd_pin_gate
 from jarz_pos.services import shift_close_gates as _shift_close_gates
+from jarz_pos.services.courier_contact import courier_contacts, courier_fields
 from jarz_pos.services.delivery_handling import (
 	DN_LOGIC_VERSION,
 	build_ofd_shortage_field_values,
@@ -2046,6 +2047,11 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 			# Ship-from-factory stock store (the card's "From factory" chip).
 			if si_meta.get_field("custom_fulfilment_warehouse"):
 				fields.append("custom_fulfilment_warehouse")
+			# Who is delivering it (stamped at Out for Delivery): the card's
+			# courier chip, with the rider's phone so staff can call them.
+			for fn in ("custom_courier_party_type", "custom_courier_party"):
+				if si_meta.get_field(fn):
+					fields.append(fn)
 		except Exception:
 			# If meta access fails, do not add optional fields
 			pass
@@ -2269,6 +2275,10 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 		if not legacy_load:
 			_prefetch_customer_phones([inv.get("customer") for inv in invoices])
 			unsettled_courier_invoices = _get_unsettled_courier_invoice_set([inv.name for inv in invoices])
+		# Courier name + phone for every assigned order, one query per party type.
+		courier_contact_map = courier_contacts(
+			(inv.get("custom_courier_party_type"), inv.get("custom_courier_party")) for inv in invoices
+		)
 
 		# Organize invoices by their current state
 		for inv in invoices:
@@ -2448,6 +2458,7 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 				"from_factory": bool(inv.get("custom_fulfilment_warehouse")),
 				"_state_timestamp": str(state_change_ts) if state_change_ts else None,
 			}
+			invoice_card.update(courier_fields(inv, courier_contact_map))
 			# The invoice's own pin snapshot beats the shared Address pin (a
 			# later order re-pins the Address); see invoice_pin_override.
 			invoice_card.update(
@@ -3597,6 +3608,11 @@ def get_invoice_details(invoice_id: str) -> dict[str, Any]:
 			)
 		except Exception:
 			data["has_unsettled_courier_txn"] = False
+		# Who is delivering it and their phone, as on the board card.
+		try:
+			data.update(courier_fields(invoice))
+		except Exception:
+			pass
 		# The board card resolves these two; the details payload must carry them as well
 		# or the printed receipt silently loses the payment method and prints UNPAID for
 		# an order whose collection method was switched to an online one after dispatch.

@@ -395,12 +395,64 @@ def get_order_prefill(conversation: str, with_order: int | str | None = None) ->
 
 
 @frappe.whitelist(methods=["GET", "POST"])
+def get_customer_orders(conversation: str, limit: int | str | None = None) -> dict[str, Any]:
+	"""The linked customer's past orders, newest first, with their lines, address and courier.
+
+	``{"customer": name | None, "orders": [...]}``; see ``chat_reorder.customer_orders``.
+	"""
+	_gate()
+	conv = _conversation_or_throw(conversation)
+	from jarz_pos.services import chat_reorder
+
+	customer = conv.customer or None
+	return {
+		"customer": customer,
+		"orders": chat_reorder.customer_orders(customer, limit) if customer else [],
+	}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_reorder_prefill(conversation: str, invoice: str) -> dict[str, Any]:
+	"""``get_order_prefill``'s answer, with the order built from a past *invoice* (no AI).
+
+	The invoice must belong to the chat's linked customer.
+	"""
+	_gate()
+	conv = _conversation_or_throw(conversation)
+	if not conv.customer:
+		frappe.throw(_("Link this chat to a customer first."))
+	invoice = str(invoice or "").strip()
+	owner = frappe.db.get_value("Sales Invoice", invoice, "customer") if invoice else None
+	if not owner:
+		frappe.throw(_("Order {0} not found.").format(invoice or "?"), frappe.DoesNotExistError)
+	if owner != conv.customer:
+		frappe.throw(_("Order {0} belongs to another customer.").format(invoice), frappe.PermissionError)
+	from jarz_pos.services import chat_reorder
+	from jarz_pos.services.chat_settings import get_chat_settings
+	from jarz_pos.services.chat_wa_accounts import conversation_pos_profile
+
+	row = frappe.db.get_value(
+		"Customer", conv.customer, ["name", "customer_name", "mobile_no"], as_dict=True
+	)
+	customer = (
+		{"name": row.name, "customer_name": row.customer_name, "mobile_no": row.mobile_no} if row else None
+	)
+	result = chat_reorder.order_from_invoice(invoice, conversation_pos_profile(conv, get_chat_settings()))
+	return {
+		"customer": customer,
+		"phone": conv.phone or (customer or {}).get("mobile_no") or None,
+		"contact_name": conv.contact_name or None,
+		"precomputed": False,
+		**{k: v for k, v in result.items() if not k.startswith("_")},
+	}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
 def get_chat_metrics(from_date: str | None = None, to_date: str | None = None) -> dict[str, Any]:
 	"""Inbox metrics for a date range (default: the last 7 days). ``by_number`` splits it per WhatsApp number."""
 	_gate()
-	from jarz_pos.services.chat_metrics import get_metrics
-
 	from jarz_pos.services import chat_wa_accounts
+	from jarz_pos.services.chat_metrics import get_metrics
 
 	return get_metrics(from_date, to_date, hidden=chat_wa_accounts.hidden_numbers())
 
