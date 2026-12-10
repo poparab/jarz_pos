@@ -143,6 +143,8 @@ jobs:
             test_label_stock
             # One-step "bought & received" batch: order, bill and receipt in one save.
             test_label_bought_batch
+            # Jars made without our label (finish batch) + label swap waste log.
+            test_label_swap_unlabelled
             test_b2b_pricing
             test_pricing_manager_gate
             # Order purpose drives the price list: a purpose that owns a list
