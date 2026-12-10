@@ -1288,10 +1288,16 @@ def record_bought_batch(
 # ---------------------------------------------------------------------------
 # Label swaps: our label removed, the customer's put on (record only)
 # ---------------------------------------------------------------------------
-def _swap_for_request(request_id: str, lock: bool = False) -> str | None:
+def _swap_for_request(request_id: str, label: str, lock: bool = False) -> str | None:
+	"""The caller's own earlier swap of THIS label for this request id (never someone else's)."""
 	if not request_id:
 		return None
-	return frappe.db.get_value(SWAP_DOCTYPE, {"client_request_id": request_id}, "name", for_update=lock)
+	return frappe.db.get_value(
+		SWAP_DOCTYPE,
+		{"client_request_id": request_id, "owner": frappe.session.user, "customer_label": label},
+		"name",
+		for_update=lock,
+	)
 
 
 def _swap_result(name: str, deduplicated: bool) -> dict[str, Any]:
@@ -1333,7 +1339,7 @@ def record_label_swap(label, qty, posting_date=None, remarks=None, client_reques
 
 	request_id = _clean(client_request_id)
 	if request_id:
-		existing = _swap_for_request(request_id)
+		existing = _swap_for_request(request_id, name)
 		if existing:
 			return _swap_result(existing, deduplicated=True)
 
@@ -1360,7 +1366,7 @@ def record_label_swap(label, qty, posting_date=None, remarks=None, client_reques
 	try:
 		doc.insert(ignore_permissions=True)
 	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
-		existing = _swap_for_request(request_id, lock=True) if request_id else None
+		existing = _swap_for_request(request_id, name, lock=True) if request_id else None
 		if not existing:
 			raise
 		return _swap_result(existing, deduplicated=True)

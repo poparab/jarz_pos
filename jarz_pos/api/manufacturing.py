@@ -2496,6 +2496,36 @@ def _reduce_label_rows(
 	return out
 
 
+def _drop_zero_label_rows(se: Any, items: Any, codes: set[str], is_map: bool) -> None:
+	"""Remove our-label raw-material rows the reduction brought to zero."""
+
+	def _get(row: Any, key: str) -> Any:
+		return row.get(key) if hasattr(row, "get") else getattr(row, key, None)
+
+	zero = [
+		r
+		for r in items or []
+		if _get(r, "item_code") in codes
+		and _get(r, "s_warehouse")
+		and not _get(r, "t_warehouse")
+		and _flt(_get(r, "qty")) <= QTY_TOLERANCE
+	]
+	if not zero:
+		return
+	if is_map:
+		se["items"] = [r for r in items if not any(r is z for z in zero)]
+		for i, r in enumerate(se["items"], start=1):
+			if isinstance(r, dict):
+				r["idx"] = i
+		return
+	remove = getattr(se, "remove", None)
+	for r in zero:
+		if callable(remove):
+			remove(r)
+		else:
+			items.remove(r)
+
+
 def _apply_unlabelled_reduction(
 	se: Any, unlabelled_qty: float, actual_qty: float, label_reductions: list[dict[str, Any]] | None
 ) -> None:
@@ -2506,6 +2536,9 @@ def _apply_unlabelled_reduction(
 		[(r.get("item_code") if hasattr(r, "get") else getattr(r, "item_code", None)) for r in items or []]
 	)
 	reduced = _reduce_label_rows(items, unlabelled_qty, actual_qty, codes)
+	# A batch made entirely without our label leaves the label row at qty 0, and
+	# ERPNext refuses a zero row ("Row N: Qty is mandatory") -- so drop it.
+	_drop_zero_label_rows(se, items, codes, is_map)
 	if label_reductions is not None:
 		label_reductions.extend(reduced)
 	line = f"{int(unlabelled_qty)} jars made without our label."

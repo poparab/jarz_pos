@@ -117,6 +117,17 @@ class TestReduceLabelRows(unittest.TestCase):
 		manufacturing._reduce_label_rows(rows, 50, 50, {"L-A"})
 		self.assertEqual(rows[0]["qty"], 0)
 
+	def test_all_jars_unlabelled_drops_the_zero_label_row(self):
+		# ERPNext refuses a qty-0 row, so a fully unlabelled batch must lose it.
+		label = _row("L-A", 50)
+		other = _row("CHEESE", 7)
+		se = {"items": [label, other], "remarks": None}
+		reductions = []
+		with patch.object(manufacturing, "_our_jar_label_codes", return_value={"L-A"}):
+			manufacturing._apply_unlabelled_reduction(se, 50, 50, reductions)
+		self.assertEqual([r["item_code"] for r in se["items"]], ["CHEESE"])
+		self.assertEqual(reductions[0]["qty"], 50)
+
 	def test_finished_item_and_unsourced_rows_skipped(self):
 		fg = dict(_row("L-A", 5), is_finished_item=1)
 		nosrc = dict(_row("L-A", 5), s_warehouse=None)
