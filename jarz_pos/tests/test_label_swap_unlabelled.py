@@ -256,7 +256,7 @@ class TestSwap(unittest.TestCase):
 		with patch.object(labels, "_can_access", return_value=True), \
 			patch.object(labels, "_require_label", return_value="LBL-1"), \
 			patch.object(frappe.db, "get_value", return_value={"item": "Pist M", "storage_location": "WH"}), \
-			patch.object(frappe, "new_doc", return_value=doc), \
+			patch.object(frappe, "new_doc", return_value=doc), 			patch.object(frappe.utils, "today", return_value="2026-12-10"), \
 			patch.object(ls, "resolve_our_label", return_value=kw.get("ours", {"item_code": "L-A", "source_warehouse": "S"})), \
 			patch.object(ls, "our_label_unit_cost", return_value=kw.get("cost", 1.2345)), \
 			patch.object(labels, "_swap_for_request", return_value=kw.get("existing")), \
@@ -296,7 +296,7 @@ class TestBranchSwapAccess(unittest.TestCase):
 			patch.object(labels, "_user_branch_warehouses", return_value=branch_wh), \
 			patch.object(labels, "_require_label", return_value="LBL-1"), \
 			patch.object(frappe.db, "get_value", return_value={"item": "I", "storage_location": label_wh}), \
-			patch.object(frappe, "new_doc", return_value=doc), \
+			patch.object(frappe, "new_doc", return_value=doc), 			patch.object(frappe.utils, "today", return_value="2026-12-10"), \
 			patch.object(ls, "resolve_our_label", return_value={"item_code": "L", "source_warehouse": "S"}), \
 			patch.object(ls, "our_label_unit_cost", return_value=1.0), \
 			patch.object(labels, "_swap_for_request", return_value=None), \
