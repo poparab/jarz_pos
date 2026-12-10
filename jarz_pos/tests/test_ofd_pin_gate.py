@@ -352,12 +352,16 @@ class BranchCollectedExemptionTests(unittest.TestCase):
 
 	def test_partner_order_flag_is_exempt(self):
 		self.assertTrue(
-			self._exempt({"custom_is_pickup": 0, "custom_is_partner_order": 1, "sales_partner": "", "remarks": ""})
+			self._exempt(
+				{"custom_is_pickup": 0, "custom_is_partner_order": 1, "sales_partner": "", "remarks": ""}
+			)
 		)
 
 	def test_ordinary_delivery_is_not_exempt(self):
 		self.assertFalse(
-			self._exempt({"custom_is_pickup": 0, "custom_is_partner_order": 0, "sales_partner": None, "remarks": ""})
+			self._exempt(
+				{"custom_is_pickup": 0, "custom_is_partner_order": 0, "sales_partner": None, "remarks": ""}
+			)
 		)
 
 	def test_lookup_failure_is_not_exempt(self):
@@ -375,3 +379,48 @@ class BranchCollectedExemptionTests(unittest.TestCase):
 
 		self.assertEqual(len(errors), 1)
 		self.assertIn("DOOR", errors[0])
+
+	def test_employee_purpose_is_exempt(self):
+		self.assertTrue(
+			self._exempt(
+				{
+					"custom_is_pickup": 0,
+					"sales_partner": None,
+					"remarks": "",
+					"custom_order_purpose": "Employee",
+				}
+			)
+		)
+
+	def test_deliver_at_branch_policy_is_exempt(self):
+		from jarz_pos.services import delivery_pin_requirement
+
+		with patch.object(delivery_pin_requirement, "policy_delivers_at_branch", return_value=True) as check:
+			self.assertTrue(
+				self._exempt(
+					{
+						"custom_is_pickup": 0,
+						"sales_partner": None,
+						"remarks": "",
+						"custom_order_purpose": "",
+						"custom_commercial_policy": "Employee Order",
+					}
+				)
+			)
+		check.assert_called_once_with("Employee Order")
+
+	def test_courier_policy_is_not_exempt(self):
+		from jarz_pos.services import delivery_pin_requirement
+
+		with patch.object(delivery_pin_requirement, "policy_delivers_at_branch", return_value=False):
+			self.assertFalse(
+				self._exempt(
+					{
+						"custom_is_pickup": 0,
+						"sales_partner": None,
+						"remarks": "",
+						"custom_order_purpose": "B2B Supply",
+						"custom_commercial_policy": "B2B Supply",
+					}
+				)
+			)

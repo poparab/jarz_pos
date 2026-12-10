@@ -46,6 +46,9 @@ SETTING_FIELDNAME = "require_delivery_pin_for_ofd"
 #: writes; this module only ever reads them.
 PIN_FIELDS = ("custom_latitude", "custom_longitude")
 
+#: ``Sales Invoice.custom_order_purpose`` of a staff purchase.
+EMPLOYEE_PURPOSE = "Employee"
+
 
 def pin_gate_enabled() -> bool:
 	"""Master switch (``Jarz POS Settings.require_delivery_pin_for_ofd``).
@@ -139,6 +142,10 @@ def invoice_pin_exempt(invoice_name: str) -> bool:
 	* **Sales Partner orders** (Talabat) — the partner's rider collects from the
 	  branch and delivers with the partner's own address. ``sales_partner`` set,
 	  or ``custom_is_partner_order`` ticked.
+	* **Employee orders** — staff collect at the branch. Order purpose
+	  ``Employee``, or any commercial policy whose fulfilment is "Deliver at
+	  Branch" (the ``Employee Order`` policy) — the same rule
+	  ``delivery_pin_requirement.pin_exempt`` applies at order creation.
 
 	A courier we send to the customer's door still needs the pin.
 
@@ -151,7 +158,12 @@ def invoice_pin_exempt(invoice_name: str) -> bool:
 	try:
 		fields = ["sales_partner", "remarks"]
 		meta = frappe.get_meta("Sales Invoice")
-		for optional in ("custom_is_pickup", "custom_is_partner_order"):
+		for optional in (
+			"custom_is_pickup",
+			"custom_is_partner_order",
+			"custom_order_purpose",
+			"custom_commercial_policy",
+		):
 			if meta.has_field(optional):
 				fields.append(optional)
 		row = frappe.db.get_value("Sales Invoice", name, fields, as_dict=True)
@@ -165,7 +177,16 @@ def invoice_pin_exempt(invoice_name: str) -> bool:
 		return True
 	if str(row.get("sales_partner") or "").strip():
 		return True
-	return _truthy(row.get("custom_is_partner_order"))
+	if _truthy(row.get("custom_is_partner_order")):
+		return True
+	if str(row.get("custom_order_purpose") or "").strip() == EMPLOYEE_PURPOSE:
+		return True
+	policy = str(row.get("custom_commercial_policy") or "").strip()
+	if policy:
+		from jarz_pos.services.delivery_pin_requirement import policy_delivers_at_branch
+
+		return policy_delivers_at_branch(policy) is True
+	return False
 
 
 def missing_pin_error(invoice_name: str) -> str:
