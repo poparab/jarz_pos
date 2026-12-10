@@ -136,7 +136,8 @@
   "owner_loan_long_term_account",
   "owner_loan_recorders",
   "factory_fulfilment_section",
-  "factory_fulfilment_warehouse"
+  "factory_fulfilment_warehouse",
+  "factory_desk_enabled"
  ],
  "fields": [
   {
@@ -1006,12 +1007,20 @@
    "fieldtype": "Link",
    "label": "Factory Finished-Goods Store",
    "options": "Warehouse"
+  },
+  {
+   "default": "0",
+   "description": "Factory Desk: B2B Supply orders booked on the \"Factory Desk\" POS Profile ship from the store above, with their own board and till and no shift. While on, a NEW branch order can no longer use \"Ship from factory\". Switched from the app (Factory settings); switching off is refused while desk orders await dispatch.",
+   "fieldname": "factory_desk_enabled",
+   "fieldtype": "Check",
+   "label": "Factory Desk Enabled",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-10 18:00:00.000000",
+ "modified": "2026-12-10 20:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

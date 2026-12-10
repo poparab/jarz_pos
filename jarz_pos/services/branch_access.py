@@ -231,6 +231,36 @@ def _enabled_profiles() -> list[str]:
 	return sorted(frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name") or [])
 
 
+def _off_desks(manage_all: bool) -> list[str]:
+	"""The Factory Desk while it is switched OFF, for a manager of every branch; else [].
+
+	The desk's people must be chosen BEFORE a manager switches it on (switching
+	on is what makes it bookable), so the managers who may staff any branch see
+	it, disabled, on this screen. An enabled desk is already an enabled profile,
+	and a site with no desk gets [] (feature factory-desk).
+	"""
+	if not manage_all:
+		return []
+	try:
+		from jarz_pos.utils.branches import desk_profiles
+
+		return list(desk_profiles(enabled_only=False))
+	except Exception:
+		return []
+
+
+def _is_off_desk_for(caller: str | None, profile: str) -> bool:
+	"""``profile`` is a switched-off Factory Desk that ``caller`` may staff (manage-all only)."""
+	if not profile or not can_manage_all(caller):
+		return False
+	try:
+		from jarz_pos.utils.branches import desk_profiles
+
+		return profile in desk_profiles(enabled_only=False)
+	except Exception:
+		return False
+
+
 def _user_profiles(user: str) -> list[str]:
 	return access_control.get_user_pos_profiles(user) or []
 
@@ -293,7 +323,9 @@ def ensure_can_manage(pos_profile: str, target_user: str | None = None) -> None:
 	ensure_access()
 	profile = _clean(pos_profile)
 	enabled = _enabled_profiles()
-	if not profile or profile not in enabled:
+	# The one exception: a switched-off Factory Desk, for a manager of every
+	# branch, so its members exist before it is switched on (feature factory-desk).
+	if not profile or (profile not in enabled and not _is_off_desk_for(_session_user(), profile)):
 		frappe.throw(_("{0} is not an active branch.").format(pos_profile or _("(no branch)")))
 
 	caller = _session_user()
@@ -1486,11 +1518,23 @@ def get_branch_access() -> dict[str, Any]:
 	manage_all = can_manage_all(caller)
 	manageable = set(manageable_profiles(caller))
 	enabled = _enabled_profiles()
+	# A switched-off Factory Desk is listed (and manageable) for a manager of
+	# every branch; with no desk, or the desk on, ``enabled`` is unchanged.
+	off_desks = [d for d in _off_desks(manage_all) if d not in enabled]
+	if off_desks:
+		enabled = sorted(enabled + off_desks)
+		manageable |= set(off_desks)
 
 	location_by_profile = {p: loc for loc, p in profiles_by_shift_location().items()}
+	# ``profile_type`` lets the screen badge the Factory Desk (feature
+	# factory-desk); desk members are managed here like any branch's, and the
+	# desk never has an open shift, so its access can always change.
+	from jarz_pos.utils.branches import profile_type
+
 	branches = [
 		{
 			"pos_profile": profile,
+			"profile_type": profile_type(profile),
 			"shift_location": location_by_profile.get(profile),
 			"manageable": profile in manageable,
 			"open_shift": _open_shift_payload(profile),

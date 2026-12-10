@@ -623,6 +623,8 @@ def _record(invoice_doc: Any) -> str | None:
 	# A cancelled invoice shipped nothing; there is no territory to correct.
 	if snapshot.get("docstatus") == 2:
 		return None
+	if _is_factory_desk_order(snapshot):
+		return None
 
 	exception_type = detect_exception_type(
 		territory=snapshot.get("raw_territory"),
@@ -635,6 +637,23 @@ def _record(invoice_doc: Any) -> str | None:
 		return None
 
 	return _insert_exception(snapshot, exception_type)
+
+
+def _is_factory_desk_order(snapshot: dict[str, Any]) -> bool:
+	"""True when the order was booked on the Factory Desk (feature factory-desk).
+
+	A desk order ships from the factory to a shop anywhere in the city, so it is
+	out of the branch map BY DESIGN: comparing its territory with a branch would
+	file every desk order as a crossing nobody can correct. Both the on_submit
+	hook and the daily sweep come through here. Never raises; a failed lookup
+	answers False, which keeps the pre-existing behaviour.
+	"""
+	try:
+		from jarz_pos.utils.branches import is_factory_desk
+
+		return is_factory_desk(snapshot.get("pos_profile_used"))
+	except Exception:
+		return False
 
 
 def _is_counter_fulfilled(snapshot: dict[str, Any]) -> bool:
@@ -995,6 +1014,9 @@ def _backfill_one(row: dict[str, Any], summary: dict[str, Any], dry_run: bool) -
 		snapshot = build_snapshot(row)
 		if not snapshot:
 			summary["failed"] += 1
+			return
+		if _is_factory_desk_order(snapshot):
+			summary["clean"] += 1
 			return
 
 		exception_type = detect_exception_type(

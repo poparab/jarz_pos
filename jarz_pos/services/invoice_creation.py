@@ -19,8 +19,10 @@ from jarz_pos.services import customer_deals as _customer_deals
 from jarz_pos.services import delivery_handling as _delivery
 from jarz_pos.services import delivery_pin_requirement as _delivery_pin
 from jarz_pos.services import delivery_promotions as _delivery_promotions
+from jarz_pos.services import factory_desk as _factory_desk
 from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 from jarz_pos.services import promo_codes as _promo_codes
+from jarz_pos.utils import branches as _branches
 from jarz_pos.utils.access_control import ShiftRequiredError, get_open_shift_for_profile
 from jarz_pos.utils.account_utils import (
 	ensure_partner_receivable_subaccount,
@@ -2224,15 +2226,23 @@ def create_pos_invoice(
 		# STEP 3: POS Profile Validation
 		print("\n3️⃣ POS PROFILE VALIDATION:")
 		pos_profile = validate_pos_profile(pos_profile_name, logger)
+		# The Factory Desk (feature factory-desk): a B2B order whose jars, cash
+		# and card all belong to the factory. See services/factory_desk.py.
+		is_desk_order = _branches.is_factory_desk(pos_profile.name)
 
 		# STEP 3.1: Snap the requested delivery window onto this profile's real
 		# slot grid. The POS picks a slot when the cart is opened and never
 		# revisits it, so a cart left open past its own slot arrives with a start
 		# that has already gone by; storing it verbatim (or, as before, rewriting
 		# it to "now + 5 minutes") books a window no timetable sells.
-		delivery_datetime, delivery_end_datetime = _normalize_delivery_window(
-			pos_profile.name, delivery_datetime, logger
-		)
+		if is_desk_order:
+			# The desk has no slot grid (owner: a delivery date plus an optional
+			# window), so the requested window is stored exactly as given.
+			delivery_end_datetime = _requested_delivery_end()
+		else:
+			delivery_datetime, delivery_end_datetime = _normalize_delivery_window(
+				pos_profile.name, delivery_datetime, logger
+			)
 
 		# STEP 3.5: Resolve Commercial Policy / Order Purpose (gated; Standard is inert)
 		policy_decision = _commercial_policy.resolve_commercial_policy(
@@ -2249,8 +2259,23 @@ def create_pos_invoice(
 		# STEP 3.55: Ship from factory. Every refusal (purpose, role, store) runs
 		# here, before anything is inserted; the lines are stamped after STEP 8,
 		# because set_missing_values() rewrites line warehouses from the profile.
+		# An amendment rebooked across the desk boundary is a move by another
+		# name, refused like update_invoice_branch (no desk: no read).
+		_factory_desk.assert_amendment_stays_on_its_side(amended_from, pos_profile.name)
 		factory_warehouse = None
-		if _is_requested_flag(fulfil_from_factory):
+		if is_desk_order:
+			# A desk order ALWAYS ships from the factory store: the switch is
+			# implied, never read. Only B2B Supply, only the people who may ship
+			# from the factory at all.
+			factory_warehouse = _factory_desk.assert_can_book_on_desk(
+				policy_decision.order_purpose, getattr(pos_profile, "company", None)
+			)
+			print(f"   🏭 Factory Desk order: stock will leave {factory_warehouse}")
+		elif _is_requested_flag(fulfil_from_factory):
+			# Once the desk is on, a NEW branch order may no longer borrow the
+			# factory's stock (owner: whoever holds the jars owns the card). An
+			# amendment of an order already booked that way keeps working.
+			_factory_desk.assert_branch_factory_switch_allowed(amended_from)
 			factory_warehouse = _factory_fulfilment.assert_can_fulfil_from_factory(
 				policy_decision.order_purpose, getattr(pos_profile, "company", None)
 			)

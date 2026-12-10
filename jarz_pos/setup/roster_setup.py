@@ -161,13 +161,20 @@ def _auto_map_profiles(log: dict[str, list[str]]) -> None:
 	one Shift Location. Anything matching zero or several is left blank for a
 	human, because guessing which branch a manager may roster is precisely the
 	decision that must not be made by a string heuristic.
+
+	The Factory Desk is never mapped: it has no shift, and a shift location
+	would pull it into checklists and the labour reports (feature factory-desk).
 	"""
 	try:
+		from jarz_pos.utils.branches import exclude_desks
+
 		locations = frappe.get_all("Shift Location", pluck="name")
-		profiles = frappe.get_all(
-			"POS Profile",
-			filters={POS_PROFILE_LOCATION_FIELD: ("is", "not set")},
-			pluck="name",
+		profiles = exclude_desks(
+			frappe.get_all(
+				"POS Profile",
+				filters={POS_PROFILE_LOCATION_FIELD: ("is", "not set")},
+				pluck="name",
+			)
 		)
 	except Exception:
 		_logger().error("Could not read POS Profiles / Shift Locations", exc_info=True)

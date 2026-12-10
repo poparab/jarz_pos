@@ -389,13 +389,22 @@ class _Sides:
 
 
 def _load_sides() -> _Sides:
+	"""The factory store and the branches. The Factory Desk is never a branch side.
+
+	The desk's warehouse IS the factory store, so leaving it in would make the
+	factory a "branch" too and every factory -> store move would demand a
+	handover (feature factory-desk). ``exclude_desks`` returns the rows
+	unchanged on a site with no desk.
+	"""
+	from jarz_pos.utils.branches import exclude_desks
+
 	profiles = frappe.get_all(
 		"POS Profile",
 		filters={"disabled": 0},
 		fields=["name", "warehouse"],
 		order_by="name asc",
 	)
-	return _Sides(transfer_api._get_default_fg_warehouse(), profiles or [])
+	return _Sides(transfer_api._get_default_fg_warehouse(), exclude_desks(profiles or []))
 
 
 def _open_shift_profiles(user: str) -> set[str]:

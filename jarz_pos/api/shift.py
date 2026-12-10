@@ -435,6 +435,14 @@ def start_shift(pos_profile: str, opening_balances: list[dict[str, Any]] | None 
 	if not pos_profile:
 		frappe.throw(_("POS Profile is required"))
 
+	# The Factory Desk has no shift (owner, 2026-12-10): its cash is checked by a
+	# weekly till count instead. An open desk shift would also pull the desk into
+	# the shift-close gates and reminders, which are built for branch drawers.
+	from jarz_pos.utils.branches import is_factory_desk
+
+	if is_factory_desk(pos_profile):
+		frappe.throw(_("The Factory Desk has no shift. Its cash is checked by the weekly till count."))
+
 	_assert_user_has_profile_access(user, pos_profile)
 
 	# Only check THIS profile for an existing open shift.

@@ -20,6 +20,7 @@ from frappe.utils import cint, flt, getdate, nowdate
 
 from jarz_pos.constants import ROLES
 from jarz_pos.services import daily_production_plan as planning
+from jarz_pos.services import factory_desk as _factory_desk
 from jarz_pos.services import production_planning as board
 
 PLAN_DOCTYPE = "Jarz Production Plan"
@@ -124,6 +125,13 @@ def get_plan_template(company: str | None = None, plan_date: str | None = None) 
 				"uses_mix": per_unit > planning.QTY_EPSILON,
 			}
 		)
+
+	# Booked, undispatched factory orders (Factory Desk and "Ship from factory")
+	# per jar, as confirmed demand: those jars are sold, so a 150-jar shop order
+	# must drive what the factory makes (feature factory-desk). Adds
+	# b2b_committed_qty / b2b_order_count / b2b_next_delivery_date per item when
+	# the factory store is configured; nothing otherwise.
+	_factory_desk.annotate_b2b_demand(items)
 
 	return {
 		"company": company,

@@ -760,7 +760,7 @@ def dispatch_settlement(
 		if not fn:
 			frappe.throw(f"Unsupported partner settlement: {key}")
 		if not pos_profile:
-			pos_profile = frappe.db.get_value("POS Profile", {"disabled": 0}, "name")
+			pos_profile = _first_branch_profile()
 		return fn(
 			inv,
 			pos_profile=pos_profile or "",
@@ -784,7 +784,19 @@ def dispatch_settlement(
 	except Exception:
 		pass
 	if not pos_profile:
-		pos_profile = frappe.db.get_value("POS Profile", {"disabled": 0}, "name")
+		pos_profile = _first_branch_profile()
 	return fn(
 		inv, pos_profile=pos_profile or "", payment_type=payment_type, party_type=party_type, party=party
 	)
+
+
+def _first_branch_profile():
+	"""The legacy "first enabled profile" fallback, never answering the Factory Desk.
+
+	Same query as before; only an answer that happens to be the desk is replaced
+	by the first enabled branch, so without a desk the result is unchanged
+	(feature factory-desk).
+	"""
+	from jarz_pos.utils.branches import prefer_branch
+
+	return prefer_branch(frappe.db.get_value("POS Profile", {"disabled": 0}, "name"))

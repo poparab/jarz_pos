@@ -162,8 +162,12 @@ def validate_pos_profile(pos_profile_name, logger):
 		logger.debug("Finding default POS Profile")
 		print("   Finding default POS Profile...")
 
-		# Frappe best practice: Use filters dict for complex queries
-		pos_profile_name = frappe.db.get_value("POS Profile", {"disabled": 0}, "name")
+		# Frappe best practice: Use filters dict for complex queries.
+		# Never defaults to the Factory Desk: an order with no profile named is a
+		# branch order, and the desk sells factory stock (feature factory-desk).
+		from jarz_pos.utils.branches import prefer_branch
+
+		pos_profile_name = prefer_branch(frappe.db.get_value("POS Profile", {"disabled": 0}, "name"))
 		if not pos_profile_name:
 			error_msg = "No active POS Profile found. Please create and enable a POS Profile."
 			logger.error(error_msg)

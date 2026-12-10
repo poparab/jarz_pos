@@ -211,6 +211,22 @@ RAW PARAMETERS:
 				required_delivery_datetime = f"{delivery_date} {delivery_time_from}"
 			except Exception:
 				pass
+		elif delivery_date and not required_delivery_datetime:
+			# The Factory Desk books a delivery DATE with an optional window (owner,
+			# 2026-12-10; no slot grid). A date alone covers the working day,
+			# 10:00-22:00, so the card is not "late" from 01:00: the end goes on as
+			# ``delivery_end_datetime`` (duration 43200 s) unless the app sent its
+			# own end or duration. Branches keep their slot-only behaviour untouched.
+			from jarz_pos.utils.branches import is_factory_desk
+
+			if is_factory_desk(pos_profile_name):
+				from jarz_pos.services.factory_desk import date_only_window
+
+				required_delivery_datetime, day_end = date_only_window(delivery_date)
+				if not (
+					frappe.form_dict.get("delivery_end_datetime") or frappe.form_dict.get("delivery_duration")
+				):
+					frappe.form_dict["delivery_end_datetime"] = day_end
 
 		# Call the refactored service function
 		result = _create_invoice(

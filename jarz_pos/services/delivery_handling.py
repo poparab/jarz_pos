@@ -270,7 +270,11 @@ def _resolve_guarded_settlement_profile(pos_profile: str | None, *, action_label
 		return profile
 
 	if is_unrestricted_user():
-		fallback = frappe.db.get_value("POS Profile", {"disabled": 0}, "name")
+		from jarz_pos.utils.branches import prefer_branch
+
+		# Never the Factory Desk: a guessed profile is a guessed till, and the
+		# desk's till is the factory manager's (feature factory-desk).
+		fallback = prefer_branch(frappe.db.get_value("POS Profile", {"disabled": 0}, "name"))
 		if not fallback:
 			frappe.throw(_("POS Profile is required to resolve Cash account"))
 		return str(fallback)

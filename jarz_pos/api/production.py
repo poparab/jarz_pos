@@ -18,6 +18,7 @@ import frappe
 from frappe import _
 
 from jarz_pos.constants import ROLES
+from jarz_pos.services import factory_desk as _factory_desk
 from jarz_pos.services import production_planning as planning
 
 # Suggestions are recomputed from Bin and BOM data that moves constantly, but a
@@ -191,7 +192,7 @@ def get_production_suggestions(
 		except Exception:
 			cached = None
 		if cached:
-			return _apply_status_filter(cached, status)
+			return _factory_desk.with_b2b_demand(_apply_status_filter(cached, status))
 
 	context = planning.get_planning_context(company)
 	# Phantom BOMs are excluded for the same reason the Bases tab excludes
@@ -239,7 +240,10 @@ def get_production_suggestions(
 		# A dead cache must degrade to "slower", never to "broken".
 		frappe.log_error(title="JARZ Production – suggestion cache write failed", message=cache_key)
 
-	return _apply_status_filter(payload, status)
+	# Booked, undispatched factory orders (Factory Desk and "Ship from factory")
+	# as confirmed demand per item. Added on the way OUT, never cached: a booking
+	# must show on the next read, not after the cache expires (feature factory-desk).
+	return _factory_desk.with_b2b_demand(_apply_status_filter(payload, status))
 
 
 def _apply_status_filter(payload: dict[str, Any], status: str | None) -> dict[str, Any]:

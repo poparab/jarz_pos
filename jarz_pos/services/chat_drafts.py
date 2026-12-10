@@ -1262,14 +1262,21 @@ def sum_menu_stock(stock_items: Iterable[str], bins: Iterable[tuple[str, str, fl
 def _branch_stock(codes: Iterable[str]) -> dict[str, float]:
 	"""Jars of each stock item a customer can be sold: every enabled POS profile's
 	warehouse plus the Transit warehouses (jars on the route to a branch), each
-	warehouse floored at zero (``sum_menu_stock``)."""
+	warehouse floored at zero (``sum_menu_stock``).
+
+	Never the Factory Desk's warehouse: that is the factory store, whose jars are
+	made for B2B orders and must not be offered to a retail chat customer
+	(feature factory-desk). With no desk nothing is removed."""
 	codes = sorted({c for c in codes if c})
 	if not codes:
 		return {}
 	try:
+		from jarz_pos.utils.branches import desk_warehouses
+
 		warehouses = {
 			w for w in frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="warehouse") if w
 		}
+		warehouses -= desk_warehouses()
 		if not warehouses:
 			return {}
 		warehouses |= set(

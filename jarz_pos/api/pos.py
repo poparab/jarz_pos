@@ -284,6 +284,10 @@ def get_pos_profiles():
 	except Exception:
 		pass
 
+	# ``profile_type`` (feature factory-desk): "Branch" or "Factory Desk", so the
+	# app badges the desk and never auto-selects it as the single branch.
+	from jarz_pos.utils.branches import profile_type
+
 	result = []
 	for p in profiles:
 		row = p["name"]
@@ -296,6 +300,7 @@ def get_pos_profiles():
 				entry["default_delivery_partner"] = (
 					frappe.db.get_value("POS Profile", p["name"], "custom_default_delivery_partner") or None
 				)
+			entry["profile_type"] = profile_type(p["name"])
 			result.append(entry)
 		else:
 			result.append(row)
@@ -510,17 +515,24 @@ def resolve_customer_price_list(
 	return result
 
 
-def _factory_stock_for(from_factory, item_codes) -> dict | None:
+def _factory_stock_for(from_factory, item_codes, profile: str | None = None) -> dict | None:
 	"""Factory stock per item when the cart asked for it, else None (branch stock).
 
 	``from_factory`` is the POS cart's "Ship from factory" switch. ``None`` when the
 	switch is off or the factory store is not usable, so the caller keeps the
 	branch figures exactly as before. ``available`` is the factory Bin less what
 	booked, not-yet-dispatched factory orders already hold.
+
+	A Factory Desk ``profile`` implies the switch (feature factory-desk): every
+	desk order ships from the factory, so its cart must see the factory's FREE
+	stock, not the raw Bin of the store the desk profile points at.
 	"""
 	flag = from_factory
 	if not (flag is True or str(flag or "").strip().lower() in {"1", "true", "yes", "on"}):
-		return None
+		from jarz_pos.utils.branches import is_factory_desk
+
+		if not (profile and is_factory_desk(profile)):
+			return None
 	from jarz_pos.services import factory_fulfilment as _factory
 
 	warehouse = _factory.get_factory_warehouse()
@@ -650,7 +662,9 @@ def get_profile_bundles(
 				wh = None
 				print(f"Bundle items API - Profile: {profile} - Warehouse: None (error)")
 
-			factory_stock = _factory_stock_for(from_factory, [item["id"] for item in items_in_group])
+			factory_stock = _factory_stock_for(
+				from_factory, [item["id"] for item in items_in_group], profile=profile
+			)
 			if factory_stock is not None:
 				for item in items_in_group:
 					_apply_factory_stock(item, factory_stock, with_actual_qty=True)
@@ -793,7 +807,7 @@ def get_profile_products(
 		wh = None
 		print(f"Main items API - Profile: {profile} - Warehouse: None (error)")
 
-	factory_stock = _factory_stock_for(from_factory, [itm["id"] for itm in items])
+	factory_stock = _factory_stock_for(from_factory, [itm["id"] for itm in items], profile=profile)
 	if factory_stock is not None:
 		for itm in items:
 			_apply_factory_stock(itm, factory_stock)

@@ -4168,8 +4168,14 @@ def get_transfer_target_branches() -> dict[str, Any]:
 	source-side restriction (a user may only transfer orders that belong to
 	their own assigned profile) is enforced separately in update_invoice_branch
 	via _ensure_profile_scoped_invoice_access.
+
+	The Factory Desk is never offered as a target: whoever physically holds the
+	jars owns the card, and a branch order's jars are on the branch's shelf
+	(feature factory-desk).
 	"""
-	profiles = frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name") or []
+	from jarz_pos.utils.branches import exclude_desks
+
+	profiles = exclude_desks(frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name") or [])
 	return {
 		"success": True,
 		"branches": [{"name": profile, "title": profile} for profile in profiles],
@@ -6000,6 +6006,15 @@ def update_invoice_branch(invoice_id: str, new_branch: str) -> dict[str, Any]:
 			inv,
 			action_label="invoice transfer",
 		)
+
+		# Whoever holds the jars owns the card (owner, 2026-12-10): no order moves
+		# onto the Factory Desk, and no desk order moves off it. With no desk on
+		# the site this reads nothing and refuses nothing (feature factory-desk).
+		from jarz_pos.services.factory_desk import desk_move_refusal
+
+		desk_refusal = desk_move_refusal((inv.get("pos_profile"), inv.get("custom_kanban_profile")), new_branch)
+		if desk_refusal:
+			return {"success": False, "error": desk_refusal}
 
 		frappe.logger().info(f"Invoice docstatus: {inv.get('docstatus')}, is_pos: {inv.get('is_pos')}")
 

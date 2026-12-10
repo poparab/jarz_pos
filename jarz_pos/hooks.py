@@ -222,6 +222,12 @@ after_migrate = [
 	# Re-running every migrate is deliberate — it also reconciles returns whose
 	# best-effort board move failed.
 	"jarz_pos.setup.return_board_state.ensure_returned_board_state",
+	# Factory Desk (feature factory-desk): the disabled "Factory Desk" POS Profile
+	# on the factory store and its cash till, if missing. The migrate patch does
+	# it once; this re-run is for a site whose factory store was set later.
+	# Create-only, never raises. BEFORE ensure_roster_setup, which reads POS
+	# Profiles (and skips the desk).
+	"jarz_pos.services.factory_desk.ensure_factory_desk_after_migrate",
 	# Shift distribution: Employee roster fields, POS Profile -> Shift Location
 	# mapping, and the name-based auto-map that makes branch scoping work out of
 	# the box. Guarded on HRMS being installed, never raises. Deliberately last:

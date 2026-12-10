@@ -1298,10 +1298,19 @@ def assert_pos_profile_matches_territory(
 
 	Both "no territory" and "territory has no pos_profile" are treated as a
 	mismatch and require confirmation (override=True) to proceed.
+
+	Never for the Factory Desk: it ships from the factory to a shop anywhere in
+	the city, so every desk order is outside the branch map by design and the
+	confirmation would be asked on every single one (feature factory-desk).
 	"""
 	import json as _json
 
 	if override:
+		return
+
+	from jarz_pos.utils.branches import is_factory_desk
+
+	if is_factory_desk(pos_profile_name):
 		return
 
 	effective_territory = resolve_territory_name(territory_name) if territory_name else None

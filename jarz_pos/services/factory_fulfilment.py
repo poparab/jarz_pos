@@ -389,6 +389,76 @@ def committed_factory_qty(item_codes=None, warehouse: str | None = None) -> dict
 	return out
 
 
+def committed_factory_demand(item_codes=None, warehouse: str | None = None) -> dict[str, dict[str, Any]]:
+	""":func:`committed_factory_qty` with the WHEN: per item ``qty``, ``orders``, ``next_delivery_date``.
+
+	The production plan shows booked-but-undispatched factory orders (the
+	Factory Desk's and the phase-1 "Ship from factory" ones alike: both carry
+	``custom_fulfilment_warehouse``) as confirmed demand, so a 150-jar order
+	drives what the factory makes. Same population and quantity rule as
+	:func:`committed_factory_qty`; ``next_delivery_date`` is the earliest
+	``custom_delivery_date`` among those orders (None when none carries one).
+	Never raises; ``{}`` when the feature is off or the read fails.
+	"""
+	warehouse = _clean(warehouse) or get_factory_warehouse()
+	if not warehouse:
+		return {}
+	codes = sorted({str(c) for c in (item_codes or []) if c}) if item_codes is not None else None
+	if codes is not None and not codes:
+		return {}
+	params: dict[str, Any] = {"warehouse": warehouse, "closed": _CLOSED_STATES}
+	item_cond = ""
+	if codes is not None:
+		item_cond = "AND sii.item_code IN %(codes)s"
+		params["codes"] = tuple(codes)
+	try:
+		# nosemgrep: frappe-sql-format-injection -- only a constant fragment is interpolated; values are bound
+		rows = frappe.db.sql(
+			f"""
+			SELECT sii.item_code,
+			       SUM(COALESCE(NULLIF(sii.stock_qty, 0), sii.qty * COALESCE(NULLIF(sii.conversion_factor, 0), 1))) AS qty,
+			       COUNT(DISTINCT si.name) AS orders,
+			       MIN(si.custom_delivery_date) AS next_delivery_date
+			FROM `tabSales Invoice Item` sii
+			JOIN `tabSales Invoice` si ON si.name = sii.parent AND sii.parenttype = 'Sales Invoice'
+			WHERE si.docstatus = 1
+			  AND IFNULL(si.is_return, 0) = 0
+			  AND si.custom_fulfilment_warehouse = %(warehouse)s
+			  AND sii.warehouse = %(warehouse)s
+			  AND IFNULL(si.custom_sales_invoice_state, '') NOT IN %(closed)s
+			  {item_cond}
+			  AND NOT EXISTS (
+			      SELECT 1 FROM `tabDelivery Note Item` dni
+			      WHERE dni.against_sales_invoice = si.name AND dni.docstatus = 1
+			  )
+			GROUP BY sii.item_code
+			""",
+			params,
+			as_dict=True,
+		)
+	except Exception:
+		return {}
+	out: dict[str, dict[str, Any]] = {}
+	for row in rows or []:
+		getter = getattr(row, "get", None)
+		if not callable(getter):
+			continue
+		code = getter("item_code")
+		if not code:
+			continue
+		when = getter("next_delivery_date")
+		try:
+			orders = int(getter("orders") or 0)
+		except (TypeError, ValueError):
+			orders = 0
+		out[str(code)] = {
+			"qty": _float(getter("qty")),
+			"orders": orders,
+			"next_delivery_date": str(when)[:10] if when else None,
+		}
+	return out
+
+
 def factory_stock(item_codes, warehouse: str | None = None) -> dict[str, dict[str, float]]:
 	"""Per item: factory ``actual`` (Bin), ``committed`` and ``available`` = actual - committed."""
 	warehouse = _clean(warehouse) or get_factory_warehouse()

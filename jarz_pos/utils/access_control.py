@@ -355,9 +355,19 @@ def ensure_open_shift(pos_profile: str, *, action_label: str) -> None:
 
 	Only applies to users carrying ``custom_require_pos_shift``; managers and
 	back-office users configured without the flag are unaffected.
+
+	Never for the Factory Desk: the desk has no shift at all (owner,
+	2026-12-10; a weekly till count replaces it), so a shift could never be
+	open and every desk action would be refused. Checked after the user flag so
+	a user who needs no shift costs no extra read (feature factory-desk).
 	"""
 	profile = str(pos_profile or "").strip()
 	if not profile or not user_requires_pos_shift():
+		return
+
+	from jarz_pos.utils.branches import is_factory_desk
+
+	if is_factory_desk(profile):
 		return
 
 	if get_open_shift_for_profile(profile):

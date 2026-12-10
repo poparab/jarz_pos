@@ -634,13 +634,23 @@ def get_promo_performance(
 
 
 def _profile_warehouses() -> dict[str, str]:
-	"""{warehouse: POS Profile} for enabled profiles; first by name wins."""
+	"""{warehouse: POS Profile} for enabled profiles; first by name wins.
+
+	The Factory Desk is left out: its warehouse is the factory store, and a
+	waste line there is the factory's, not a branch called "Factory Desk". The
+	row then carries no branch and the app shows the store's own name, exactly
+	as it did before the desk existed (feature factory-desk).
+	"""
+	from jarz_pos.utils.branches import exclude_desks
+
 	out: dict[str, str] = {}
-	for row in frappe.get_all(
-		"POS Profile",
-		filters={"disabled": 0},
-		fields=["name", "warehouse"],
-		order_by="name asc",
+	for row in exclude_desks(
+		frappe.get_all(
+			"POS Profile",
+			filters={"disabled": 0},
+			fields=["name", "warehouse"],
+			order_by="name asc",
+		)
 	):
 		wh = row.get("warehouse")
 		if wh and wh not in out:

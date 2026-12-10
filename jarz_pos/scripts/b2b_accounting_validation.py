@@ -619,7 +619,10 @@ def _ensure_customer(ctx: RunContext, suffix: str, territory: str, group: str) -
 
 
 def _pick_pos_profile() -> str:
-	name = frappe.db.get_value("POS Profile", {"disabled": 0}, "name")
+	# Never the Factory Desk: PARTS A-D are branch scenarios (PART E is the desk's).
+	from jarz_pos.utils.branches import prefer_branch
+
+	name = prefer_branch(frappe.db.get_value("POS Profile", {"disabled": 0}, "name"))
 	if not name:
 		frappe.throw("No enabled POS Profile found — cannot run validation harness")
 	return name
@@ -1555,6 +1558,220 @@ def _run_factory_case(ctx: RunContext, env: dict) -> None:
 		print(traceback.format_exc())
 
 
+# ---------------------------------------------------------------------------
+# PART E — Factory Desk (feature factory-desk, 2026-12-10)
+# ---------------------------------------------------------------------------
+
+
+def _run_factory_desk_case(ctx: RunContext, env: dict) -> None:
+	"""A B2B Supply order booked ON the Factory Desk profile, end to end.
+
+	Proves on the real stack what tests/test_factory_desk.py mocks: the desk
+	stamps the factory store by itself (no switch sent), its Delivery Note posts
+	Stock Ledger Entries on the factory store and NOTHING on any branch
+	warehouse, cash collected for it lands in the "Factory Desk" till, every
+	voucher balances, no territory exception is filed, and the desk is absent
+	from the weekly-count scope, the stock-handover sides and the move-order
+	targets. A desk that is still switched off is enabled for the run and put
+	back exactly as found.
+	"""
+	from jarz_pos.utils import branches as _branches
+
+	section = "PART E [factory desk]"
+	desk = _branches.any_desk_profile()
+	if not desk:
+		ctx.skip(f"{section}: scenario", "no Factory Desk profile here (factory store unset, or setup not run)")
+		return
+	was_disabled = int(frappe.db.get_value("POS Profile", desk, "disabled") or 0)
+	if was_disabled:
+		frappe.db.set_value("POS Profile", desk, "disabled", 0, update_modified=False)
+		_branches.clear_cache()
+	try:
+		_factory_desk_body(ctx, env, section, desk)
+	except Exception as e:
+		ctx.record(f"{section}: unhandled exception", False, str(e))
+		print(traceback.format_exc())
+	finally:
+		if was_disabled:
+			frappe.db.set_value("POS Profile", desk, "disabled", 1, update_modified=False)
+			_branches.clear_cache()
+
+
+def _factory_desk_body(ctx: RunContext, env: dict, section: str, desk: str) -> None:
+	from jarz_pos.api import branch_weekly_count as _bwc
+	from jarz_pos.api import manager as _manager
+	from jarz_pos.services import factory_desk as _desk
+	from jarz_pos.services import factory_fulfilment as _factory
+	from jarz_pos.services import stock_handover as _handover
+	from jarz_pos.utils import branches as _branches
+
+	company = frappe.db.get_value("POS Profile", desk, "company")
+	factory = _factory.get_factory_warehouse()
+	problem = _factory.warehouse_problem(factory, company)
+	if problem:
+		ctx.skip(f"{section}: scenario", f"factory store not usable here: {problem}")
+		return
+
+	# The desk is never a branch.
+	sides = _handover._load_sides()
+	ctx.record(
+		f"{section}: desk absent from the stock-handover sides",
+		desk not in sides.profile_warehouse and not sides.is_branch(factory),
+		f"branch sides={sorted(sides.profile_warehouse)}",
+	)
+	scope = _bwc.count_scope(frappe.session.user)
+	ctx.record(f"{section}: desk absent from the weekly-count scope", desk not in scope, f"scope={scope}")
+	targets = [b["name"] for b in _manager.get_transfer_target_branches().get("branches") or []]
+	ctx.record(f"{section}: desk absent from move-order targets", desk not in targets, f"targets={targets}")
+	refusal = _desk.desk_move_refusal((desk,), targets[0] if targets else None)
+	ctx.record(f"{section}: moving a desk order off the desk is refused", bool(refusal), f"{refusal!r}")
+
+	till = _desk.till_account(company)
+	ctx.record(f"{section}: 'Factory Desk' till exists", bool(till), f"till={till}")
+	if not till:
+		return
+
+	items = env["items"]
+	stock_items = [c for c in items if frappe.db.get_value("Item", c, "is_stock_item")]
+	for code in stock_items:
+		try:
+			se = frappe.new_doc("Stock Entry")
+			se.stock_entry_type = "Material Receipt"
+			se.company = company
+			se.append("items", {"item_code": code, "qty": 10, "t_warehouse": factory, "basic_rate": 50})
+			se.flags.ignore_permissions = True
+			se.insert(ignore_permissions=True)
+			se.submit()
+			ctx.stock_entries.append(se.name)
+		except Exception as e:
+			ctx.record(f"{section}: fixture factory stock {code}@{factory}", False, str(e))
+
+	price_list = frappe.db.get_value("POS Profile", desk, "selling_price_list")
+	cart = [{"item_code": code, "qty": 1, "rate": _item_rate(code, price_list)} for code in items]
+	delivery_day = frappe.utils.add_days(frappe.utils.nowdate(), 1)
+	# The window the endpoint gives a date-only desk order (10:00-22:00); the end
+	# travels in form_dict exactly as api.invoices.create_pos_invoice puts it there.
+	day_start, day_end = _desk.date_only_window(delivery_day)
+	form = frappe.local.form_dict if getattr(frappe.local, "form_dict", None) is not None else None
+	had_end = form.get("delivery_end_datetime") if form is not None else None
+	try:
+		if form is not None:
+			form["delivery_end_datetime"] = day_end
+		result = create_pos_invoice(
+			cart_json=json.dumps(cart),
+			customer_name=env["customer_b2b"],
+			pos_profile_name=desk,
+			order_purpose="B2B Supply",
+			policy_reason="factory-desk validation harness",
+			required_delivery_datetime=day_start,
+		)
+		inv = (result or {}).get("invoice_name") or (result or {}).get("invoice_id") or (result or {}).get("name")
+		if not inv:
+			ctx.record(f"{section}: invoice creation", False, f"no name returned: {result!r}")
+			return
+		ctx.invoices.append(inv)
+	except Exception as e:
+		ctx.record(f"{section}: invoice creation", False, f"{type(e).__name__}: {e}")
+		print(traceback.format_exc())
+		return
+	finally:
+		if form is not None:
+			if had_end is None:
+				form.pop("delivery_end_datetime", None)
+			else:
+				form["delivery_end_datetime"] = had_end
+
+	si = frappe.get_doc("Sales Invoice", inv)
+	ctx.record(
+		f"{section}: date-only window stored as 10:00 for 12 h",
+		str(si.get("custom_delivery_time_from") or "").zfill(8)[:8] == _desk.DESK_DAY_START
+		and int(float(si.get("custom_delivery_duration") or 0)) == _desk.DESK_DAY_SECONDS,
+		f"from={si.get('custom_delivery_time_from')} duration={si.get('custom_delivery_duration')}",
+	)
+	ctx.record(
+		f"{section}: factory store stamped without the switch",
+		si.get("custom_fulfilment_warehouse") == factory,
+		f"{si.get('custom_fulfilment_warehouse')!r}",
+	)
+	line_whs = sorted({str(r.warehouse or "") for r in si.items})
+	ctx.record(f"{section}: every line on the factory store", line_whs == [factory], f"lines={line_whs}")
+	ctx.record(
+		f"{section}: the card is the desk's",
+		(si.get("custom_kanban_profile") or si.get("pos_profile")) == desk and si.get("pos_profile") == desk,
+		f"kanban={si.get('custom_kanban_profile')} profile={si.get('pos_profile')}",
+	)
+	ctx.record(
+		f"{section}: delivery date stored as given",
+		str(si.get("custom_delivery_date") or "")[:10] == str(delivery_day)[:10],
+		f"custom_delivery_date={si.get('custom_delivery_date')}",
+	)
+	if frappe.db.exists("DocType", "Jarz Territory Exception"):
+		filed = frappe.get_all("Jarz Territory Exception", filters={"sales_invoice": inv}, pluck="name")
+		ctx.record(f"{section}: no territory exception filed", not filed, f"rows={filed}")
+	si_bal, si_det = assert_gl_balanced("Sales Invoice", inv)
+	ctx.record(f"{section}: SI GL balanced", si_bal, si_det)
+
+	# Cash collected for a desk order lands in the desk's till.
+	pe = _pay_invoice_full_cash(ctx, inv, desk)
+	if pe:
+		paid_to = frappe.db.get_value("Payment Entry", pe, "paid_to")
+		ctx.record(f"{section}: cash lands in the 'Factory Desk' till", paid_to == till, f"paid_to={paid_to}")
+		pe_bal, pe_det = assert_gl_balanced("Payment Entry", pe)
+		ctx.record(f"{section}: PE GL balanced", pe_bal, pe_det)
+	else:
+		ctx.skip(f"{section}: cash lands in the 'Factory Desk' till", "invoice had nothing outstanding")
+
+	# Stock leaves the factory (the Delivery Note every dispatch route creates).
+	dn_res = _delivery.ensure_delivery_note_for_invoice(inv)
+	_absorb_related(ctx, inv)
+	if (dn_res or {}).get("error"):
+		ctx.record(f"{section}: Delivery Note created", False, str(dn_res.get("error")))
+		return
+	dns = sorted(_delivery_notes_for_invoice(inv))
+	for dn in dns:
+		if dn not in ctx.delivery_notes:
+			ctx.delivery_notes.append(dn)
+	ctx.record(f"{section}: Delivery Note created", bool(dns), f"{dns}")
+	sle_rows = (
+		frappe.get_all(
+			"Stock Ledger Entry",
+			filters={"voucher_type": "Delivery Note", "voucher_no": ["in", dns], "is_cancelled": 0},
+			fields=["warehouse", "item_code", "actual_qty"],
+			limit_page_length=0,
+		)
+		if dns
+		else []
+	)
+	branch_whs = {
+		w
+		for w in (
+			frappe.db.get_value("POS Profile", p, "warehouse") for p in _branches.branch_profiles(enabled_only=False)
+		)
+		if w and w != factory
+	}
+	if stock_items:
+		ctx.record(
+			f"{section}: every SLE on the factory store",
+			bool(sle_rows) and sorted({r["warehouse"] for r in sle_rows}) == [factory],
+			f"warehouses={sorted({r['warehouse'] for r in sle_rows})}",
+		)
+		ctx.record(
+			f"{section}: nothing on any branch warehouse",
+			not any(r["warehouse"] in branch_whs for r in sle_rows),
+			f"branch warehouses={sorted(branch_whs)}",
+		)
+	else:
+		ctx.skip(f"{section}: every SLE on the factory store", "no stock item in the fixture cart")
+	for dn in dns:
+		dn_bal, dn_det = assert_gl_balanced("Delivery Note", dn)
+		live_gl = frappe.db.count("GL Entry", {"voucher_type": "Delivery Note", "voucher_no": dn, "is_cancelled": 0})
+		ctx.record(
+			f"{section}: DN {dn} GL balanced",
+			dn_bal or live_gl == 0,
+			dn_det if live_gl else "no GL rows (perpetual inventory off)",
+		)
+
+
 def _check_factory_label_movement(ctx: RunContext, section: str, inv: str, customer: str, factory: str) -> None:
 	"""A factory line consumes the customer's label stored AT the factory, when one exists."""
 	from jarz_pos.services import label_stock as _ls
@@ -1896,6 +2113,11 @@ def run(cleanup: bool = True, report_path: str | None = None) -> dict:
 		# PART D — ship from factory (after PART C so it cannot disturb the golden diff)
 		print("\n--- PART D: ship from factory (B2B Supply, typed delivery income) ---")
 		_run_factory_case(ctx, env)
+		frappe.db.commit()
+
+		# PART E — Factory Desk (after PART D; never touches the golden diff)
+		print("\n--- PART E: Factory Desk (desk order, factory stock, desk till) ---")
+		_run_factory_desk_case(ctx, env)
 		frappe.db.commit()
 
 		# Compare baseline vs regression structurally.

@@ -3654,9 +3654,16 @@ def today() -> str:
 
 
 def user_profiles(roles: set[str]) -> dict[str, str]:
-	"""``{pos_profile: warehouse}`` the user may act in (a JARZ Manager: every enabled profile)."""
+	"""``{pos_profile: warehouse}`` the user may act in (a JARZ Manager: every enabled profile).
+
+	Never the Factory Desk: its warehouse is the factory store, which the
+	assistant already knows as "the factory" (``_FACTORY_WORDS``). Mapping it as a
+	branch would let a spoken "factory" resolve to a branch called "Factory Desk"
+	and offer the desk as a retail selling branch (feature factory-desk).
+	"""
 	from jarz_pos.api import expenses
 	from jarz_pos.constants import ROLES
+	from jarz_pos.utils.branches import exclude_desks
 
 	if ROLES.JARZ_MANAGER in roles:
 		names = expenses._manager_pos_profiles(expenses._default_company())
@@ -3667,7 +3674,7 @@ def user_profiles(roles: set[str]) -> dict[str, str]:
 	rows = frappe.get_all(
 		"POS Profile", filters={"name": ["in", names]}, fields=["name", "warehouse"], order_by="name asc"
 	)
-	return {r["name"]: r.get("warehouse") for r in rows if r.get("warehouse")}
+	return {r["name"]: r.get("warehouse") for r in exclude_desks(rows) if r.get("warehouse")}
 
 
 def _attach_uom_options(items: dict[str, dict[str, Any]]) -> None:

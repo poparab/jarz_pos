@@ -957,10 +957,21 @@ class TestConfigEndpoints(_Base):
 		self.p(ff, "default_company", return_value="JARZ")
 		self.p(ff, "_invoice_field_ready", return_value=True)
 
+	# The Factory Desk keys (feature factory-desk) read as off here: the mocked
+	# Settings answer None for factory_desk_enabled. test_factory_desk covers them.
+	DESK_OFF = {"desk_enabled": False, "desk_profile": None, "desk_member": False}
+
 	def test_config_for_a_b2b_rep(self):
 		self.db(roles=("B2B Sales Rep",))
 		self.assertEqual(
-			{"enabled": True, "warehouse": FG, "allowed": True, "can_configure": False, "warehouse_options": []},
+			{
+				"enabled": True,
+				"warehouse": FG,
+				"allowed": True,
+				"can_configure": False,
+				"warehouse_options": [],
+				**self.DESK_OFF,
+			},
 			self.api.get_factory_fulfilment_config(),
 		)
 
@@ -968,7 +979,14 @@ class TestConfigEndpoints(_Base):
 		self.setting = None
 		self.db(roles=("Jarz POS Staff",))
 		self.assertEqual(
-			{"enabled": False, "warehouse": None, "allowed": False, "can_configure": False, "warehouse_options": []},
+			{
+				"enabled": False,
+				"warehouse": None,
+				"allowed": False,
+				"can_configure": False,
+				"warehouse_options": [],
+				**self.DESK_OFF,
+			},
 			self.api.get_factory_fulfilment_config(),
 		)
 

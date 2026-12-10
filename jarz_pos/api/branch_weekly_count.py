@@ -49,6 +49,7 @@ from jarz_pos.api.inventory_count import (
 )
 from jarz_pos.constants import ROLES, STATUS
 from jarz_pos.services import label_stock
+from jarz_pos.utils.branches import exclude_desks
 from jarz_pos.utils.courier_visibility import (
 	get_allowed_pos_profiles_for_user,
 	user_has_global_profile_access,
@@ -190,12 +191,16 @@ def count_scope(user: str | None = None) -> list[str]:
 
 	A listed approver covers every enabled branch; anyone else keeps the usual
 	POS Profile scope.
+
+	The Factory Desk is never counted here: it holds no shelf of its own (its
+	stock is the factory store, counted by the factory), so it is left out of
+	both answers (feature factory-desk).
 	"""
 	user = user or frappe.session.user
 	listed = listed_count_approvers()
 	if listed and user in listed:
-		return list(frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name") or [])
-	return get_allowed_pos_profiles_for_user(user)
+		return exclude_desks(list(frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name") or []))
+	return exclude_desks(get_allowed_pos_profiles_for_user(user))
 
 
 def count_pending_in_scope(user: str | None = None) -> int:
@@ -233,7 +238,10 @@ def _full_name(user: str) -> str:
 
 
 def _branch_rows(profiles: list[str]) -> list[dict[str, Any]]:
-	"""Enabled POS Profiles (from *profiles*) that have a warehouse, by name."""
+	"""Enabled POS Profiles (from *profiles*) that have a warehouse, by name.
+
+	Never the Factory Desk (its warehouse is the factory store, not a branch shelf).
+	"""
 	if not profiles:
 		return []
 	rows = frappe.get_all(
@@ -242,7 +250,7 @@ def _branch_rows(profiles: list[str]) -> list[dict[str, Any]]:
 		fields=["name", "warehouse", "company"],
 		order_by="name asc",
 	)
-	return [r for r in rows or [] if r.get("warehouse")]
+	return [r for r in exclude_desks(rows or []) if r.get("warehouse")]
 
 
 def _member_profiles(user: str, profiles: list[str]) -> set[str]:

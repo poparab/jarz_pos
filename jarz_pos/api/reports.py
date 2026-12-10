@@ -838,7 +838,13 @@ def _material_locations(item_codes: list[str], selected: str | None, scoped_qty,
 				entry["stock_value"] += float(value_map.get(code, {}).get(wh, 0.0))
 		branches: dict[str, str] = {}
 		try:
-			for p in frappe.get_all("POS Profile", filters={"disabled": 0}, fields=["name", "warehouse"]):
+			from jarz_pos.utils.branches import exclude_desks
+
+			# The Factory Desk's warehouse is the factory store: it keeps its own
+			# warehouse name here, never the label of a branch (feature factory-desk).
+			for p in exclude_desks(
+				frappe.get_all("POS Profile", filters={"disabled": 0}, fields=["name", "warehouse"])
+			):
 				if p.get("warehouse") and p["warehouse"] not in branches:
 					branches[p["warehouse"]] = p["name"]
 		except Exception:

@@ -1410,8 +1410,15 @@ def run_reminders(now: datetime | None = None) -> dict[str, int]:
 				memo["rows"] = _open_shift_profiles()
 			return memo["rows"]
 
+		from jarz_pos.utils.branches import is_factory_desk
+
 		for profile, days in sorted(timings.items()):
 			try:
+				# The Factory Desk has no shift to close (feature factory-desk). It
+				# is created without a timetable; this keeps a timetable added by
+				# hand from waking anyone about a desk "closing".
+				if is_factory_desk(profile):
+					continue
 				window = current_window(days, now)
 				if not window:
 					continue
