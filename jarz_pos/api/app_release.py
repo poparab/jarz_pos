@@ -44,6 +44,16 @@ DEFAULT_DOWNLOAD_PATH = "/pos/download/"
 # Headers the app stamps on every request.
 BUILD_HEADER = "X-Jarz-Build"
 PLATFORM_HEADER = "X-Jarz-Platform"
+# Staff, Studio and Courier identify themselves with these instead of
+# X-Jarz-Build, which is the POS floor and would 426 them on an old backend.
+APP_HEADER = "X-Jarz-App"
+APP_BUILD_HEADER = "X-Jarz-App-Build"
+
+# The POS app's floor lives on Jarz POS Settings; every other app has a row in
+# this DocType, named by the app. No row = that app is ungated.
+POS_APP = "pos"
+APP_RELEASE_DOCTYPE = "Jarz Mobile App Release"
+KNOWN_APPS = ("staff", "studio", "courier")
 
 # Refused requests answer 426 Upgrade Required: distinct from 401 (which would
 # make the app log the user out) and from 403 (which reads as a permission bug).
@@ -142,13 +152,85 @@ def _normalize_platform(platform: Any) -> str:
 	return str(platform or "").strip().lower()
 
 
-def resolve_requirement(platform: Any, build_number: Any) -> dict[str, Any]:
+def _normalize_app(app: Any) -> str:
+	return str(app or "").strip().lower()
+
+
+def _app_row(app: str) -> dict[str, Any] | None:
+	"""The release row for a non-POS app, or None when absent or unreadable.
+
+	None means ungated: a missing row, a DocType that is not migrated yet and a
+	failed read all fail open.
+	"""
+	if app not in KNOWN_APPS:
+		return None
+	try:
+		row = frappe.db.get_value(
+			APP_RELEASE_DOCTYPE,
+			app,
+			[
+				"minimum_android_build",
+				"latest_android_build",
+				"first_gated_build",
+				"apk_download_url",
+				"force_update_message",
+			],
+			as_dict=True,
+		)
+	except Exception:
+		return None
+	return row or None
+
+
+def _app_download_url(app: str, row: dict[str, Any] | None) -> str:
+	configured = str((row or {}).get("apk_download_url") or "").strip()
+	if configured:
+		return configured
+	try:
+		base = (frappe.utils.get_url() or "").rstrip("/")
+	except Exception:
+		base = ""
+	return f"{base}/{app}/download/"
+
+
+def _resolve_app_requirement(app: str, platform: Any, build_number: Any) -> dict[str, Any]:
+	normalized_platform = _normalize_platform(platform)
+	current_build = _as_build_number(build_number)
+	row = _app_row(app)
+
+	minimum_build = _as_build_number((row or {}).get("minimum_android_build")) or 0
+	latest_build = _as_build_number((row or {}).get("latest_android_build")) or 0
+	gated = normalized_platform == GATED_PLATFORM and app in KNOWN_APPS
+
+	update_required = bool(gated and minimum_build and current_build and current_build < minimum_build)
+	update_available = bool(gated and latest_build and current_build and current_build < latest_build)
+
+	return {
+		"ok": True,
+		"app": app,
+		"platform": normalized_platform,
+		"gated": gated,
+		"current_build": current_build,
+		"minimum_build": minimum_build,
+		"latest_build": latest_build,
+		"update_required": update_required,
+		"update_available": update_available,
+		"download_url": _app_download_url(app, row),
+		"message": str((row or {}).get("force_update_message") or "").strip(),
+	}
+
+
+def resolve_requirement(platform: Any, build_number: Any, app: Any = None) -> dict[str, Any]:
 	"""Pure decision function: given a client's platform and build, what now?
 
 	Split out from the endpoint so both the whitelisted method and the request
 	gate answer from one place, and so the decision is testable without a
 	request context.
 	"""
+	normalized_app = _normalize_app(app)
+	if normalized_app and normalized_app != POS_APP:
+		return _resolve_app_requirement(normalized_app, platform, build_number)
+
 	normalized_platform = _normalize_platform(platform)
 	current_build = _as_build_number(build_number)
 
@@ -166,6 +248,7 @@ def resolve_requirement(platform: Any, build_number: Any) -> dict[str, Any]:
 
 	return {
 		"ok": True,
+		"app": POS_APP,
 		"platform": normalized_platform,
 		"gated": gated,
 		"current_build": current_build,
@@ -183,8 +266,13 @@ def resolve_requirement(platform: Any, build_number: Any) -> dict[str, Any]:
 def get_app_requirement(
 	platform: str | None = None,
 	build_number: str | None = None,
+	app: str | None = None,
 ) -> dict[str, Any]:
 	"""Tell the caller whether its build may still run.
+
+	``app`` is empty or ``pos`` for the POS app (floor on Jarz POS Settings);
+	``staff`` / ``studio`` / ``courier`` read their Jarz Mobile App Release row.
+	An unknown app or a missing row answers ungated.
 
 	``allow_guest`` because the check runs before login: a stale build must be
 	stopped at the splash screen, not after it has authenticated and started
@@ -192,13 +280,14 @@ def get_app_requirement(
 	it is a version floor and a public download URL.
 	"""
 	try:
-		return resolve_requirement(platform, build_number)
+		return resolve_requirement(platform, build_number, app)
 	except Exception:
 		# Fail open, loudly. A broken version check must never be the reason
 		# the POS will not open.
 		frappe.log_error(frappe.get_traceback(), "get_app_requirement failed")
 		return {
 			"ok": False,
+			"app": _normalize_app(app) or POS_APP,
 			"platform": _normalize_platform(platform),
 			"gated": False,
 			"current_build": _as_build_number(build_number),
@@ -227,21 +316,35 @@ def _requested_method() -> str:
 		return ""
 
 
-def _refuse_stale_build(build_number: int, minimum_build: int) -> None:
+def _refuse_stale_build(
+	build_number: int,
+	minimum_build: int,
+	app: str | None = None,
+	row: dict[str, Any] | None = None,
+) -> None:
 	"""Answer 426 with everything the client needs to self-heal.
 
 	Called outside the guarding try/except in :func:`before_request` so the
 	refusal itself is never mistaken for a bug and swallowed.
 	"""
-	message = (
-		_settings_str("mobile_force_update_message")
-		or f"This app version ({build_number}) is out of date. Install build {minimum_build} or newer to continue."
-	)
+	if app:
+		message = (
+			str((row or {}).get("force_update_message") or "").strip()
+			or f"This app version ({build_number}) is out of date. Install build {minimum_build} or newer to continue."
+		)
+		download_url = _app_download_url(app, row)
+		frappe.local.response["app"] = app
+	else:
+		message = (
+			_settings_str("mobile_force_update_message")
+			or f"This app version ({build_number}) is out of date. Install build {minimum_build} or newer to continue."
+		)
+		download_url = _download_url()
 	frappe.local.response["http_status_code"] = UPGRADE_REQUIRED_STATUS
 	frappe.local.response["update_required"] = True
 	frappe.local.response["minimum_build"] = minimum_build
 	frappe.local.response["current_build"] = build_number
-	frappe.local.response["download_url"] = _download_url()
+	frappe.local.response["download_url"] = download_url
 	frappe.local.response["message"] = message
 	raise AppUpgradeRequired(message)
 
@@ -258,6 +361,8 @@ def before_request() -> None:
 	webhooks and the deploy verifier, and a bug here would take the site down
 	rather than merely fail to block an old phone.
 	"""
+	app = None
+	app_row = None
 	try:
 		request = getattr(frappe.local, "request", None)
 		if request is None:
@@ -267,26 +372,45 @@ def before_request() -> None:
 		if headers is None:
 			return
 
-		build_number = _as_build_number(headers.get(BUILD_HEADER))
-		if build_number is None:
-			# No header: not our app, or a build old enough to predate it.
-			# Either way there is nothing to compare and nobody to tell.
-			return
+		declared_app = _normalize_app(headers.get(APP_HEADER))
+		if declared_app and declared_app != POS_APP:
+			# Staff / Studio / Courier: judged against their own row only, never
+			# against the POS floor.
+			if declared_app not in KNOWN_APPS:
+				return
+			build_number = _as_build_number(headers.get(APP_BUILD_HEADER))
+			if build_number is None:
+				return
+			if _normalize_platform(headers.get(PLATFORM_HEADER)) != GATED_PLATFORM:
+				return
+			app_row = _app_row(declared_app)
+			minimum_build = _as_build_number((app_row or {}).get("minimum_android_build")) or 0
+			if not minimum_build or build_number >= minimum_build:
+				return
+			if _requested_method() in _GATE_EXEMPT_METHODS:
+				return
+			app = declared_app
+		else:
+			build_number = _as_build_number(headers.get(BUILD_HEADER))
+			if build_number is None:
+				# No header: not our app, or a build old enough to predate it.
+				# Either way there is nothing to compare and nobody to tell.
+				return
 
-		if _normalize_platform(headers.get(PLATFORM_HEADER)) != GATED_PLATFORM:
-			return
+			if _normalize_platform(headers.get(PLATFORM_HEADER)) != GATED_PLATFORM:
+				return
 
-		minimum_build = _settings_int("mobile_minimum_android_build")
-		if not minimum_build or build_number >= minimum_build:
-			return
+			minimum_build = _settings_int("mobile_minimum_android_build")
+			if not minimum_build or build_number >= minimum_build:
+				return
 
-		if _requested_method() in _GATE_EXEMPT_METHODS:
-			return
+			if _requested_method() in _GATE_EXEMPT_METHODS:
+				return
 	except Exception:
 		# Any failure deciding => let the request through.
 		return
 
-	_refuse_stale_build(build_number, minimum_build)
+	_refuse_stale_build(build_number, minimum_build, app, app_row)
 
 
 class ReleasePublishRefused(Exception):
@@ -301,13 +425,92 @@ def _as_flag(value: Any) -> bool:
 	return bool(value)
 
 
+def _publish_app_release(
+	app: str,
+	build_number: Any,
+	download_url: str | None,
+	allow_lower: Any,
+	commit: Any,
+) -> dict[str, Any]:
+	"""``publish_android_release`` for Staff / Studio / Courier.
+
+	Upserts the app's Jarz Mobile App Release row. The first publish records
+	``first_gated_build`` (the first build that carries the update gate); a
+	floor below it is always refused, even with ``allow_lower``, because older
+	builds have no screen to explain a 426. Lowering otherwise needs
+	``allow_lower``. Writes bypass permissions and never touch Jarz POS Settings.
+	"""
+	if app not in KNOWN_APPS:
+		raise ReleasePublishRefused(f"Unknown app {app!r}; expected one of {', '.join(KNOWN_APPS)}")
+
+	target = _as_build_number(build_number)
+	if target is None:
+		raise ReleasePublishRefused(f"build_number must be a positive integer, got {build_number!r}")
+
+	row = _app_row(app)
+	exists = row is not None
+	previous_minimum = _as_build_number((row or {}).get("minimum_android_build")) or 0
+	previous_latest = _as_build_number((row or {}).get("latest_android_build")) or 0
+	first_gated = _as_build_number((row or {}).get("first_gated_build")) or 0
+
+	if first_gated and target < first_gated:
+		raise ReleasePublishRefused(
+			f"Refusing floor {target} for {app}: builds before {first_gated} have no update "
+			"gate, so a floor there would lock devices out with no screen to explain it."
+		)
+	if target < previous_minimum and not _as_flag(allow_lower):
+		raise ReleasePublishRefused(
+			f"Refusing to lower the {app} floor from {previous_minimum} to {target}. "
+			"Pass allow_lower=True if this rollback is deliberate."
+		)
+
+	if not first_gated:
+		first_gated = target
+
+	url = (download_url or "").strip()
+	values: dict[str, Any] = {
+		"minimum_android_build": target,
+		"latest_android_build": target,
+		"first_gated_build": first_gated,
+	}
+	if url:
+		values["apk_download_url"] = url
+
+	if exists:
+		frappe.db.set_value(APP_RELEASE_DOCTYPE, app, values)
+	else:
+		frappe.get_doc({"doctype": APP_RELEASE_DOCTYPE, "app": app, **values}).insert(
+			ignore_permissions=True
+		)
+
+	if _as_flag(commit):
+		frappe.db.commit()
+
+	return {
+		"ok": True,
+		"app": app,
+		"minimum_build": target,
+		"latest_build": target,
+		"previous_minimum_build": previous_minimum,
+		"previous_latest_build": previous_latest,
+		"first_gated_build": first_gated,
+		"download_url": url or str((row or {}).get("apk_download_url") or "").strip() or _app_download_url(app, None),
+		"changed": target != previous_minimum or target != previous_latest,
+	}
+
+
 def publish_android_release(
 	build_number: Any,
 	download_url: str | None = None,
 	allow_lower: Any = False,
 	commit: Any = True,
+	app: Any = POS_APP,
 ) -> dict[str, Any]:
 	"""Make ``build_number`` the build every Android device must be on.
+
+	``app`` selects whose floor moves: ``pos`` (default, Jarz POS Settings) or
+	``staff`` / ``studio`` / ``courier`` (their Jarz Mobile App Release row, see
+	:func:`_publish_app_release`).
 
 	Called by ``publish_apk.ps1`` after the APK is verified live on
 	``/pos/download/`` - never before, because the moment the floor moves every
@@ -336,6 +539,10 @@ def publish_android_release(
 	Jarz POS Settings validates every Link on the Single, and one stale Link
 	elsewhere on it would turn a routine release into a failed one.
 	"""
+	normalized_app = _normalize_app(app) or POS_APP
+	if normalized_app != POS_APP:
+		return _publish_app_release(normalized_app, build_number, download_url, allow_lower, commit)
+
 	target = _as_build_number(build_number)
 	if target is None:
 		raise ReleasePublishRefused(f"build_number must be a positive integer, got {build_number!r}")
@@ -366,6 +573,7 @@ def publish_android_release(
 
 	return {
 		"ok": True,
+		"app": POS_APP,
 		"minimum_build": target,
 		"latest_build": target,
 		"previous_minimum_build": previous_minimum,

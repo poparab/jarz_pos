@@ -29,9 +29,10 @@ class _Headers(dict):
 
 
 class AppReleaseTestCase(unittest.TestCase):
-	def _load_module(self, settings=None, url="https://erp.example.com"):
+	def _load_module(self, settings=None, url="https://erp.example.com", app_rows=None):
 		"""Import ``app_release`` against a stub frappe wired to ``settings``."""
 		values = dict(settings or {})
+		rows = {name: dict(row) for name, row in (app_rows or {}).items()}
 
 		fake_frappe = types.ModuleType("frappe")
 		fake_frappe.whitelist = lambda *args, **kwargs: (lambda fn: fn)
@@ -43,7 +44,19 @@ class AppReleaseTestCase(unittest.TestCase):
 				side_effect=lambda _dt, field, value: values.__setitem__(field, value)
 			),
 			commit=MagicMock(),
+			get_value=MagicMock(side_effect=lambda _dt, name, _fields, as_dict=False: rows.get(name)),
+			set_value=MagicMock(side_effect=lambda _dt, name, vals: rows[name].update(vals)),
 		)
+		fake_frappe.app_rows = rows
+
+		def _get_doc(data):
+			doc = MagicMock()
+			doc.insert.side_effect = lambda **_kw: rows.__setitem__(
+				data["app"], {k: v for k, v in data.items() if k != "doctype"}
+			)
+			return doc
+
+		fake_frappe.get_doc = MagicMock(side_effect=_get_doc)
 		fake_frappe.utils = SimpleNamespace(get_url=MagicMock(return_value=url))
 		fake_frappe.local = SimpleNamespace(request=None, form_dict={}, response={})
 
@@ -337,3 +350,269 @@ class TestPublishAndroidRelease(AppReleaseTestCase):
 		module = self._load_module()
 		module.publish_android_release(449, commit=False)
 		module.frappe.db.commit.assert_not_called()
+
+
+class TestPerAppRelease(AppReleaseTestCase):
+	"""Staff / Studio / Courier: judged against their own row, never the POS floor."""
+
+	STAFF_ROW = {
+		"staff": {
+			"minimum_android_build": 10,
+			"latest_android_build": 10,
+			"first_gated_build": 5,
+			"apk_download_url": "",
+			"force_update_message": "",
+		}
+	}
+
+	@staticmethod
+	def _app_request(module, app="staff", build="9", platform="android", path="/api/method/x.y"):
+		headers = _Headers()
+		if app is not None:
+			headers[module.APP_HEADER] = app
+		if build is not None:
+			headers[module.APP_BUILD_HEADER] = build
+		if platform is not None:
+			headers[module.PLATFORM_HEADER] = platform
+		module.frappe.local.request = SimpleNamespace(headers=headers, path=path)
+		module.frappe.local.form_dict = {}
+		module.frappe.local.response = {}
+
+	# --- pos path unchanged -------------------------------------------------
+	def test_pos_path_unchanged_with_and_without_app(self):
+		module = self._load_module(
+			settings={"mobile_minimum_android_build": 1200}, app_rows=self.STAFF_ROW
+		)
+		for app in (None, "", "pos", " POS "):
+			with self.subTest(app=app):
+				result = module.get_app_requirement(platform="android", build_number="1100", app=app)
+				self.assertTrue(result["update_required"])
+				self.assertEqual(result["minimum_build"], 1200)
+				self.assertEqual(result["app"], "pos")
+				self.assertEqual(result["download_url"], "https://erp.example.com/pos/download/")
+
+	def test_pos_headers_still_gate_when_app_header_is_pos(self):
+		module = self._load_module(settings={"mobile_minimum_android_build": 1200})
+		self._request(module, build="1100")
+		module.frappe.local.request.headers[module.APP_HEADER] = "pos"
+		with self.assertRaises(module.AppUpgradeRequired):
+			module.before_request()
+
+	def test_no_app_header_behaves_as_before_even_with_app_rows(self):
+		module = self._load_module(
+			settings={"mobile_minimum_android_build": 1200}, app_rows=self.STAFF_ROW
+		)
+		self._request(module, build="1100")
+		with self.assertRaises(module.AppUpgradeRequired):
+			module.before_request()
+		self.assertNotIn("app", module.frappe.local.response)
+
+	# --- isolation from the POS floor --------------------------------------
+	def test_staff_build_5_is_not_judged_against_pos_floor(self):
+		module = self._load_module(
+			settings={"mobile_minimum_android_build": 901},
+			app_rows={"staff": {**self.STAFF_ROW["staff"], "minimum_android_build": 0}},
+		)
+		self._app_request(module, app="staff", build="5")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+		result = module.get_app_requirement(platform="android", build_number="5", app="staff")
+		self.assertFalse(result["update_required"])
+		self.assertEqual(result["app"], "staff")
+
+	def test_app_build_header_is_not_confused_with_pos_build_header(self):
+		"""A staff request that also carries X-Jarz-Build is still judged as staff."""
+		module = self._load_module(settings={"mobile_minimum_android_build": 901})
+		self._app_request(module, app="staff", build="5")
+		module.frappe.local.request.headers[module.BUILD_HEADER] = "5"
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	# --- row floor ----------------------------------------------------------
+	def test_staff_below_row_floor_is_refused_with_426(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		self._app_request(module, build="9")
+
+		with self.assertRaises(module.AppUpgradeRequired) as caught:
+			module.before_request()
+
+		self.assertEqual(caught.exception.http_status_code, 426)
+		response = module.frappe.local.response
+		self.assertEqual(response["http_status_code"], 426)
+		self.assertTrue(response["update_required"])
+		self.assertEqual(response["minimum_build"], 10)
+		self.assertEqual(response["current_build"], 9)
+		self.assertEqual(response["app"], "staff")
+		self.assertEqual(response["download_url"], "https://erp.example.com/staff/download/")
+
+	def test_staff_at_row_floor_passes(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		self._app_request(module, build="10")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	def test_requirement_endpoint_for_staff(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		below = module.get_app_requirement(platform="android", build_number="9", app="staff")
+		at = module.get_app_requirement(platform="android", build_number="10", app="staff")
+		self.assertTrue(below["update_required"])
+		self.assertEqual(below["minimum_build"], 10)
+		self.assertEqual(below["download_url"], "https://erp.example.com/staff/download/")
+		self.assertFalse(at["update_required"])
+
+	def test_row_download_url_and_message_win(self):
+		rows = {"staff": {**self.STAFF_ROW["staff"], "apk_download_url": "https://cdn/x.apk", "force_update_message": "Update now"}}
+		module = self._load_module(app_rows=rows)
+		self._app_request(module, build="9")
+		with self.assertRaises(module.AppUpgradeRequired):
+			module.before_request()
+		self.assertEqual(module.frappe.local.response["download_url"], "https://cdn/x.apk")
+		self.assertEqual(module.frappe.local.response["message"], "Update now")
+
+	def test_exempt_method_is_not_refused_for_apps(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		self._app_request(
+			module, build="9", path="/api/method/jarz_pos.api.app_release.get_app_requirement"
+		)
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	# --- fail open ----------------------------------------------------------
+	def test_missing_row_is_ungated(self):
+		module = self._load_module(app_rows={})
+		self._app_request(module, app="courier", build="1")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+		result = module.get_app_requirement(platform="android", build_number="1", app="courier")
+		self.assertFalse(result["update_required"])
+		self.assertEqual(result["minimum_build"], 0)
+
+	def test_unknown_app_is_ungated(self):
+		module = self._load_module(
+			settings={"mobile_minimum_android_build": 901}, app_rows=self.STAFF_ROW
+		)
+		self._app_request(module, app="bogus", build="1")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+		result = module.get_app_requirement(platform="android", build_number="1", app="bogus")
+		self.assertTrue(result["ok"])
+		self.assertFalse(result["gated"])
+		self.assertFalse(result["update_required"])
+
+	def test_row_read_failure_is_ungated(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		module.frappe.db.get_value.side_effect = RuntimeError("table missing")
+		self._app_request(module, build="1")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	def test_web_and_ios_are_never_gated(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		for platform in ("web", "ios", None):
+			with self.subTest(platform=platform):
+				self._app_request(module, build="1", platform=platform)
+				module.before_request()
+				self.assertEqual(module.frappe.local.response, {})
+		for platform in ("web", "ios"):
+			result = module.get_app_requirement(platform=platform, build_number="1", app="staff")
+			self.assertFalse(result["gated"])
+			self.assertFalse(result["update_required"])
+
+	def test_garbage_or_missing_app_build_fails_open(self):
+		module = self._load_module(app_rows=self.STAFF_ROW)
+		for build in (None, "", "abc", "0", "-1"):
+			with self.subTest(build=build):
+				self._app_request(module, build=build)
+				module.before_request()
+				self.assertEqual(module.frappe.local.response, {})
+
+
+class TestPublishPerApp(AppReleaseTestCase):
+	def test_first_publish_creates_row_and_sets_first_gated_build(self):
+		module = self._load_module(settings={"mobile_minimum_android_build": 901})
+
+		result = module.publish_android_release(7, app="staff")
+
+		self.assertTrue(result["ok"])
+		self.assertEqual(result["app"], "staff")
+		self.assertEqual(result["minimum_build"], 7)
+		self.assertEqual(result["first_gated_build"], 7)
+		self.assertTrue(result["changed"])
+		self.assertEqual(result["download_url"], "https://erp.example.com/staff/download/")
+		row = module.frappe.app_rows["staff"]
+		self.assertEqual(row["minimum_android_build"], 7)
+		self.assertEqual(row["latest_android_build"], 7)
+		self.assertEqual(row["first_gated_build"], 7)
+		module.frappe.db.commit.assert_called_once()
+		# POS settings untouched.
+		module.frappe.db.set_single_value.assert_not_called()
+		self.assertEqual(module.frappe.db.get_single_value("Jarz POS Settings", "mobile_minimum_android_build"), 901)
+
+	def test_second_publish_raises_floor_and_keeps_first_gated_build(self):
+		module = self._load_module()
+		module.publish_android_release(7, app="studio")
+		result = module.publish_android_release(12, download_url="https://cdn/s.apk", app="studio")
+
+		self.assertEqual(result["previous_minimum_build"], 7)
+		self.assertEqual(result["first_gated_build"], 7)
+		row = module.frappe.app_rows["studio"]
+		self.assertEqual(row["minimum_android_build"], 12)
+		self.assertEqual(row["first_gated_build"], 7)
+		self.assertEqual(row["apk_download_url"], "https://cdn/s.apk")
+
+	def test_refuses_lowering_without_allow_lower(self):
+		module = self._load_module()
+		module.publish_android_release(7, app="staff")
+		module.publish_android_release(12, app="staff")
+		with self.assertRaises(module.ReleasePublishRefused):
+			module.publish_android_release(9, app="staff")
+		self.assertEqual(module.frappe.app_rows["staff"]["minimum_android_build"], 12)
+
+	def test_allow_lower_works_down_to_first_gated_build(self):
+		module = self._load_module()
+		module.publish_android_release(7, app="staff")
+		module.publish_android_release(12, app="staff")
+		result = module.publish_android_release(9, allow_lower="true", app="staff")
+		self.assertEqual(result["minimum_build"], 9)
+		self.assertEqual(module.frappe.app_rows["staff"]["minimum_android_build"], 9)
+
+	def test_refuses_below_first_gated_build_even_with_allow_lower(self):
+		module = self._load_module()
+		module.publish_android_release(7, app="staff")
+		module.publish_android_release(12, app="staff")
+		with self.assertRaises(module.ReleasePublishRefused):
+			module.publish_android_release(6, allow_lower=True, app="staff")
+		self.assertEqual(module.frappe.app_rows["staff"]["minimum_android_build"], 12)
+
+	def test_republish_same_build_is_noop(self):
+		module = self._load_module()
+		module.publish_android_release(7, app="courier")
+		result = module.publish_android_release(7, app="courier")
+		self.assertTrue(result["ok"])
+		self.assertFalse(result["changed"])
+
+	def test_refuses_garbage_and_unknown_app(self):
+		module = self._load_module()
+		for bad in (None, "", "abc", 0, -3):
+			with self.subTest(bad=bad):
+				with self.assertRaises(module.ReleasePublishRefused):
+					module.publish_android_release(bad, app="staff")
+		with self.assertRaises(module.ReleasePublishRefused):
+			module.publish_android_release(7, app="bogus")
+		self.assertEqual(module.frappe.app_rows, {})
+
+	def test_pos_publish_result_gains_app_key_only(self):
+		module = self._load_module({"mobile_minimum_android_build": 440})
+		result = module.publish_android_release(449)
+		self.assertEqual(result["app"], "pos")
+		self.assertEqual(
+			module.frappe.db.get_single_value("Jarz POS Settings", "mobile_minimum_android_build"), 449
+		)
+		self.assertEqual(module.frappe.app_rows, {})
+
+	def test_published_floor_is_enforced_by_the_gate(self):
+		module = self._load_module()
+		module.publish_android_release(10, app="staff")
+		self.assertTrue(module.resolve_requirement("android", 9, "staff")["update_required"])
+		self.assertFalse(module.resolve_requirement("android", 10, "staff")["update_required"])
