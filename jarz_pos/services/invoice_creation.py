@@ -19,6 +19,7 @@ from jarz_pos.services import customer_deals as _customer_deals
 from jarz_pos.services import delivery_handling as _delivery
 from jarz_pos.services import delivery_pin_requirement as _delivery_pin
 from jarz_pos.services import delivery_promotions as _delivery_promotions
+from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 from jarz_pos.services import promo_codes as _promo_codes
 from jarz_pos.utils.access_control import ShiftRequiredError, get_open_shift_for_profile
 from jarz_pos.utils.account_utils import (
@@ -116,6 +117,16 @@ def _exception_detail(exc) -> str:
 
 
 _MANAGER_PRICING_ROLES = ROLES.LINE_MANAGER_TIER
+
+
+def _is_requested_flag(value) -> bool:
+	"""Truthy request flag. ``create_pos_invoice`` is whitelisted on its own, so a
+	form value arrives as "1"/"0"/"true" as well as a bool."""
+	if isinstance(value, bool):
+		return value
+	if isinstance(value, (int, float)):
+		return int(value) == 1
+	return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _has_manager_pricing_access() -> bool:
@@ -2102,6 +2113,7 @@ def create_pos_invoice(
 	promo_codes=None,
 	channel: str = "flutter",
 	employee_payment: str | None = None,
+	fulfil_from_factory: bool | None = None,
 ):
 	"""
 	Create POS Sales Invoice using Frappe best practices with comprehensive logging
@@ -2122,6 +2134,11 @@ def create_pos_invoice(
 	        only in ``api/invoices``, because this function is whitelisted too.
 	        See the "Employee orders" block above for why this is not keyed on
 	        ``payment_method``.
+	    fulfil_from_factory: "Ship from factory". Truthy → the order stays on its
+	        branch (board, shift, cash, courier) but its stock leaves the factory
+	        store in ``Jarz POS Settings.factory_fulfilment_warehouse``. Refused
+	        unless the purpose is B2B Supply, the caller is a manager or a B2B Sales
+	        Rep and the store is usable. See ``services/factory_fulfilment.py``.
 	"""
 
 	# Frappe best practice: Create logger for this module
@@ -2228,6 +2245,16 @@ def create_pos_invoice(
 
 		# Block B2B-Sales-Rep-only accounts from placing Standard (B2C) retail orders.
 		_ensure_can_place_standard_order(policy_decision.order_purpose)
+
+		# STEP 3.55: Ship from factory. Every refusal (purpose, role, store) runs
+		# here, before anything is inserted; the lines are stamped after STEP 8,
+		# because set_missing_values() rewrites line warehouses from the profile.
+		factory_warehouse = None
+		if _is_requested_flag(fulfil_from_factory):
+			factory_warehouse = _factory_fulfilment.assert_can_fulfil_from_factory(
+				policy_decision.order_purpose, getattr(pos_profile, "company", None)
+			)
+			print(f"   🏭 Ship from factory: stock will leave {factory_warehouse}")
 
 		# STEP 3.6: Employee order payment choice (credit | cash). Needs the RESOLVED
 		# purpose, so it cannot run earlier; it writes nothing, so a refusal here
@@ -2677,15 +2704,32 @@ def create_pos_invoice(
 		except Exception as promo_err:
 			print(f"   ⚠️ Delivery promotion resolution failed: {promo_err}")
 
-		suppress_shipping_income = (
-			(suppress_shipping_income is True)  # explicit hint from amendment caller
-			or partner_tax_suppressed
+		# The same OR-chain as always, except that a delivery income TYPED on a
+		# B2B Supply order is charged over every free-delivery rule but pickup
+		# (owner, 2026-12-10). One function, shared with nothing else, so the POS
+		# order and the kanban "set delivery income" amendment (which re-enters
+		# here) can never disagree.
+		_shipping_rules_would_waive = (
+			(suppress_shipping_income is True)
 			or free_shipping_waived
-			or bool(pickup)
 			or delivery_promotion.suppress_shipping_income
 			or policy_decision.suppress_shipping_income
 			or promo_eval.free_delivery
 		)
+		suppress_shipping_income = _commercial_policy.resolve_shipping_income_suppression(
+			order_purpose=policy_decision.order_purpose,
+			delivery_income_override=delivery_income_override,
+			pickup=bool(pickup),
+			explicit_hint=(suppress_shipping_income is True),  # explicit hint from amendment caller
+			partner_tax_suppressed=partner_tax_suppressed,
+			free_shipping_bundle=free_shipping_waived,
+			delivery_promotion=bool(delivery_promotion.suppress_shipping_income),
+			policy_zero=bool(policy_decision.suppress_shipping_income),
+			promo_free_delivery=bool(promo_eval.free_delivery),
+		)
+		if _shipping_rules_would_waive and not suppress_shipping_income:
+			_append_audit_marker(invoice_doc, f"[B2B TYPED DELIVERY INCOME] {delivery_income_override:.2f}")
+			print(f"   🚚 Typed B2B delivery income {delivery_income_override} charged over free-delivery rules")
 		suppress_legacy_delivery_charges = (
 			(suppress_legacy_delivery_charges is True)  # explicit hint from amendment caller
 			or partner_tax_suppressed
@@ -2824,6 +2868,18 @@ def create_pos_invoice(
 		# STEP 8: Validate and Calculate Document
 		print("\n8️⃣ DOCUMENT VALIDATION:")
 		_validate_and_calculate_document(invoice_doc, logger)
+
+		# STEP 8.1a: Ship from factory — stamp the store on the invoice and its lines.
+		# HERE and not earlier: set_missing_values() inside STEP 8 runs with
+		# for_validate=False and rewrites every line warehouse from the POS Profile.
+		# The validate pass on insert/submit only fills blanks, so this survives.
+		# The booking warning is read now, before submit, so this order's own lines
+		# are not yet counted as promised.
+		factory_stock_warnings: list[str] = []
+		if factory_warehouse:
+			_factory_fulfilment.stamp_invoice(invoice_doc, factory_warehouse)
+			_append_audit_marker(invoice_doc, f"[SHIP FROM FACTORY] {factory_warehouse}")
+			factory_stock_warnings = _factory_fulfilment.booking_stock_warnings(invoice_doc)
 
 		# STEP 8.2: Credit / on-account gate.
 		#
@@ -2983,6 +3039,14 @@ def create_pos_invoice(
 			result["payment_entry"] = employee_payment_entry
 			result["outstanding_amount"] = getattr(invoice_doc, "outstanding_amount", None)
 			result["status"] = getattr(invoice_doc, "status", None)
+
+		# Ship-from-factory orders only (keys added, never changed): the store the
+		# stock leaves from and any "the factory does not have it free" warning.
+		if factory_warehouse:
+			result["custom_fulfilment_warehouse"] = factory_warehouse
+			result["from_factory"] = True
+			if factory_stock_warnings:
+				result.setdefault("warnings", []).extend(factory_stock_warnings)
 
 		# Surface the auto-fulfilment outcome to the POS. `_prepare_response` has
 		# no warnings convention of its own, so the key is created on demand and

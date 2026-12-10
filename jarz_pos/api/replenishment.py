@@ -48,6 +48,7 @@ from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS
 # this module, so a top-level import is cycle-free (``api/manufacturing`` does
 # the same).
 from jarz_pos.api.production import _ensure_production_view_access
+from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 
 # The gate on the transfer this plan feeds, imported rather than restated.  A
 # plan the caller may read but not act on is a screen that ends in "Not
@@ -455,6 +456,9 @@ def get_branch_replenishment(
 	sold = _resolve_sales(branch_warehouses, item_codes, sales_days)
 
 	source_available = {code: stock.get((source, code), 0.0) for code in item_codes}
+	# Jars a ship-from-factory B2B order has booked but not yet taken are on the
+	# shelf yet already sold: never offer them to a branch.
+	source_available = _factory_fulfilment.subtract_committed(source_available, source)
 	pending_moves = _resolve_pending_moves(branch_warehouses, item_codes, source=source)
 	reserved = _resolve_reserved(branch_warehouses, item_codes)
 
@@ -1324,6 +1328,9 @@ def get_production_round(
 	stock = _resolve_stock(([source] if source else []) + branch_warehouses, item_codes)
 	weekly = _resolve_weekly_sales(branch_warehouses, item_codes, sales_from, sales_to, notices)
 	factory_stock = {code: stock.get((source, code), 0.0) for code in item_codes} if source else {}
+	# Booked ship-from-factory orders hold part of that shelf already; the round
+	# must make enough to cover them AND the branches.
+	factory_stock = _factory_fulfilment.subtract_committed(factory_stock, source)
 
 	boms = _resolve_bom_tree(item_codes, notices)
 	components = set(boms)

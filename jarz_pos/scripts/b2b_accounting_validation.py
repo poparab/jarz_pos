@@ -1367,6 +1367,228 @@ def _run_purpose_case(ctx: RunContext, env: dict, spec: dict) -> None:
 		print(traceback.format_exc())
 
 
+# ---------------------------------------------------------------------------
+# PART D — Ship from factory (feature factory-fulfilment, 2026-12-10)
+# ---------------------------------------------------------------------------
+
+FACTORY_TYPED_DELIVERY_INCOME = 200.0
+
+
+def _run_factory_case(ctx: RunContext, env: dict) -> None:
+	"""A B2B Supply order shipped from the factory store, on a branch profile.
+
+	Proves on the real stack what the mocks in tests/test_factory_fulfilment.py
+	cannot: the Delivery Note posts its Stock Ledger Entries on the factory store
+	and NOTHING on the branch, every voucher balances, a typed delivery income of
+	200 is billed despite the B2B Supply policy's Zero (and the >= 999 promotion),
+	and the courier expense still follows the territory.
+	"""
+	from jarz_pos.services import factory_fulfilment as _factory
+
+	section = "PART D [factory]"
+	pos_profile = env["pos_profile"]
+	items = env["items"]
+	party_type, party = env["party_type"], env["party"]
+
+	factory = _factory.get_factory_warehouse()
+	company = frappe.db.get_value("POS Profile", pos_profile, "company")
+	problem = _factory.warehouse_problem(factory, company)
+	if problem:
+		ctx.skip(f"{section}: scenario", f"factory store not usable here: {problem}")
+		return
+	branch_warehouse = frappe.db.get_value("POS Profile", pos_profile, "warehouse")
+	if branch_warehouse == factory:
+		ctx.skip(f"{section}: scenario", f"POS Profile {pos_profile} draws from the factory store itself")
+		return
+
+	# Factory stock for the stock items, so the hard OFD refusal does not fire.
+	stock_items = [c for c in items if frappe.db.get_value("Item", c, "is_stock_item")]
+	for code in stock_items:
+		try:
+			se = frappe.new_doc("Stock Entry")
+			se.stock_entry_type = "Material Receipt"
+			se.company = company
+			se.append("items", {"item_code": code, "qty": 100, "t_warehouse": factory, "basic_rate": 50})
+			se.flags.ignore_permissions = True
+			se.insert(ignore_permissions=True)
+			se.submit()
+			ctx.stock_entries.append(se.name)
+		except Exception as e:
+			ctx.record(f"{section}: fixture factory stock {code}@{factory}", False, str(e))
+
+	try:
+		price_list = frappe.db.get_value("POS Profile", pos_profile, "selling_price_list")
+		cart = [{"item_code": code, "qty": 1, "rate": _item_rate(code, price_list)} for code in items]
+		result = create_pos_invoice(
+			cart_json=json.dumps(cart),
+			customer_name=env["customer_b2b"],
+			pos_profile_name=pos_profile,
+			order_purpose="B2B Supply",
+			policy_reason="factory-fulfilment validation harness",
+			custom_delivery_income=FACTORY_TYPED_DELIVERY_INCOME,
+			fulfil_from_factory=True,
+		)
+		inv = (result or {}).get("invoice_name") or (result or {}).get("invoice_id") or (result or {}).get("name")
+		if not inv:
+			ctx.record(f"{section}: invoice creation", False, f"no name returned: {result!r}")
+			return
+		ctx.invoices.append(inv)
+	except Exception as e:
+		ctx.record(f"{section}: invoice creation", False, f"{type(e).__name__}: {e}")
+		print(traceback.format_exc())
+		return
+
+	try:
+		si = frappe.get_doc("Sales Invoice", inv)
+		ctx.record(
+			f"{section}: custom_fulfilment_warehouse stamped",
+			si.get("custom_fulfilment_warehouse") == factory,
+			f"{si.get('custom_fulfilment_warehouse')!r}",
+		)
+		line_whs = sorted({str(r.warehouse or "") for r in si.items})
+		ctx.record(f"{section}: every line on the factory store", line_whs == [factory], f"lines={line_whs}")
+		ctx.record(
+			f"{section}: board stays on the branch",
+			(si.get("custom_kanban_profile") or si.get("pos_profile")) == pos_profile,
+			f"kanban={si.get('custom_kanban_profile')} profile={si.get('pos_profile')}",
+		)
+
+		cap = capture_invoice_accounting(inv)
+		ship_rows = cap["shipping_income_rows"]
+		ship_total = round(sum(r["tax_amount"] for r in ship_rows), 2)
+		ctx.record(
+			f"{section}: typed delivery income {FACTORY_TYPED_DELIVERY_INCOME:g} billed over the policy Zero",
+			len(ship_rows) == 1 and abs(ship_total - FACTORY_TYPED_DELIVERY_INCOME) <= TOLERANCE,
+			f"rows={ship_rows}",
+		)
+		si_bal, si_det = assert_gl_balanced("Sales Invoice", inv)
+		ctx.record(f"{section}: SI GL balanced", si_bal, si_det)
+
+		_pay_invoice_full_cash(ctx, inv, pos_profile)
+		invoice_territory = frappe.db.get_value("Sales Invoice", inv, "territory") or env.get("territory")
+		expected_expense = _territory_shipping_expense(invoice_territory)
+
+		if not party_type:
+			_absorb_related(ctx, inv)
+			ctx.skip(
+				f"{section}: out-for-delivery (paid)",
+				"no profile-matched courier — dispatch, stock and freight assertions skipped, not passed",
+			)
+			return
+
+		ofd_je = None
+		try:
+			ofd_res = _delivery.handle_out_for_delivery_paid(
+				invoice_name=inv,
+				courier=party or "courier",
+				settlement="cash_now",
+				pos_profile=pos_profile,
+				party_type=party_type,
+				party=party,
+			)
+			if isinstance(ofd_res, dict):
+				ofd_je = ofd_res.get("journal_entry")
+		except Exception as oe:
+			ctx.record(f"{section}: out-for-delivery (paid)", False, f"raised: {oe}")
+			_absorb_related(ctx, inv)
+			return
+		_absorb_related(ctx, inv)
+		if ofd_je and ofd_je not in ctx.journal_entries:
+			ctx.journal_entries.append(ofd_je)
+
+		dns = sorted(_delivery_notes_for_invoice(inv))
+		ctx.record(f"{section}: Delivery Note created", bool(dns), f"{dns}")
+		sle_rows = (
+			frappe.get_all(
+				"Stock Ledger Entry",
+				filters={"voucher_type": "Delivery Note", "voucher_no": ["in", dns], "is_cancelled": 0},
+				fields=["warehouse", "item_code", "actual_qty"],
+				limit_page_length=0,
+			)
+			if dns
+			else []
+		)
+		sle_whs = sorted({r["warehouse"] for r in sle_rows})
+		if stock_items:
+			ctx.record(
+				f"{section}: every SLE on the factory store",
+				bool(sle_rows) and sle_whs == [factory],
+				f"warehouses={sle_whs}",
+			)
+			ctx.record(
+				f"{section}: nothing on the branch warehouse {branch_warehouse}",
+				not any(r["warehouse"] == branch_warehouse for r in sle_rows),
+				f"rows={sle_rows}",
+			)
+		else:
+			ctx.skip(f"{section}: every SLE on the factory store", "no stock item in the fixture cart")
+		for dn in dns:
+			dn_bal, dn_det = assert_gl_balanced("Delivery Note", dn)
+			live_gl = frappe.db.count("GL Entry", {"voucher_type": "Delivery Note", "voucher_no": dn, "is_cancelled": 0})
+			ctx.record(
+				f"{section}: DN {dn} GL balanced",
+				dn_bal or live_gl == 0,
+				dn_det if live_gl else "no GL rows (perpetual inventory off)",
+			)
+
+		cap = capture_invoice_accounting(inv)
+		freight_present = _je_debits_freight(ofd_je) or _has_freight_je(cap)
+		resolved_expense = float(cap.get("custom_shipping_expense") or 0)
+		if expected_expense > TOLERANCE:
+			ctx.record(
+				f"{section}: courier freight booked per territory",
+				freight_present and abs(resolved_expense - expected_expense) <= TOLERANCE,
+				f"territory {invoice_territory!r} expense={expected_expense} persisted={resolved_expense} "
+				f"freight_je_present={freight_present}",
+			)
+		else:
+			ctx.skip(
+				f"{section}: courier freight booked per territory",
+				f"territory {invoice_territory!r} configures no delivery expense",
+			)
+		all_bal = all(je["gl_balanced"] for je in cap["journal_entries"])
+		ctx.record(f"{section}: JE GL balanced", all_bal, f"{[je['name'] for je in cap['journal_entries']]}")
+
+		_check_factory_label_movement(ctx, section, inv, env["customer_b2b"], factory)
+	except Exception as e:
+		ctx.record(f"{section}: unhandled exception", False, str(e))
+		print(traceback.format_exc())
+
+
+def _check_factory_label_movement(ctx: RunContext, section: str, inv: str, customer: str, factory: str) -> None:
+	"""A factory line consumes the customer's label stored AT the factory, when one exists."""
+	from jarz_pos.services import label_stock as _ls
+
+	if not frappe.db.exists("DocType", _ls.LABEL_DOCTYPE) or not frappe.db.exists("DocType", _ls.MOVEMENT_DOCTYPE):
+		ctx.skip(f"{section}: label consumed at the factory", "label DocTypes not installed")
+		return
+	factory_labels = set(
+		frappe.get_all(
+			_ls.LABEL_DOCTYPE,
+			filters={"customer": customer, "storage_location": factory, "enabled": 1},
+			pluck="name",
+		)
+	)
+	if not factory_labels:
+		ctx.skip(
+			f"{section}: label consumed at the factory",
+			f"customer {customer} has no label stored at {factory}",
+		)
+		return
+	moved = set(
+		frappe.get_all(
+			_ls.MOVEMENT_DOCTYPE,
+			filters={"reference_doctype": "Sales Invoice", "reference_name": inv},
+			pluck="label",
+		)
+	)
+	ctx.record(
+		f"{section}: label consumed at the factory",
+		bool(moved & factory_labels),
+		f"moved={sorted(moved)} factory_labels={sorted(factory_labels)}",
+	)
+
+
 def _has_freight_je(cap: dict) -> bool:
 	"""True if any captured JE debits a Freight/Forwarding expense account."""
 	for je in cap.get("journal_entries", []):
@@ -1669,6 +1891,11 @@ def run(cleanup: bool = True, report_path: str | None = None) -> dict:
 		# PART C — regression (Standard cycle again, must match PART A)
 		print("\n--- PART C: regression (Standard cycle reproduced) ---")
 		ctx.regression = _run_standard_cases(ctx, env, "regression")
+		frappe.db.commit()
+
+		# PART D — ship from factory (after PART C so it cannot disturb the golden diff)
+		print("\n--- PART D: ship from factory (B2B Supply, typed delivery income) ---")
+		_run_factory_case(ctx, env)
 		frappe.db.commit()
 
 		# Compare baseline vs regression structurally.

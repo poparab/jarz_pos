@@ -1880,6 +1880,12 @@ def factory_send_shortage(
 	if not wanted:
 		return None
 	free = factory_free_stock(source_warehouse, wanted.keys(), for_update=True)
+	# Jars booked by a ship-from-factory B2B order and not yet dispatched are on
+	# the shelf but sold: a branch send may not take them. Read after the locks
+	# above, and kept out of factory_free_stock so its lock order is untouched.
+	from jarz_pos.services import factory_fulfilment as _factory_fulfilment
+
+	free = _factory_fulfilment.subtract_committed(dict(free or {}), source_warehouse)
 	meta = _item_meta(wanted.keys())
 	parts: list[str] = []
 	for code in sorted(wanted):

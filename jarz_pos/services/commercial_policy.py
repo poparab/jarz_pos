@@ -121,6 +121,65 @@ def resolve_commercial_policy(
 	return decision
 
 
+def typed_b2b_delivery_income_wins(order_purpose, delivery_income_override, *, pickup: bool = False) -> bool:
+	"""True when a delivery income someone TYPED on a B2B Supply order must be charged.
+
+	Owner decision (2026-12-10, factory-fulfilment): on a B2B Supply order a typed
+	``custom_delivery_income`` above 0 is always billed. It beats the B2B Supply
+	policy's ``shipping_income_behavior = Zero``, the >= 999 Free Delivery
+	promotion, a promo code's free delivery and a free-shipping bundle -- each of
+	those is a rule for retail customers, while the typed figure is a price agreed
+	with this shop. Only pickup (nothing travels) still waives it. Nothing typed
+	(None) or a typed 0 leaves every rule exactly as it was, so an untyped B2B
+	order stays free.
+	"""
+	if bool(pickup):
+		return False
+	if str(order_purpose or "").strip() != "B2B Supply":
+		return False
+	if delivery_income_override is None:
+		return False
+	try:
+		return float(delivery_income_override) > 0
+	except (TypeError, ValueError):
+		return False
+
+
+def resolve_shipping_income_suppression(
+	*,
+	order_purpose,
+	delivery_income_override,
+	pickup: bool,
+	explicit_hint: bool,
+	partner_tax_suppressed: bool,
+	free_shipping_bundle: bool,
+	delivery_promotion: bool,
+	policy_zero: bool,
+	promo_free_delivery: bool,
+) -> bool:
+	"""Whether ``create_pos_invoice`` skips the Shipping Income row (STEP 7.4).
+
+	The OR-chain it always was, with one exception: a typed B2B Supply delivery
+	income (:func:`typed_b2b_delivery_income_wins`) is charged over the explicit
+	zero-shipping hint, the free-shipping bundle, the promotion, the policy's Zero
+	and a code's free delivery. A Sales Partner order keeps its no-tax-rows rule
+	regardless: the partner settlement assumes a partner invoice carries no tax
+	row at all, and B2B Supply is never sold through a partner.
+	"""
+	if partner_tax_suppressed:
+		return True
+	if typed_b2b_delivery_income_wins(order_purpose, delivery_income_override, pickup=pickup):
+		return False
+	return bool(
+		explicit_hint
+		or free_shipping_bundle
+		or bool(pickup)
+		or delivery_promotion
+		or policy_zero
+		or promo_free_delivery
+	)
+
+
 #: Sentinel for :func:`reserved_price_lists`: "caller did not say what the POS Profile
 #: default is" (look it up), as distinct from "the profile has no default" (``None``).
 _UNSET = object()

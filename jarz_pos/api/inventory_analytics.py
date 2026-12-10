@@ -83,6 +83,27 @@ def _thresholds() -> dict[str, Any]:
 		return dict(_DEFAULT_THRESHOLDS)
 
 
+def _branch_sales_cond(branch: str | None, params: dict[str, Any]) -> str:
+	"""SQL that scopes sales to one branch's OWN stock.
+
+	A ship-from-factory B2B order is booked on a branch's POS Profile, but its
+	jars leave the factory store (``sii.warehouse``). Counting them as that
+	branch's sales would inflate its restock list with demand the branch never
+	served. Lines on the factory store are therefore left out of a branch view;
+	nothing changes when no factory store is configured, or with no branch.
+	"""
+	if not branch:
+		return ""
+	cond = "AND si.pos_profile = %(branch)s"
+	from jarz_pos.services.factory_fulfilment import get_factory_warehouse
+
+	factory = get_factory_warehouse()
+	if factory:
+		params["factory_warehouse"] = factory
+		cond += " AND IFNULL(sii.warehouse, '') != %(factory_warehouse)s"
+	return cond
+
+
 def _velocity_rows(warehouse: str | None, branch: str | None, window_days: int) -> list[dict[str, Any]]:
 	"""Per-item stock (Bin, optionally one warehouse) and live sales velocity.
 
@@ -105,7 +126,7 @@ def _velocity_rows(warehouse: str | None, branch: str | None, window_days: int) 
 		"groups": _ALL_SIZE_GROUPS,
 	}
 	wh_cond = "WHERE warehouse = %(warehouse)s" if warehouse else ""
-	br_cond = "AND si.pos_profile = %(branch)s" if branch else ""
+	br_cond = _branch_sales_cond(branch, params)
 	# nosemgrep: frappe-sql-format-injection -- only constant fragments interpolated; values are bound parameters
 	return frappe.db.sql(
 		f"""
@@ -456,7 +477,8 @@ def get_inventory_analytics(
 		top_movers = _company_top_movers()
 
 	# ── Top sellers in the selected range (date-scoped) ──────────────────
-	br_cond = "AND si.pos_profile = %(branch)s" if branch else ""
+	range_params: dict[str, Any] = {"fd": date_from, "td": date_to, "branch": branch}
+	br_cond = _branch_sales_cond(branch, range_params)
 	# nosemgrep: frappe-sql-format-injection -- only constant fragments interpolated; values are bound parameters
 	top_sold_in_range = frappe.db.sql(
 		f"""
@@ -477,7 +499,7 @@ def get_inventory_analytics(
         ORDER BY qty DESC
         LIMIT 15
         """,
-		{"fd": date_from, "td": date_to, "branch": branch},
+		range_params,
 		as_dict=True,
 	)
 	for r in top_sold_in_range:

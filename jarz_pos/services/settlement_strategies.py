@@ -387,6 +387,23 @@ def _create_partner_courier_transaction(
 	return ct.name
 
 
+def _refuse_factory_dn_error(inv, dn_info: Any) -> None:
+	"""Stop a ship-from-factory dispatch whose Delivery Note was refused.
+
+	These partner-day paths historically carry on when the Delivery Note fails
+	(a branch can be fixed by a later stock count). A factory order cannot: its
+	Delivery Note is refused precisely when the factory is short, and going Out
+	for Delivery without it would ship jars the books never move and leave them
+	reserved forever. Branch orders are untouched.
+	"""
+	if not isinstance(dn_info, dict) or not dn_info.get("error"):
+		return
+	from jarz_pos.services import factory_fulfilment as _factory_fulfilment
+
+	if _factory_fulfilment.invoice_factory_warehouse(inv):
+		frappe.throw(f"Failed auto-creating Delivery Note: {dn_info.get('error')}")
+
+
 def _merge_dn_info(res: dict[str, Any], dn_info: Any) -> None:
 	if isinstance(dn_info, dict):
 		for k in ("delivery_note", "delivery_note_reused"):
@@ -456,6 +473,7 @@ def handle_partner_unpaid_settle_now(
 
 	update_submitted_sales_invoice_state(inv, "Out for Delivery")
 	dn_info = ensure_delivery_note_for_invoice(inv.name)
+	_refuse_factory_dn_error(inv, dn_info)
 
 	# Customer's cash into the branch drawer, in full.
 	pe_name = None
@@ -579,6 +597,7 @@ def _handle_partner_prepaid(
 
 	update_submitted_sales_invoice_state(inv, "Out for Delivery")
 	dn_info = ensure_delivery_note_for_invoice(inv.name)
+	_refuse_factory_dn_error(inv, dn_info)
 
 	fee_je = create_partner_fee_accrual_je(inv, delivery_partner=delivery_partner, fee=fee)
 

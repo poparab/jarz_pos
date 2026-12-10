@@ -104,6 +104,7 @@ from jarz_pos.services.amendment_carry import build_amendment_carry as _build_am
 from jarz_pos.services.amendment_carry import parse_requested_promo_codes as _parse_requested_promo_codes
 from jarz_pos.services.amendment_carry import with_requested_promo_codes as _with_requested_promo_codes
 from jarz_pos.services.amendment_cart import build_amendment_cart_from_invoice
+from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 from jarz_pos.services.state_log import record_state_change
 from jarz_pos.utils.access_control import (
 	ensure_profile_scoped_invoice_access as _shared_ensure_profile_scoped_invoice_access,
@@ -2051,6 +2052,7 @@ def _build_invoice_amendment_request_id(
 	employee_payment: str | None = None,
 	promo_codes: list[str] | None = None,
 	keep_source_promo_codes: bool | int | str | None = None,
+	fulfil_from_factory: bool | int | str | None = None,
 ) -> str:
 	"""Build a stable idempotency key for amendment retries of the same payload.
 
@@ -2107,6 +2109,9 @@ def _build_invoice_amendment_request_id(
 		payload["promo_codes"] = list(promo_codes)
 		if _is_truthy_flag(keep_source_promo_codes):
 			payload["keep_source_promo_codes"] = True
+	# Same only-when-supplied rule: switching ship-from-factory on or off is a new request.
+	if fulfil_from_factory is not None and str(fulfil_from_factory).strip() != "":
+		payload["fulfil_from_factory"] = _is_truthy_flag(fulfil_from_factory)
 	digest = hashlib.sha256(
 		json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 	).hexdigest()
@@ -2977,6 +2982,7 @@ def _run_invoice_amendment_job(
 	keep_source_line_pricing: bool | int | str | None = None,
 	promo_codes: Any = None,
 	keep_source_promo_codes: bool | int | str | None = None,
+	fulfil_from_factory: bool | int | str | None = None,
 ) -> dict[str, Any]:
 	"""Queueable job that supersedes a submitted invoice and recreates it from the POS payload."""
 	if _create_amendment_invoice is None:
@@ -3059,6 +3065,8 @@ def _run_invoice_amendment_job(
 	effective_order_purpose = source_invoice.get("custom_order_purpose") or None
 	effective_commercial_policy = source_invoice.get("custom_commercial_policy") or None
 	effective_policy_reason = source_invoice.get("custom_policy_reason") or None
+	# Ship from factory follows the order unless the operator flipped it.
+	effective_fulfil_from_factory = _resolve_amendment_fulfil_from_factory(source_invoice, fulfil_from_factory)
 	# Employee orders: credit (salary debt) or cash (paid into the till). Resolved
 	# HERE, before the lock and long before the Payment Entries are cancelled below —
 	# the source's till receipt is the only evidence of "cash", and it is gone once
@@ -3547,6 +3555,9 @@ def _run_invoice_amendment_job(
 					promo_codes=json.dumps(amendment_carry["promo_codes"])
 					if amendment_carry.get("promo_codes")
 					else None,
+					# Only for a factory order, so every other amendment keeps its exact
+					# call. Invoice creation re-runs the purpose / role / store checks.
+					**({"fulfil_from_factory": True} if effective_fulfil_from_factory else {}),
 				)
 			finally:
 				frappe.flags.jarz_amendment_source = None
@@ -3874,8 +3885,13 @@ def submit_invoice_amendment(
 	keep_source_line_pricing: bool | int | str | None = None,
 	promo_codes: Any = None,
 	keep_source_promo_codes: bool | int | str | None = None,
+	fulfil_from_factory: bool | int | str | None = None,
 ) -> dict[str, Any]:
 	"""Supersede a submitted invoice and recreate it from the edited POS cart payload.
+
+	``fulfil_from_factory`` (ship from factory): omitted → the replacement keeps the
+	source's ``custom_fulfilment_warehouse``; ``1`` / ``0`` → the operator's choice.
+	The B2B-Supply-only and manager / B2B Sales Rep checks re-run on the replacement.
 
 	``promo_codes`` (JSON list): the codes the operator left applied in the edit cart,
 	authoritative when sent -- ``[]`` removes the source's codes. Omitted (older apps)
@@ -3973,6 +3989,7 @@ def submit_invoice_amendment(
 		employee_payment=employee_payment,
 		promo_codes=_parse_requested_promo_codes(promo_codes),
 		keep_source_promo_codes=keep_source_promo_codes,
+		fulfil_from_factory=fulfil_from_factory,
 	)
 	if existing_replacement:
 		return _build_invoice_amendment_response(
@@ -4036,6 +4053,9 @@ def submit_invoice_amendment(
 		keep_source_line_pricing=keep_source_line_pricing,
 		promo_codes=promo_codes,
 		keep_source_promo_codes=keep_source_promo_codes,
+		# Only when the app sent it: an amendment that never mentions the switch
+		# keeps exactly the job call it had before the switch existed.
+		**({"fulfil_from_factory": fulfil_from_factory} if fulfil_from_factory is not None else {}),
 	)
 
 
@@ -4060,6 +4080,19 @@ def _is_truthy_flag(value: bool | int | str | None) -> bool:
 	if isinstance(value, bool):
 		return value
 	return str(value or "").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _resolve_amendment_fulfil_from_factory(source_invoice: Any, requested: bool | int | str | None) -> bool:
+	"""Ship-from-factory for the replacement invoice.
+
+	An explicit ``1`` / ``0`` is the operator's choice on the edit screen and wins.
+	A missing value (the kanban "set delivery income" amendment, an older app)
+	keeps the source's: an order promised from the factory must not quietly start
+	drawing on a branch because someone changed its address.
+	"""
+	if requested is not None and str(requested).strip() != "":
+		return _is_truthy_flag(requested)
+	return bool(_factory_fulfilment.invoice_factory_warehouse(source_invoice))
 
 
 def _resolve_amendment_pickup(source_invoice: Any, pickup: bool | int | str | None) -> bool:
@@ -5528,6 +5561,13 @@ def get_invoice_warehouse_alignment_report(
 	if branch:
 		conditions.append(f"{profile_expr} = %(branch)s")
 		params["branch"] = branch
+	# A ship-from-factory order's lines sit on the factory store ON PURPOSE. It is
+	# not drift, and the repair below must never "realign" it to the branch.
+	try:
+		if frappe.db.has_column("Sales Invoice", "custom_fulfilment_warehouse"):
+			conditions.append("IFNULL(si.custom_fulfilment_warehouse, '') = ''")
+	except Exception:
+		pass
 
 	# The OR-block is a superset of what the Python pass below reports, so the
 	# LIMIT counts candidate problems, and the exact messages still come from
@@ -5714,6 +5754,9 @@ def repair_invoice_warehouse_alignment(
 			continue
 
 		inv = frappe.get_doc("Sales Invoice", invoice_id)
+		if _factory_fulfilment.invoice_factory_warehouse(inv):
+			skipped.append({"invoice_id": invoice_id, "issue": "Ship-from-factory order; lines stay on the factory."})
+			continue
 		operational_profile = inv.get("custom_kanban_profile") or inv.get("pos_profile")
 		if not operational_profile:
 			skipped.append(
@@ -6006,6 +6049,12 @@ def update_invoice_branch(invoice_id: str, new_branch: str) -> dict[str, Any]:
 		try:
 			target_warehouse = _resolve_pos_profile_warehouse(new_branch)
 			_validate_transfer_target_warehouse(inv, target_warehouse)
+			# Ship from factory: only the board moves to the new branch. The jars
+			# still leave the factory store, so the lines stay where they are and
+			# the stock target below IS the factory store (a no-op rewrite).
+			factory_warehouse = _factory_fulfilment.resolve_invoice_warehouse(inv)
+			if factory_warehouse:
+				target_warehouse = factory_warehouse
 		except frappe.ValidationError as validation_error:
 			return {"success": False, "error": str(validation_error)}
 

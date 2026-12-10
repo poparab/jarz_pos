@@ -510,14 +510,49 @@ def resolve_customer_price_list(
 	return result
 
 
+def _factory_stock_for(from_factory, item_codes) -> dict | None:
+	"""Factory stock per item when the cart asked for it, else None (branch stock).
+
+	``from_factory`` is the POS cart's "Ship from factory" switch. ``None`` when the
+	switch is off or the factory store is not usable, so the caller keeps the
+	branch figures exactly as before. ``available`` is the factory Bin less what
+	booked, not-yet-dispatched factory orders already hold.
+	"""
+	flag = from_factory
+	if not (flag is True or str(flag or "").strip().lower() in {"1", "true", "yes", "on"}):
+		return None
+	from jarz_pos.services import factory_fulfilment as _factory
+
+	warehouse = _factory.get_factory_warehouse()
+	if not warehouse or not _factory.factory_enabled():
+		return None
+	return _factory.factory_stock(item_codes, warehouse=warehouse)
+
+
+def _apply_factory_stock(item: dict, stock: dict, *, with_actual_qty: bool = False) -> None:
+	"""Same keys the branch path writes (``qty``, plus ``actual_qty`` for bundles)."""
+	info = stock.get(item.get("id")) or {"actual": 0.0, "committed": 0.0, "available": 0.0}
+	item["qty"] = info["available"]
+	if with_actual_qty:
+		item["actual_qty"] = info["available"]
+	item["factory_actual_qty"] = info["actual"]
+	item["factory_committed_qty"] = info["committed"]
+
+
 @frappe.whitelist(allow_guest=False)
 def get_profile_bundles(
 	profile: str,
 	price_list: str | None = None,
 	customer: str | None = None,
 	order_purpose: str | None = None,
+	from_factory: bool | int | str | None = None,
 ):
-	"""Return bundles with items available to the given POS profile."""
+	"""Return bundles with items available to the given POS profile.
+
+	``from_factory`` truthy (and the factory store configured): each item's
+	``qty`` is the factory's free stock (Bin less booked factory orders), with
+	``factory_actual_qty`` / ``factory_committed_qty`` alongside.
+	"""
 	from jarz_pos.utils.validation_utils import assert_pos_profile_enabled
 
 	assert_pos_profile_enabled(profile)
@@ -615,7 +650,11 @@ def get_profile_bundles(
 				wh = None
 				print(f"Bundle items API - Profile: {profile} - Warehouse: None (error)")
 
-			if wh:
+			factory_stock = _factory_stock_for(from_factory, [item["id"] for item in items_in_group])
+			if factory_stock is not None:
+				for item in items_in_group:
+					_apply_factory_stock(item, factory_stock, with_actual_qty=True)
+			elif wh:
 				for item in items_in_group:
 					qty = (
 						frappe.db.get_value("Bin", {"warehouse": wh, "item_code": item["id"]}, "actual_qty")
@@ -676,8 +715,14 @@ def get_profile_products(
 	price_list: str | None = None,
 	customer: str | None = None,
 	order_purpose: str | None = None,
+	from_factory: bool | int | str | None = None,
 ):
-	"""Return items whose item_group is allowed for the given POS profile."""
+	"""Return items whose item_group is allowed for the given POS profile.
+
+	``from_factory`` truthy (and the factory store configured): ``qty`` is the
+	factory's free stock (Bin less booked factory orders) instead of the POS
+	Profile warehouse's, with ``factory_actual_qty`` / ``factory_committed_qty``.
+	"""
 	if customer is not None or order_purpose is not None:
 		pricing_context = _resolve_b2b_pricing_context(
 			profile,
@@ -748,7 +793,11 @@ def get_profile_products(
 		wh = None
 		print(f"Main items API - Profile: {profile} - Warehouse: None (error)")
 
-	if wh:
+	factory_stock = _factory_stock_for(from_factory, [itm["id"] for itm in items])
+	if factory_stock is not None:
+		for itm in items:
+			_apply_factory_stock(itm, factory_stock)
+	elif wh:
 		for itm in items:
 			qty = frappe.db.get_value("Bin", {"warehouse": wh, "item_code": itm["id"]}, "actual_qty") or 0
 			# Debug: Log the stock fetching for comparison

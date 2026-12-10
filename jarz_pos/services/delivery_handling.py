@@ -25,6 +25,7 @@ from jarz_pos.api.payment_receipts import (
 	retire_pending_payment_receipts,
 )
 from jarz_pos.constants import ACCOUNTS, WS_EVENTS
+from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 from jarz_pos.services.courier_carry import (
 	mark_settled as mark_courier_transactions_settled,
 )
@@ -750,7 +751,19 @@ def _allow_disabled_invoice_items_for_delivery_note(item_codes: set[str]):
 
 
 def _resolve_invoice_operational_warehouse(si) -> str:
-	"""Resolve the warehouse implied by the invoice's operational POS Profile."""
+	"""Resolve the warehouse the invoice's stock leaves from.
+
+	A ship-from-factory order (``custom_fulfilment_warehouse`` set) answers with
+	that factory store and never reads the POS Profile: the order stays on its
+	branch's board, but its jars are not the branch's. Every Delivery Note, the
+	Out for Delivery preview and both dispatch entry points come through here, so
+	this is the one place that has to know. Any other invoice resolves to its
+	operational POS Profile's warehouse, exactly as before.
+	"""
+	factory_warehouse = _factory_fulfilment.resolve_invoice_warehouse(si)
+	if factory_warehouse:
+		return factory_warehouse
+
 	operational_profile = str(si.get("custom_kanban_profile") or si.get("pos_profile") or "").strip()
 	if not operational_profile:
 		raise frappe.ValidationError(_("Sales Invoice {0} has no operational POS Profile.").format(si.name))
@@ -950,8 +963,14 @@ def get_ofd_shortage_preview(invoices) -> dict:
 			bucket["blocking"] = True
 			continue
 
+		# Ship-from-factory orders are grouped apart and measured in stock units:
+		# their shortage is a hard refusal (below), never a confirmable one.
+		is_factory_order = bool(_factory_fulfilment.invoice_factory_warehouse(si))
+
 		for row in _get_invoice_stock_rows(si):
-			required_qty = _child_row_amount(row, "qty")
+			required_qty = (
+				_factory_fulfilment.row_stock_qty(row) if is_factory_order else _child_row_amount(row, "qty")
+			)
 			if required_qty <= 0:
 				continue
 
@@ -959,7 +978,7 @@ def get_ofd_shortage_preview(invoices) -> dict:
 			if not item_code:
 				continue
 
-			group_key = (expected_warehouse, item_code)
+			group_key = (expected_warehouse, item_code, is_factory_order)
 			group = demand_by_item.setdefault(
 				group_key,
 				{
@@ -969,6 +988,7 @@ def get_ofd_shortage_preview(invoices) -> dict:
 					"required_qty": 0.0,
 					"invoice_names": set(),
 					"row_names": set(),
+					"factory": is_factory_order,
 				},
 			)
 			group["required_qty"] += required_qty
@@ -977,7 +997,7 @@ def get_ofd_shortage_preview(invoices) -> dict:
 			if row_name:
 				group["row_names"].add(row_name)
 
-	for (warehouse, item_code), group in demand_by_item.items():
+	for (warehouse, item_code, _is_factory), group in demand_by_item.items():
 		available_qty = _safe_float(
 			frappe.db.get_value(
 				"Bin",
@@ -989,6 +1009,36 @@ def get_ofd_shortage_preview(invoices) -> dict:
 		required_qty = _safe_float(group["required_qty"])
 		shortage_qty = max(required_qty - max(available_qty, 0.0), 0.0)
 		if shortage_qty <= 0.0001:
+			continue
+
+		if group.get("factory"):
+			# The factory never dispatches short: no "I have it physically"
+			# confirmation, no negative-stock override, no branch shortage alert.
+			# A negative finished-goods Bin breaks the next manufacture's FIFO
+			# valuation. Reported as a validation error so all three copies of the
+			# preview-error builder (here, api/kanban, api/trips) refuse it as-is.
+			invoice_names = sorted(group["invoice_names"])
+			message = _factory_fulfilment.factory_shortage_message(
+				invoice_names, item_code, group["item_name"], required_qty, available_qty, warehouse
+			)
+			entry = {
+				"item_code": item_code,
+				"item_name": group["item_name"],
+				"warehouse": warehouse,
+				"required_qty": round(required_qty, 3),
+				"available_qty": round(available_qty, 3),
+				"shortage_qty": round(shortage_qty, 3),
+				"invoice_names": invoice_names,
+				"row_names": sorted(group["row_names"]),
+				"message": message,
+			}
+			preview["validation_errors"].append(message)
+			preview.setdefault("factory_shortages", []).append(entry)
+			for invoice_name in invoice_names:
+				bucket = _invoice_bucket(invoice_name)
+				bucket["validation_errors"].append(message)
+				bucket.setdefault("factory_shortages", []).append(entry)
+				bucket["blocking"] = True
 			continue
 
 		can_override = bool(is_negative_stock_allowed(item_code=item_code))
@@ -1189,6 +1239,28 @@ def ensure_delivery_note_for_invoice(invoice_name: str) -> dict:
 				"AUTO_DN warehouse mismatch",
 			)
 			return out
+
+		# Ship from factory: the last word, whatever route got here (kanban, trips,
+		# courier endpoints, mark_courier_outstanding, the partner paths, branch
+		# fulfilment). The factory Bin must cover every stock line NOW; the
+		# shortage-confirm bypass branches have does not exist for the factory.
+		if _factory_fulfilment.invoice_factory_warehouse(si):
+			factory_shortages = _factory_fulfilment.stock_shortages(si, expected_warehouse)
+			if factory_shortages:
+				out["error"] = " ".join(
+					_factory_fulfilment.factory_shortage_message(
+						[si.name],
+						row["item_code"],
+						row.get("item_name"),
+						row["required_qty"],
+						row["available_qty"],
+						expected_warehouse,
+					)
+					for row in factory_shortages
+				)
+				out["factory_shortages"] = factory_shortages
+				frappe.logger().warning(f"AUTO_DN factory shortage for {invoice_name}: {out['error']}")
+				return out
 
 		# Build new Delivery Note
 		frappe.logger().info(f"AUTO_DN creating Delivery Note for {invoice_name}")

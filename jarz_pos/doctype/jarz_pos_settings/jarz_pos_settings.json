@@ -134,7 +134,9 @@
   "column_break_owner_loans",
   "owner_loan_short_term_account",
   "owner_loan_long_term_account",
-  "owner_loan_recorders"
+  "owner_loan_recorders",
+  "factory_fulfilment_section",
+  "factory_fulfilment_warehouse"
  ],
  "fields": [
   {
@@ -992,12 +994,24 @@
    "fieldtype": "Table",
    "label": "Owner Loan Recorders",
    "options": "Jarz Weekly Count Approver"
+  },
+  {
+   "fieldname": "factory_fulfilment_section",
+   "fieldtype": "Section Break",
+   "label": "Ship from Factory"
+  },
+  {
+   "description": "Finished-goods store a B2B Supply order may be shipped from instead of its branch (the \"Ship from factory\" switch). The order stays on its branch's board, shift and courier settlement; only its stock leaves this warehouse. Leave blank to turn the switch off.",
+   "fieldname": "factory_fulfilment_warehouse",
+   "fieldtype": "Link",
+   "label": "Factory Finished-Goods Store",
+   "options": "Warehouse"
   }
  ],
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-10 12:00:00.000000",
+ "modified": "2026-12-10 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

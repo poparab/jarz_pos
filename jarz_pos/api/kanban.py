@@ -2043,6 +2043,9 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 			# Why the order was cancelled, shown on cards in the Cancelled column.
 			if si_meta.get_field("custom_cancellation_reason"):
 				fields.append("custom_cancellation_reason")
+			# Ship-from-factory stock store (the card's "From factory" chip).
+			if si_meta.get_field("custom_fulfilment_warehouse"):
+				fields.append("custom_fulfilment_warehouse")
 		except Exception:
 			# If meta access fails, do not add optional fields
 			pass
@@ -2439,6 +2442,10 @@ def get_kanban_invoices(filters: str | dict | None = None) -> dict[str, Any]:
 				if state_key == "cancelled"
 				else "",
 				"woo_order_id": normalize_woo_order_id(inv.get("woo_order_id")) or woo_fallback_ids.get(inv.name),
+				# Ship from factory: the board's "From factory" chip. Stock leaves this
+				# store at Out for Delivery instead of the card's branch.
+				"custom_fulfilment_warehouse": inv.get("custom_fulfilment_warehouse") or None,
+				"from_factory": bool(inv.get("custom_fulfilment_warehouse")),
 				"_state_timestamp": str(state_change_ts) if state_change_ts else None,
 			}
 			# The invoice's own pin snapshot beats the shared Address pin (a
@@ -3570,6 +3577,9 @@ def get_invoice_details(invoice_id: str) -> dict[str, Any]:
 				data["shipping_expense"] = 0.0
 		except Exception:
 			pass
+		# Ship from factory: the amendment screen sends this back as fulfil_from_factory.
+		data["custom_fulfilment_warehouse"] = invoice.get("custom_fulfilment_warehouse") or None
+		data["from_factory"] = bool(data["custom_fulfilment_warehouse"])
 		# Enrich with customer_phone
 		try:
 			customer_phone = _resolve_customer_phone(invoice.get("customer") or "")

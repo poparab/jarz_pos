@@ -101,3 +101,6 @@ jarz_pos.Patches.v1_9.create_side_tester_role
 # Owner loans (owner, 5 Dec 2026): the two liability ledgers (short / long term) the owner's own-pocket payments are
 # booked to, the Jarz POS Settings links to them, and the recorders (Abdelrahman, Reem). Create-only; recorders only while the list is empty. Idempotent.
 jarz_pos.Patches.v1_9.create_owner_loan_accounts
+# Ship from factory (owner, 10 Dec 2026): seed the Factory Finished-Goods Store setting with
+# Finished Goods - J when that leaf exists and the field is still empty. Never overwrites.
+jarz_pos.Patches.v1_9.seed_factory_fulfilment_warehouse

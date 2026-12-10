@@ -102,6 +102,8 @@ def create_pos_invoice():
 	# "cash" (paid at the counter, settled into the branch till). Forwarded raw;
 	# the service validates it, because the service is whitelisted on its own.
 	employee_payment = frappe.form_dict.get("employee_payment")
+	# Ship from factory (B2B Supply only): the service refuses it for anyone else.
+	fulfil_from_factory = _is_truthy_flag(frappe.form_dict.get("fulfil_from_factory"))
 
 	if zero_shipping_override:
 		suppress_shipping_income = True
@@ -232,6 +234,7 @@ RAW PARAMETERS:
 			promo_codes=promo_codes,
 			channel=channel,
 			employee_payment=employee_payment,
+			fulfil_from_factory=fulfil_from_factory,
 		)
 
 		# Log successful response

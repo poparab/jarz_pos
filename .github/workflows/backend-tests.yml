@@ -145,6 +145,8 @@ jobs:
             test_label_bought_batch
             # Jars made without our label (finish batch) + label swap waste log.
             test_label_swap_unlabelled
+            # Ship-from-factory B2B orders: line stamping, DN drawn from the factory store, typed B2B delivery income.
+            test_factory_fulfilment
             test_b2b_pricing
             test_pricing_manager_gate
             # Order purpose drives the price list: a purpose that owns a list
