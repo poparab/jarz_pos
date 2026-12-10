@@ -12,18 +12,16 @@ What this module adds on top:
 
 * **Setup** (:func:`ensure_factory_desk`, run by a migrate patch and again
   after every migrate, create-only): the ``Factory Desk`` POS Profile on the
-  factory store, disabled until a manager switches it on in the app, and its
-  ``Factory Desk`` cash till under Cash In Hand, which is what
-  ``get_pos_cash_account("Factory Desk")`` resolves, so courier cash for desk
-  orders lands there.
+  factory store, disabled until a manager switches it on in the app. It has no
+  cash account of its own (owner, 2026-12-10): ``get_pos_cash_account`` resolves
+  the desk to the company's regular cash account, so courier cash for desk
+  orders lands there, InstaPay and wallets in their usual accounts.
 * **The on/off switch** (``Jarz POS Settings.factory_desk_enabled``) and the
   rule that, once it is on, a NEW branch order may no longer use the phase-1
   "Ship from factory" switch.
 * **Booking rules**: B2B Supply only, the phase-1 role check, the factory store
   always (``invoice_creation``).
-* **No shift.** A weekly till count replaces it: ``Jarz Till Count`` records
-  expected vs counted and posts the difference to the same Cash Over/Short
-  account a branch drawer's close uses.
+* **No shift and no till.** The desk's cash is the company's regular cash.
 * **Production demand**: booked, undispatched factory orders per item, for the
   daily plan and the production board.
 
@@ -32,29 +30,22 @@ Everything is reachable from the app (owner: never Frappe Desk).
 
 from __future__ import annotations
 
-import math
 from datetime import datetime, timedelta
 from typing import Any
 
 import frappe
 from frappe import _
 
-from jarz_pos.constants import ACCOUNTS, ROLES
 from jarz_pos.services import factory_fulfilment as _ff
 from jarz_pos.utils import branches as _branches
 
 DESK_PROFILE_NAME = "Factory Desk"
-#: The till's ``account_name``. Equal to the profile name on purpose: every
-#: cash path resolves a profile's till BY NAME (``account_utils._get_cash_account``).
+#: The ``account_name`` of the till the desk briefly had (retired 2026-12-10;
+#: ``Patches/v1_9/retire_factory_desk_till`` removes it).
 DESK_TILL_NAME = DESK_PROFILE_NAME
 SETTINGS = _ff.SETTINGS
 SETTING_ENABLED = "factory_desk_enabled"
 TILL_COUNT_DOCTYPE = "Jarz Till Count"
-
-#: Who may count the desk till without being a desk member: the same owner-level
-#: trio that may configure the factory store (JARZ Manager / System Manager /
-#: Administrator). A line-manager-tier user counts only as a PERMANENT desk member.
-TILL_COUNT_ROLES = _ff.CONFIGURE_ROLES
 
 #: Scalar POS Profile fields copied from a branch so the desk invoices, prices
 #: and posts exactly like one. The shift location and the members are NOT
@@ -107,20 +98,6 @@ def _flag(value: Any) -> bool:
 	if isinstance(value, str):
 		return value.strip().lower() in {"1", "true", "yes", "on"}
 	return False
-
-
-def _r2(value: Any) -> float:
-	try:
-		return round(float(value or 0), 2)
-	except (TypeError, ValueError):
-		return 0.0
-
-
-def _roles(user: str | None = None) -> set[str]:
-	try:
-		return {str(r or "").strip() for r in (frappe.get_roles(user or frappe.session.user) or [])}
-	except Exception:
-		return set()
 
 
 def _session_user() -> str:
@@ -423,7 +400,7 @@ def ensure_profile_type_field() -> bool:
 
 
 def ensure_factory_desk() -> dict[str, list[str]]:
-	"""The desk profile and its till, if missing. Idempotent, create-only, never raises.
+	"""The desk profile, if missing. Idempotent, create-only, never raises.
 
 	Never modifies an existing record: a profile already named "Factory Desk"
 	that is NOT typed a desk is left alone (it is somebody's branch), and a desk
@@ -442,7 +419,6 @@ def ensure_factory_desk() -> dict[str, list[str]]:
 		if not company:
 			log["skipped"].append(f"warehouse {warehouse} has no company")
 			return log
-		_ensure_till_account(company, log)
 		_ensure_desk_profile(warehouse, company, log)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "factory_desk: setup failed")
@@ -464,43 +440,6 @@ def ensure_factory_desk_after_migrate() -> None:
 			frappe.db.commit()
 		except Exception:
 			pass
-
-
-def _ensure_till_account(company: str, log: dict[str, list[str]]) -> str | None:
-	existing = frappe.db.get_value(
-		"Account", {"company": company, "account_name": DESK_TILL_NAME, "is_group": 0}, "name"
-	)
-	if existing:
-		log["existing"].append(existing)
-		return existing
-	parent = frappe.db.get_value(
-		"Account", {"company": company, "account_name": ACCOUNTS.CASH_IN_HAND, "is_group": 1}, "name"
-	)
-	if not parent:
-		log["skipped"].append(f"no {ACCOUNTS.CASH_IN_HAND} group for {company}")
-		return None
-	try:
-		doc = frappe.get_doc(
-			{
-				"doctype": "Account",
-				"account_name": DESK_TILL_NAME,
-				"parent_account": parent,
-				"company": company,
-				"root_type": "Asset",
-				"report_type": "Balance Sheet",
-				"account_type": "Cash",
-				"is_group": 0,
-				"account_currency": frappe.db.get_value("Company", company, "default_currency"),
-			}
-		)
-		doc.flags.ignore_permissions = True
-		doc.insert()
-	except Exception:
-		frappe.log_error(frappe.get_traceback(), "factory_desk: till account failed")
-		log["skipped"].append("till account insert failed")
-		return None
-	log["created"].append(doc.name)
-	return doc.name
 
 
 def _field_ready() -> bool:
@@ -579,361 +518,42 @@ def _ensure_desk_profile(warehouse: str, company: str, log: dict[str, list[str]]
 
 
 # ---------------------------------------------------------------------------
-# The till (no shift; a weekly count instead)
+# No till (owner, 2026-12-10)
 # ---------------------------------------------------------------------------
+#
+# The desk has no cash account of its own: its cash goes to the company's
+# regular cash account (``account_utils.get_regular_cash_account``), InstaPay
+# and wallets to their usual accounts. The till endpoints stay only so the
+# app build that shipped with the till (902) hides its menu entry and gets a
+# clear refusal instead of a 404.
 
-
-def can_count_till(user: str | None = None) -> bool:
-	"""JARZ Manager / System Manager / Administrator, or a line-manager-tier PERMANENT desk member.
-
-	Permanent, not a day access: a day grant is for working the desk, not for
-	signing off its cash (same rule as ``branch_access.manageable_profiles``).
-	"""
-	user = user or _session_user()
-	if not user or user == "Guest":
-		return False
-	if user == ROLES.ADMINISTRATOR:
-		return True
-	roles = _roles(user)
-	if roles & TILL_COUNT_ROLES:
-		return True
-	if not roles & ROLES.LINE_MANAGER_TIER:
-		return False
-	desk = _branches.any_desk_profile()
-	if not desk:
-		return False
-	try:
-		from jarz_pos.services.branch_access import _is_permanent_member
-
-		return bool(_is_permanent_member(user, desk))
-	except Exception:
-		return False
-
-
-def _can_view_till(user: str | None = None) -> bool:
-	user = user or _session_user()
-	if can_count_till(user):
-		return True
-	if _roles(user) & ROLES.MANAGER:
-		return True
-	return is_desk_member(user)
-
-
-def _desk_company() -> str | None:
-	desk = _branches.any_desk_profile()
-	company = None
-	if desk:
-		try:
-			company = frappe.db.get_value("POS Profile", desk, "company")
-		except Exception:
-			company = None
-	return _clean(company) or _ff.default_company()
-
-
-def till_account(company: str | None = None) -> str | None:
-	"""The desk's cash till: the leaf named like the desk profile. None when missing."""
-	company = _clean(company) or _desk_company()
-	if not company:
-		return None
-	names = []
-	desk = _branches.any_desk_profile()
-	if desk:
-		names.append(desk)
-	if DESK_TILL_NAME not in names:
-		names.append(DESK_TILL_NAME)
-	for name in names:
-		try:
-			account = frappe.db.get_value(
-				"Account", {"company": company, "account_name": name, "is_group": 0}, "name"
-			)
-		except Exception:
-			account = None
-		if _clean(account):
-			return account
-	return None
-
-
-def _balance(account: str, company: str | None) -> float:
-	from erpnext.accounts.utils import get_balance_on
-
-	return _r2(get_balance_on(account=account, company=company, date=frappe.utils.nowdate()))
-
-
-def _full_name(user: str | None) -> str | None:
-	if not user:
-		return None
-	try:
-		return frappe.db.get_value("User", user, "full_name") or user
-	except Exception:
-		return user
-
-
-def _count_rows(account: str | None, limit: int) -> list[dict[str, Any]]:
-	if not account:
-		return []
-	try:
-		rows = frappe.get_all(
-			TILL_COUNT_DOCTYPE,
-			filters={"till_account": account},
-			fields=[
-				"name",
-				"posting_date",
-				"expected_amount",
-				"counted_amount",
-				"difference",
-				"journal_entry",
-				"remarks",
-				"counted_by",
-				"creation",
-			],
-			order_by="posting_date desc, creation desc",
-			limit_page_length=limit,
-		)
-	except Exception:
-		return []
-	return [dict(r) for r in rows or []]
-
-
-def _count_payload(row: dict[str, Any]) -> dict[str, Any]:
-	return {
-		"name": row.get("name"),
-		"posting_date": str(row.get("posting_date") or "")[:10] or None,
-		"expected_amount": _r2(row.get("expected_amount")),
-		"counted_amount": _r2(row.get("counted_amount")),
-		"difference": _r2(row.get("difference")),
-		"journal_entry": row.get("journal_entry") or None,
-		"remarks": row.get("remarks") or None,
-		"counted_by": row.get("counted_by"),
-		"counted_by_name": _full_name(row.get("counted_by")),
-	}
+RETIRED_TILL_MESSAGE = (
+	"The Factory Desk has no till of its own: its cash goes to the regular cash account."
+)
 
 
 def till_status() -> dict[str, Any]:
-	"""``{till_account, balance, last_count, days_since_count, can_count}`` for the caller.
-
-	Never raises for an ordinary user: someone with no business seeing the
-	till gets the same keys, empty, with ``can_count: False``, so the app can
-	hide the screen without an error dialog.
-	"""
-	user = _session_user()
-	can_count = can_count_till(user)
-	empty = {
+	"""Always empty, ``can_count: false``: hides the till entry on older app builds."""
+	return {
 		"till_account": None,
-		"balance": None,
+		"balance": 0.0,
 		"last_count": None,
 		"days_since_count": None,
 		"can_count": False,
-	}
-	if not (can_count or _can_view_till(user)):
-		return empty
-	company = _desk_company()
-	account = till_account(company)
-	if not account:
-		return {**empty, "can_count": can_count}
-	try:
-		balance = _balance(account, company)
-	except Exception:
-		frappe.log_error(frappe.get_traceback(), "factory_desk: till balance failed")
-		balance = None
-	last_rows = _count_rows(account, 1)
-	last = last_rows[0] if last_rows else None
-	days = None
-	last_payload = None
-	if last:
-		last_payload = {
-			"date": str(last.get("posting_date") or "")[:10] or None,
-			"counted": _r2(last.get("counted_amount")),
-			"difference": _r2(last.get("difference")),
-			"by": _full_name(last.get("counted_by")),
-		}
-		try:
-			days = (
-				frappe.utils.getdate(frappe.utils.nowdate()) - frappe.utils.getdate(last.get("posting_date"))
-			).days
-		except Exception:
-			days = None
-	return {
-		"till_account": account,
-		"balance": balance,
-		"last_count": last_payload,
-		"days_since_count": days,
-		"can_count": can_count,
+		"retired": True,
 	}
 
 
 def till_counts(limit: Any = 20) -> list[dict[str, Any]]:
-	"""The desk till's counts, newest first."""
-	if not _can_view_till():
-		frappe.throw(_("Not permitted: the Factory Desk till is for managers."), frappe.PermissionError)
-	try:
-		limit = max(1, min(int(limit or 20), MAX_TILL_COUNTS))
-	except (TypeError, ValueError):
-		limit = 20
-	return [_count_payload(r) for r in _count_rows(till_account(), limit)]
-
-
-def _parse_amount(value: Any) -> float:
-	try:
-		amount = float(value)
-	except (TypeError, ValueError):
-		frappe.throw(_("Enter the cash you counted as a number."))
-	if not math.isfinite(amount) or amount < 0:
-		frappe.throw(_("The counted cash cannot be negative."))
-	return round(amount, 2)
-
-
-def _existing_count(client_request_id: str | None) -> dict[str, Any] | None:
-	if not client_request_id:
-		return None
-	try:
-		name = frappe.db.get_value(TILL_COUNT_DOCTYPE, {"client_request_id": client_request_id}, "name")
-	except Exception:
-		name = None
-	if not name:
-		return None
-	row = frappe.db.get_value(
-		TILL_COUNT_DOCTYPE,
-		name,
-		[
-			"name",
-			"posting_date",
-			"expected_amount",
-			"counted_amount",
-			"difference",
-			"journal_entry",
-			"remarks",
-			"counted_by",
-		],
-		as_dict=True,
-	)
-	return dict(row) if row else {"name": name}
-
-
-def _over_short_account(company: str) -> str:
-	"""The Cash Over/Short account a branch drawer's close posts to (same resolver)."""
-	from jarz_pos.api.shift import _get_or_create_cash_over_short_account
-
-	return _get_or_create_cash_over_short_account(company)
-
-
-def _post_difference_je(
-	*, company: str, till: str, difference: float, expected: float, counted: float, count_name: str
-) -> str:
-	"""Book the count's difference: over = Dr till / Cr Over-Short; short = the reverse.
-
-	Mirrors ``api.shift._create_discrepancy_journal_entry`` so a desk count and
-	a branch close read the same way on the Cash Over/Short ledger.
-	"""
-	over_short = _over_short_account(company)
-	amount = abs(_r2(difference))
-	je = frappe.new_doc("Journal Entry")
-	je.voucher_type = "Journal Entry"
-	je.company = company
-	je.posting_date = frappe.utils.nowdate()
-	je.user_remark = _(
-		"Factory Desk till count {0}: expected {1}, counted {2}, difference {3}"
-	).format(count_name, expected, counted, _r2(difference))
-	if difference > 0:
-		je.append("accounts", {"account": till, "debit_in_account_currency": amount, "credit_in_account_currency": 0})
-		je.append(
-			"accounts", {"account": over_short, "debit_in_account_currency": 0, "credit_in_account_currency": amount}
-		)
-	else:
-		je.append(
-			"accounts", {"account": over_short, "debit_in_account_currency": amount, "credit_in_account_currency": 0}
-		)
-		je.append("accounts", {"account": till, "debit_in_account_currency": 0, "credit_in_account_currency": amount})
-	je.flags.ignore_permissions = True
-	je.insert(ignore_permissions=True)
-	je.submit()
-	return je.name
+	"""No till, so no counts."""
+	return []
 
 
 def record_till_count(
-	counted_amount: Any, remarks: str | None = None, client_request_id: str | None = None
+	counted_amount: Any = None, remarks: str | None = None, client_request_id: str | None = None
 ) -> dict[str, Any]:
-	"""Count the desk till: record expected vs counted and book the difference.
-
-	* ``expected`` is the till's ledger balance at the moment of the count, read
-	  under a row lock on the till account so two counts cannot both book the
-	  same difference.
-	* A non-zero difference posts one Journal Entry against Cash Over/Short; a
-	  zero difference posts none but the count is still recorded (it is the
-	  proof the cash was checked).
-	* ``client_request_id`` makes a retry return the first count instead of
-	  booking the difference twice.
-	"""
-	if not can_count_till():
-		frappe.throw(
-			_("Not permitted: only a JARZ Manager or a line manager of the Factory Desk can count its till."),
-			frappe.PermissionError,
-		)
-	amount = _parse_amount(counted_amount)
-	crid = _clean(client_request_id)[:140] or None
-	prior = _existing_count(crid)
-	if prior:
-		return {**_count_payload(prior), "deduplicated": True}
-
-	company = _desk_company()
-	account = till_account(company)
-	if not account:
-		frappe.throw(_("The Factory Desk till account was not found. Run the setup (bench migrate) first."))
-
-	# Serialise counts of this till: the balance read and the JE must not interleave.
-	frappe.db.sql("SELECT name FROM `tabAccount` WHERE name = %s FOR UPDATE", (account,))
-	expected = _balance(account, company)
-	difference = _r2(amount - expected)
-
-	doc = frappe.get_doc(
-		{
-			"doctype": TILL_COUNT_DOCTYPE,
-			"till_account": account,
-			"pos_profile": _branches.any_desk_profile(),
-			"posting_date": frappe.utils.nowdate(),
-			"expected_amount": expected,
-			"counted_amount": amount,
-			"difference": difference,
-			"remarks": _clean(remarks) or None,
-			"counted_by": _session_user(),
-			"client_request_id": crid,
-		}
-	)
-	try:
-		doc.insert(ignore_permissions=True)
-	except frappe.DuplicateEntryError:
-		prior = _existing_count(crid)
-		if prior:
-			return {**_count_payload(prior), "deduplicated": True}
-		raise
-
-	journal_entry = None
-	if abs(difference) >= 0.005:
-		journal_entry = _post_difference_je(
-			company=company,
-			till=account,
-			difference=difference,
-			expected=expected,
-			counted=amount,
-			count_name=doc.name,
-		)
-		doc.db_set("journal_entry", journal_entry, update_modified=False)
-
-	return {
-		**_count_payload(
-			{
-				"name": doc.name,
-				"posting_date": doc.get("posting_date"),
-				"expected_amount": expected,
-				"counted_amount": amount,
-				"difference": difference,
-				"journal_entry": journal_entry,
-				"remarks": doc.get("remarks"),
-				"counted_by": doc.get("counted_by"),
-			}
-		),
-		"till_account": account,
-		"deduplicated": False,
-	}
+	"""Refused: the desk has no till to count."""
+	frappe.throw(_(RETIRED_TILL_MESSAGE))
 
 
 # ---------------------------------------------------------------------------

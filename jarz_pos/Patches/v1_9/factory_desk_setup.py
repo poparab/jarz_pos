@@ -10,7 +10,7 @@
    type must never be read as anything but a branch. Raw SQL so ``modified``
    stays untouched and nobody's open form turns stale.
 3. ``services.factory_desk.ensure_factory_desk``: the disabled "Factory Desk"
-   profile on the factory store and its "Factory Desk" cash till. Create-only;
+   profile on the factory store (no till since 2026-12-10). Create-only;
    also re-run by an after_migrate hook, so a site whose factory store is set
    later still gets its desk on the next migrate.
 

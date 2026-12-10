@@ -1569,7 +1569,8 @@ def _run_factory_desk_case(ctx: RunContext, env: dict) -> None:
 	Proves on the real stack what tests/test_factory_desk.py mocks: the desk
 	stamps the factory store by itself (no switch sent), its Delivery Note posts
 	Stock Ledger Entries on the factory store and NOTHING on any branch
-	warehouse, cash collected for it lands in the "Factory Desk" till, every
+	warehouse, cash collected for it lands in the company's regular cash
+	account (the desk has no till of its own), every
 	voucher balances, no territory exception is filed, and the desk is absent
 	from the weekly-count scope, the stock-handover sides and the move-order
 	targets. A desk that is still switched off is enabled for the run and put
@@ -1626,10 +1627,16 @@ def _factory_desk_body(ctx: RunContext, env: dict, section: str, desk: str) -> N
 	refusal = _desk.desk_move_refusal((desk,), targets[0] if targets else None)
 	ctx.record(f"{section}: moving a desk order off the desk is refused", bool(refusal), f"{refusal!r}")
 
-	till = _desk.till_account(company)
-	ctx.record(f"{section}: 'Factory Desk' till exists", bool(till), f"till={till}")
-	if not till:
-		return
+	# The desk has no till of its own (owner, 2026-12-10): its cash is the regular cash.
+	from jarz_pos.utils.account_utils import get_regular_cash_account
+
+	till = get_regular_cash_account(company)
+	desk_leaf = frappe.db.get_value(
+		"Account",
+		{"company": company, "account_name": _desk.DESK_TILL_NAME, "is_group": 0, "disabled": 0},
+		"name",
+	)
+	ctx.record(f"{section}: no 'Factory Desk' cash account", not desk_leaf, f"leaf={desk_leaf}")
 
 	items = env["items"]
 	stock_items = [c for c in items if frappe.db.get_value("Item", c, "is_stock_item")]
@@ -1711,15 +1718,15 @@ def _factory_desk_body(ctx: RunContext, env: dict, section: str, desk: str) -> N
 	si_bal, si_det = assert_gl_balanced("Sales Invoice", inv)
 	ctx.record(f"{section}: SI GL balanced", si_bal, si_det)
 
-	# Cash collected for a desk order lands in the desk's till.
+	# Cash collected for a desk order lands in the regular cash account.
 	pe = _pay_invoice_full_cash(ctx, inv, desk)
 	if pe:
 		paid_to = frappe.db.get_value("Payment Entry", pe, "paid_to")
-		ctx.record(f"{section}: cash lands in the 'Factory Desk' till", paid_to == till, f"paid_to={paid_to}")
+		ctx.record(f"{section}: cash lands in the regular cash account", paid_to == till, f"paid_to={paid_to} expected={till}")
 		pe_bal, pe_det = assert_gl_balanced("Payment Entry", pe)
 		ctx.record(f"{section}: PE GL balanced", pe_bal, pe_det)
 	else:
-		ctx.skip(f"{section}: cash lands in the 'Factory Desk' till", "invoice had nothing outstanding")
+		ctx.skip(f"{section}: cash lands in the regular cash account", "invoice had nothing outstanding")
 
 	# Stock leaves the factory (the Delivery Note every dispatch route creates).
 	dn_res = _delivery.ensure_delivery_note_for_invoice(inv)
@@ -2116,7 +2123,7 @@ def run(cleanup: bool = True, report_path: str | None = None) -> dict:
 		frappe.db.commit()
 
 		# PART E — Factory Desk (after PART D; never touches the golden diff)
-		print("\n--- PART E: Factory Desk (desk order, factory stock, desk till) ---")
+		print("\n--- PART E: Factory Desk (desk order, factory stock, regular cash) ---")
 		_run_factory_desk_case(ctx, env)
 		frappe.db.commit()
 

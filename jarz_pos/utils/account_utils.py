@@ -7,7 +7,7 @@ including account lookup, payment processing, and cash handling.
 
 import frappe
 
-from jarz_pos.constants import ACCOUNTS
+from jarz_pos.constants import ACCOUNTS, PAYMENT_MODES
 
 
 def _settings():
@@ -63,6 +63,12 @@ def get_item_price(item_code, price_list):
 def _get_cash_account(pos_profile: str, company: str) -> str:
 	"""Return Cash In Hand ledger for the given POS profile."""
 	frappe.logger().info(f"DEBUG _get_cash_account: pos_profile='{pos_profile}', company='{company}'")
+
+	# The Factory Desk has no cash account of its own (owner, 2026-12-10): its
+	# cash goes to the company's regular cash account, whatever else is named
+	# like the desk. Checked before any name match below.
+	if _is_factory_desk(pos_profile):
+		return get_regular_cash_account(company)
 
 	# First, check if pos_profile itself is already a valid Cash/Bank account
 	if frappe.db.exists("Account", pos_profile):
@@ -239,6 +245,40 @@ def get_courier_outstanding_account(company: str) -> str:
 		return acc
 	frappe.throw(
 		f"No '{ACCOUNTS.COURIER_OUTSTANDING}' account found for company {company}. Create a ledger under Accounts Receivable."
+	)
+
+
+def _is_factory_desk(pos_profile: str) -> bool:
+	try:
+		from jarz_pos.utils.branches import is_factory_desk
+
+		return bool(is_factory_desk(pos_profile))
+	except Exception:
+		return False
+
+
+def get_regular_cash_account(company: str) -> str:
+	"""The company's regular cash account (where the Factory Desk's cash goes).
+
+	``Company.default_cash_account``, else the Cash mode of payment's account for
+	the company. Must be an enabled Cash or Bank leaf; throws otherwise.
+	"""
+	candidates = [
+		frappe.db.get_value("Company", company, "default_cash_account"),
+		frappe.db.get_value(
+			"Mode of Payment Account",
+			{"parent": PAYMENT_MODES.CASH, "company": company},
+			"default_account",
+		),
+	]
+	for acc in candidates:
+		if not acc:
+			continue
+		row = frappe.db.get_value("Account", acc, ["account_type", "is_group", "disabled"], as_dict=True)
+		if row and row.account_type in ("Cash", "Bank") and not row.is_group and not row.disabled:
+			return acc
+	frappe.throw(
+		f"No regular cash account for company {company}: set the company's Default Cash Account."
 	)
 
 

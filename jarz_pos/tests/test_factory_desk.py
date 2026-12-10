@@ -3,8 +3,8 @@
 The desk is a POS Profile typed ``Factory Desk``: B2B Supply orders whose jars,
 cash and card all belong to the factory. These cases pin every place the desk is
 kept out of a branch-only path (and that a site with NO desk behaves exactly as
-before), the idempotent setup, the booking rules, the shift skip, the weekly till
-count and its Journal Entry (over, short, zero), the config / on-off switch and
+before), the idempotent setup, the booking rules, the shift skip, the regular
+cash account (the desk has no till of its own), the config / on-off switch and
 the production-plan demand.
 
 Same harness as ``test_factory_fulfilment``: when ``frappe`` is not importable
@@ -201,7 +201,6 @@ _install_frappe_stub()
 
 import frappe  # noqa: E402
 
-from jarz_pos.constants import ROLES  # noqa: E402
 from jarz_pos.services import factory_desk as fd  # noqa: E402
 from jarz_pos.services import factory_fulfilment as ff  # noqa: E402
 from jarz_pos.utils import access_control as ac  # noqa: E402
@@ -686,15 +685,11 @@ class TestSetup(_Base):
 		self.get_doc = self.p(frappe, "get_doc", side_effect=get_doc)
 		self.new_doc = self.p(frappe, "new_doc", return_value=self.new_profile)
 
-	def test_first_run_creates_the_disabled_desk_and_its_till(self):
+	def test_first_run_creates_the_disabled_desk_and_no_till(self):
 		log = fd.ensure_factory_desk()
 		self.assertEqual([], log["skipped"], log)
-		till = self.created[0]
-		self.assertTrue(till.inserted)
-		self.assertEqual(
-			("Factory Desk", "Cash In Hand - J", "Cash", "Asset", 0),
-			(till.account_name, till.parent_account, till.account_type, till.root_type, till.is_group),
-		)
+		# The desk has no cash account of its own (owner, 2026-12-10).
+		self.assertEqual([], self.created)
 		desk = self.new_profile
 		self.assertTrue(desk.inserted)
 		self.assertEqual(DESK, desk.name)
@@ -917,162 +912,79 @@ class TestDeskBooking(_Base):
 
 
 # ---------------------------------------------------------------------------
-# The till count
+# No till (owner, 2026-12-10): the desk's cash is the regular cash
 # ---------------------------------------------------------------------------
-class TestTillCount(_Base):
-	def setUp(self):
-		super().setUp()
-		self.use(DESK_ON)
-		self.p(fd, "_session_user", return_value="mgr@x")
+class TestNoTill(_Base):
+	def test_desk_cash_resolves_to_the_regular_cash_account(self):
+		from jarz_pos.utils import account_utils
 
-	def _arm(self, balance=1000.0, prior=None):
-		self.p(fd, "can_count_till", return_value=True)
-		self.p(fd, "_existing_count", return_value=prior)
-		self.p(fd, "_desk_company", return_value="JARZ")
-		self.p(fd, "till_account", return_value=TILL)
-		self.p(fd, "_balance", return_value=balance)
-		self.p(fd, "_over_short_account", return_value=OVER_SHORT)
-		self.p(fd, "_full_name", return_value="Manager")
-		# frappe.db.sql is patched below, so a real nowdate() would read the system
-		# timezone through it and try to cache the MagicMock it gets back.
-		self.p(frappe.utils, "nowdate", return_value="2026-12-10")
-		self.lock = self.p(frappe.db, "sql")
-		self.count_doc = None
+		self.p(account_utils, "_is_factory_desk", return_value=True)
 
-		def get_doc(arg, *a, **k):
-			# Real Frappe (CI) also calls get_doc with a doctype name string from
-			# inside framework helpers; only the till-count dict is ours.
-			if not isinstance(arg, dict):
-				# A plain, picklable dict: real Frappe caches some of these docs
-				# (a MagicMock cannot be pickled into the cache).
-				return _AttrDict(doctype=arg, name=(a[0] if a else arg))
-			self.count_doc = _FakeDoc(**arg)
-			self.count_doc.name = "JTC-00001"
-			return self.count_doc
+		def get_value(doctype, name=None, field=None, *a, **k):
+			if doctype == "Company":
+				return "Cash - J"
+			if doctype == "Account":
+				return _AttrDict(account_type="Cash", is_group=0, disabled=0)
+			return None
 
-		self.p(frappe, "get_doc", side_effect=get_doc)
-		self.je = _FakeDoc(name="ACC-JV-1")
-		self.new_doc = self.p(frappe, "new_doc", return_value=self.je)
-
-	def _lines(self):
-		return [(r.account, r.debit_in_account_currency, r.credit_in_account_currency) for r in self.je.accounts]
-
-	def test_over_debits_the_till(self):
-		self._arm()
-		out = fd.record_till_count(1200, remarks="weekly", client_request_id="req-1")
-		self.assertEqual((1000.0, 1200.0, 200.0, "ACC-JV-1", False), (
-			out["expected_amount"], out["counted_amount"], out["difference"], out["journal_entry"], out["deduplicated"]
-		))
-		self.assertEqual([(TILL, 200.0, 0), (OVER_SHORT, 0, 200.0)], self._lines())
-		self.assertTrue(self.je.submitted)
-		self.assertTrue(self.count_doc.inserted)
-		self.assertEqual(("req-1", "mgr@x", DESK, TILL), (
-			self.count_doc.client_request_id, self.count_doc.counted_by, self.count_doc.pos_profile, self.count_doc.till_account
-		))
-		self.count_doc.db_set.assert_called_once_with("journal_entry", "ACC-JV-1", update_modified=False)
-		self.assertIn("FOR UPDATE", self.lock.call_args[0][0])
-
-	def test_short_credits_the_till(self):
-		self._arm()
-		out = fd.record_till_count("900")
-		self.assertEqual(-100.0, out["difference"])
-		self.assertEqual([(OVER_SHORT, 100.0, 0), (TILL, 0, 100.0)], self._lines())
-
-	def test_zero_records_the_count_and_posts_nothing(self):
-		self._arm()
-		out = fd.record_till_count(1000)
-		self.assertEqual((0.0, None), (out["difference"], out["journal_entry"]))
-		self.new_doc.assert_not_called()
-		self.assertTrue(self.count_doc.inserted)
-		self.count_doc.db_set.assert_not_called()
-
-	def test_retry_returns_the_first_count(self):
-		prior = {"name": "JTC-00001", "posting_date": "2026-12-10", "expected_amount": 1000, "counted_amount": 1200,
-			"difference": 200, "journal_entry": "ACC-JV-1", "counted_by": "mgr@x"}
-		self._arm(prior=prior)
-		out = fd.record_till_count(1200, client_request_id="req-1")
-		self.assertTrue(out["deduplicated"])
-		self.assertEqual("ACC-JV-1", out["journal_entry"])
-		self.new_doc.assert_not_called()
-		self.assertIsNone(self.count_doc)
-
-	def test_negative_count_refused(self):
-		self._arm()
-		for bad in (-1, "abc", float("nan")):
-			with self.assertRaises(frappe.ValidationError):
-				fd.record_till_count(bad)
-		self.new_doc.assert_not_called()
-
-	def test_non_counter_refused(self):
-		self.p(fd, "can_count_till", return_value=False)
-		with self.assertRaises(frappe.PermissionError):
-			fd.record_till_count(100)
-
-	def test_who_may_count(self):
-		from jarz_pos.services import branch_access
-
-		permanent = self.p(branch_access, "_is_permanent_member", return_value=True)
-		roles = self.p(fd, "_roles")
-		roles.return_value = {ROLES.JARZ_MANAGER}
-		self.assertTrue(fd.can_count_till("boss@x"))
-		roles.return_value = set()
-		self.assertTrue(fd.can_count_till(ROLES.ADMINISTRATOR))
-		roles.return_value = {ROLES.JARZ_LINE_MANAGER}
-		self.assertTrue(fd.can_count_till("lm@x"))
-		permanent.assert_called_with("lm@x", DESK)
-		permanent.return_value = False  # a day access only
-		self.assertFalse(fd.can_count_till("lm@x"))
-		roles.return_value = {"Jarz POS Staff"}
-		permanent.return_value = True
-		self.assertFalse(fd.can_count_till("cashier@x"))
-
-	def test_status_for_a_manager(self):
-		self.p(fd, "can_count_till", return_value=True)
-		self.p(fd, "_desk_company", return_value="JARZ")
-		self.p(fd, "till_account", return_value=TILL)
-		self.p(fd, "_balance", return_value=1500.0)
-		self.p(fd, "_full_name", return_value="Manager")
-		self.p(fd, "_count_rows", return_value=[
-			{"posting_date": date(2026, 12, 3), "counted_amount": 900, "difference": -100, "counted_by": "mgr@x"}
-		])
-		self.p(frappe.utils, "nowdate", return_value="2026-12-10")
-		self.assertEqual(
-			{
-				"till_account": TILL,
-				"balance": 1500.0,
-				"last_count": {"date": "2026-12-03", "counted": 900.0, "difference": -100.0, "by": "Manager"},
-				"days_since_count": 7,
-				"can_count": True,
-			},
-			fd.till_status(),
+		get_value_mock = self.p(frappe.db, "get_value", side_effect=get_value)
+		exists = self.p(frappe.db, "exists", return_value=True)
+		self.assertEqual("Cash - J", account_utils.get_pos_cash_account(DESK, "JARZ"))
+		# Never a name match: a leftover "Factory Desk" leaf is not consulted.
+		exists.assert_not_called()
+		self.assertFalse(
+			any(isinstance(c.args[1], dict) and c.args[1].get("account_name") for c in get_value_mock.call_args_list)
 		)
 
-	def test_status_for_an_outsider_is_empty_not_an_error(self):
-		self.p(fd, "can_count_till", return_value=False)
-		self.p(fd, "_can_view_till", return_value=False)
-		balance = self.p(fd, "_balance")
-		self.assertEqual(
-			{"till_account": None, "balance": None, "last_count": None, "days_since_count": None, "can_count": False},
-			fd.till_status(),
-		)
-		balance.assert_not_called()
+	def test_falls_back_to_the_cash_mode_of_payment_account(self):
+		from jarz_pos.utils import account_utils
 
-	def test_counts_list_is_for_viewers_only(self):
-		self.p(fd, "_can_view_till", return_value=False)
-		with self.assertRaises(frappe.PermissionError):
-			fd.till_counts()
+		def get_value(doctype, name=None, field=None, *a, **k):
+			if doctype == "Company":
+				return None
+			if doctype == "Mode of Payment Account":
+				return "Cash - J"
+			if doctype == "Account":
+				return _AttrDict(account_type="Cash", is_group=0, disabled=0)
+			return None
 
-	def test_endpoints_delegate(self):
+		self.p(frappe.db, "get_value", side_effect=get_value)
+		self.assertEqual("Cash - J", account_utils.get_regular_cash_account("JARZ"))
+
+	def test_no_usable_regular_cash_is_refused_loudly(self):
+		from jarz_pos.utils import account_utils
+
+		def get_value(doctype, name=None, field=None, *a, **k):
+			if doctype in ("Company", "Mode of Payment Account"):
+				return "Old Cash - J"
+			if doctype == "Account":
+				return _AttrDict(account_type="Cash", is_group=0, disabled=1)
+			return None
+
+		self.p(frappe.db, "get_value", side_effect=get_value)
+		with self.assertRaises(Exception):
+			account_utils.get_regular_cash_account("JARZ")
+
+	def test_a_branch_still_resolves_its_own_till(self):
+		from jarz_pos.utils import account_utils
+
+		self.p(account_utils, "_is_factory_desk", return_value=False)
+		regular = self.p(account_utils, "get_regular_cash_account")
+		self.p(frappe.db, "exists", return_value=False)
+		self.p(frappe.db, "get_value", side_effect=lambda dt, *a, **k: "Dokki - J" if dt == "Account" and isinstance(a[0], dict) else "Cash")
+		self.assertEqual("Dokki - J", account_utils.get_pos_cash_account("Dokki", "JARZ"))
+		regular.assert_not_called()
+
+	def test_till_endpoints_are_retired(self):
 		from jarz_pos.api import factory_desk as api
 
-		record = self.p(fd, "record_till_count", return_value={"name": "JTC-1"})
-		self.assertEqual({"name": "JTC-1"}, api.record_desk_till_count("50", remarks="r", client_request_id="c"))
-		record.assert_called_once_with("50", remarks="r", client_request_id="c")
-		self.p(fd, "till_status", return_value={"can_count": True})
-		self.assertEqual({"can_count": True}, api.get_desk_till_status())
-		counts = self.p(fd, "till_counts", return_value=[])
+		status = api.get_desk_till_status()
+		self.assertFalse(status["can_count"])
+		self.assertIsNone(status["till_account"])
 		self.assertEqual([], api.get_desk_till_counts(5))
-		counts.assert_called_once_with(5)
+		with self.assertRaises(Exception) as ctx:
+			api.record_desk_till_count("50", remarks="r", client_request_id="c")
+		self.assertIn("no till", str(ctx.exception))
 
 
 # ---------------------------------------------------------------------------

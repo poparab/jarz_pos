@@ -109,3 +109,4 @@ jarz_pos.Patches.v1_9.seed_factory_fulfilment_warehouse
 # Factory Desk (owner, 10 Dec 2026): POS Profile.custom_profile_type (every existing profile -> Branch), the
 # disabled "Factory Desk" profile on the factory store and its "Factory Desk" cash till. Create-only. Idempotent.
 jarz_pos.Patches.v1_9.factory_desk_setup
+jarz_pos.Patches.v1_9.retire_factory_desk_till
