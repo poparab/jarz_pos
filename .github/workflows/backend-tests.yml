@@ -949,6 +949,15 @@ jobs:
             # expense routing, and the statement's kinds. The real-database
             # accounting test inside it runs only with JARZ_REAL_DB_TESTS=1.
             test_api_owner_loans
+            # Courier route optimisation + per-order arrival times (feature
+            # courier-route-eta). test_delivery_route_solver is pure (no frappe):
+            # exact == brute force on random instances, lateness weighting, a locked
+            # first stop, hysteresis, insertion ranking, the OSRM -> haversine ladder.
+            # test_delivery_routing is mocked: the route block's contracted shape,
+            # origin ladder, 60 s cache + order memory, log-once on failure, the
+            # customer-page ETA agreement, and the manager gate on both endpoints.
+            test_delivery_route_solver
+            test_delivery_routing
           )
           rc=0
           for m in "${MODULES[@]}"; do

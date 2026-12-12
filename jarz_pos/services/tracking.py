@@ -851,6 +851,10 @@ def courier_last_known_position(branch: str, party: str) -> dict[str, Any]:
 		"latitude": float(lat),
 		"longitude": float(lng),
 		"updated_at": str(payload.get("ts") or payload.get("updated_at") or "") or None,
+		# Unix seconds. The handset writes ``ts`` as UTC with a ``Z`` suffix, and a
+		# tz-aware value cannot be subtracted from the server's naive local clock,
+		# so ``epoch`` is the reliable age source (see :func:`fix_age_seconds`).
+		"epoch": payload.get("epoch"),
 	}
 
 
@@ -894,18 +898,46 @@ def _slot_window(row: dict[str, Any]) -> tuple[_dt.datetime, _dt.datetime] | Non
 		return None
 
 
-def _fix_is_fresh(updated_at: Any) -> bool:
+def fix_age_seconds(updated_at: Any, epoch: Any = None) -> float | None:
+	"""Age of a courier fix in seconds, or ``None`` when it cannot be read.
+
+	``epoch`` (unix seconds) wins: it has no timezone to get wrong. Otherwise
+	``updated_at`` is parsed; a tz-aware value (the handset's UTC ``...Z``) is
+	compared with UTC now, a naive one with the site's local clock. Before this,
+	every ``...Z`` timestamp raised inside the subtraction, the caller treated
+	"unreadable" as fresh, and the age cap never applied (found 2026-12-12).
+	"""
+	try:
+		if epoch not in (None, ""):
+			return max(0.0, _dt.datetime.now(_dt.timezone.utc).timestamp() - float(epoch))
+	except (TypeError, ValueError):
+		pass
+	text = str(updated_at or "").strip()
+	if not text:
+		return None
+	try:
+		parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+	except ValueError:
+		try:
+			parsed = get_datetime(text)
+		except Exception:
+			return None
+	if parsed.tzinfo is not None:
+		age = (_dt.datetime.now(_dt.timezone.utc) - parsed).total_seconds()
+	else:
+		age = (now_datetime() - parsed).total_seconds()
+	return max(0.0, age)
+
+
+def _fix_is_fresh(updated_at: Any, epoch: Any = None) -> bool:
 	"""False only when the fix carries a readable timestamp older than the cap.
 
 	A missing or unreadable timestamp is accepted: the producer's shape is
 	tolerated everywhere else in this module and the ETA must not be stricter
 	than the marker.
 	"""
-	if not updated_at:
-		return True
-	try:
-		age = (now_datetime() - get_datetime(updated_at)).total_seconds()
-	except Exception:
+	age = fix_age_seconds(updated_at, epoch)
+	if age is None:
 		return True
 	return age <= ETA_MAX_FIX_AGE_SEC
 
@@ -990,6 +1022,23 @@ def _live_eta(
 	}
 
 
+def _route_eta(row: dict[str, Any]) -> dict[str, Any] | None:
+	"""This order's arrival from the courier's optimised route, or ``None``.
+
+	Keeps the customer page in agreement with the courier's run sheet: both read
+	the one route :mod:`jarz_pos.services.delivery_routing` recommends. Any
+	problem, or a route that is not anchored on a live fix, answers ``None`` and
+	the caller falls back to :func:`_live_eta`.
+	"""
+	try:
+		from jarz_pos.services import delivery_routing
+
+		eta = delivery_routing.eta_for_invoice(row)
+		return eta if isinstance(eta, dict) and eta.get("eta_minutes") else None
+	except Exception:
+		return None
+
+
 def resolve_eta(
 	row: dict[str, Any],
 	status: str,
@@ -1030,8 +1079,12 @@ def resolve_eta(
 					str(row.get("custom_kanban_profile") or row.get("pos_profile") or ""),
 					str(row.get("custom_courier_party") or ""),
 				)
-			if fix and fix.get("latitude") is not None and _fix_is_fresh(fix.get("updated_at")):
-				live = _live_eta(row, destination, fix)
+			if (
+				fix
+				and fix.get("latitude") is not None
+				and _fix_is_fresh(fix.get("updated_at"), fix.get("epoch"))
+			):
+				live = _route_eta(row) or _live_eta(row, destination, fix)
 				if live:
 					try:
 						cache.set_value(f"{_ETA_KEY_PREFIX}{name}", live, expires_in_sec=ETA_CACHE_TTL_SEC)
