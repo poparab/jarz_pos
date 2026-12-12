@@ -34,7 +34,6 @@ from jarz_pos.services import roster as roster_service
 from jarz_pos.services import staff_self_service as svc
 from jarz_pos.services import task_board as tb
 
-PW = "Str0ng-Test-Pass!"
 CASHIER = "stf.cashier@jarz.test"
 OTHER = "stf.other@jarz.test"
 MANAGER = "stf.manager@jarz.test"
@@ -54,7 +53,9 @@ def _user(email, roles):
 	doc.user_type = "System User"
 	for role in roles:
 		doc.append("roles", {"role": role})
-	doc.new_password = PW
+	# No password: no test logs in as these users (they act through frappe.set_user), and
+	# hashing one is deliberately slow. setUp makes 5 users for each of 44 tests, so the
+	# 220 hashes were most of this module's ~200 s in CI.
 	doc.insert(ignore_permissions=True)
 	return doc
 
