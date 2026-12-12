@@ -959,11 +959,44 @@ jobs:
             test_delivery_route_solver
             test_delivery_routing
           )
+          # One process start for all modules (jarz_pos/tests/ci_fork_runner.py).
+          # This used to be one `bench run-tests` per module, and ~200 of those spent
+          # ~15 of this job's ~17 minutes on startup: mostly Frappe's test-time type
+          # checker walking every app's packages again for every module. The runner
+          # does that once, then forks a child per module that calls the same
+          # frappe.commands.testing.main() with the same arguments (--skip-before-tests,
+          # --failfast). So every module still runs in its own process, and a test that
+          # stubs sys.modules cannot leak into the next module.
+          #
+          # Safety net: any module that fails under the runner is run again alone
+          # through the old `bench run-tests` command. The gate goes red only if it
+          # fails there too, so the runner can never be the reason for a red run
+          # and can never hide a real failure.
+          set +e
+          docker exec -w /home/frappe/frappe-bench/sites "${CONTAINER}" \
+            /home/frappe/frappe-bench/env/bin/python \
+            /home/frappe/frappe-bench/apps/jarz_pos/jarz_pos/tests/ci_fork_runner.py \
+            frontend "${MODULES[@]}" | tee runner.log
+          runner_rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$runner_rc" -eq 0 ]; then
+            exit 0
+          fi
+
+          failed=$(sed -n 's/^FAIL (exit [0-9]*) jarz_pos\.tests\.\([A-Za-z0-9_]*\) in .*/\1/p' runner.log)
+          if [ -z "$failed" ]; then
+            echo "::error::ci_fork_runner exited ${runner_rc} without naming a failed module (it crashed before or between modules)."
+            exit 1
+          fi
           rc=0
-          for m in "${MODULES[@]}"; do
-            echo "::group::${m}"
-            docker exec "${CONTAINER}" bench --site frontend run-tests \
-              --app jarz_pos --module "jarz_pos.tests.${m}" --skip-before-tests --failfast || rc=1
+          for m in $failed; do
+            echo "::group::re-run alone with bench run-tests: ${m}"
+            if docker exec "${CONTAINER}" bench --site frontend run-tests \
+                --app jarz_pos --module "jarz_pos.tests.${m}" --skip-before-tests --failfast; then
+              echo "::warning::${m} failed under ci_fork_runner but passed under bench run-tests. Look at the runner, not the code."
+            else
+              rc=1
+            fi
             echo "::endgroup::"
           done
           exit $rc
