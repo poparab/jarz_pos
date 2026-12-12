@@ -343,18 +343,45 @@ def _state_key(value: Any) -> str:
 	return str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
 
 
+def _assert_assigned_courier_write(invoice_id: str) -> None:
+	"""Stand-in for the doctype ``write`` permission: the caller is this stop's courier.
+
+	Reads only the two courier fields, so a courier probing another invoice
+	learns nothing about it. Anything other than a definite "yes, your stop" —
+	not a courier, somebody else's stop, an unassigned stop, an invoice that
+	does not exist — is the same ``PermissionError`` the doctype check raised.
+	"""
+	assigned = frappe.db.get_value(
+		"Sales Invoice",
+		invoice_id,
+		["custom_courier_party_type", "custom_courier_party"],
+		as_dict=True,
+	)
+	if assigned and courier_identity.user_is_assigned_courier(assigned) is True:
+		return
+	raise frappe.PermissionError
+
+
 def _load_and_gate(invoice_id: str, *, action_label: str) -> Any:
 	"""Load the invoice and run the full access gate, in the contract's order.
 
-	``frappe.has_permission`` → ``ensure_profile_scoped_invoice_access`` →
-	``ensure_open_shift_for_invoice``. The order is not cosmetic: the doctype
-	permission is the cheapest check and the one that must never be bypassed;
-	branch scoping needs a loaded document; and the shift check is the most
+	Write access → ``ensure_profile_scoped_invoice_access`` →
+	``ensure_open_shift_for_invoice``. The order is not cosmetic: write access
+	is the cheapest check and the one that must never be bypassed; branch
+	scoping needs a loaded document; and the shift check is the most
 	situational, so asking it last means a user who fails the first two never
 	sees a confusing "start a shift" prompt for an order they cannot touch at
 	all.
+
+	Write access is either the doctype ``write`` permission (dispatchers,
+	managers on the POS board) or being **the courier this invoice is assigned
+	to**. Couriers deliberately hold no Sales Invoice permission at all
+	(``jarz_courier.setup.courier_app_setup``: a doctype grant would let them
+	read and edit every invoice through ``/api/resource``), so before this the
+	doctype check alone refused every courier action on every site.
 	"""
-	frappe.has_permission("Sales Invoice", ptype="write", throw=True)
+	if not frappe.has_permission("Sales Invoice", ptype="write"):
+		_assert_assigned_courier_write(invoice_id)
 
 	inv = frappe.get_doc("Sales Invoice", invoice_id)
 

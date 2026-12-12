@@ -268,8 +268,12 @@ def mark_invoice_failed(
    retry of the same tap). Both are required; `request_id` alone dies when a courier reinstalls.
 4. **Failure never changes the state string.** It sets `custom_delivery_failure_reason` and
    increments `custom_delivery_attempt_no`. A test asserts the state field is untouched.
-5. **Access gate, in order:** `frappe.has_permission("Sales Invoice", ptype="write", throw=True)`
-   → `ensure_profile_scoped_invoice_access(...)` → `ensure_open_shift_for_invoice(...)`.
+5. **Access gate, in order:** write access → `ensure_profile_scoped_invoice_access(...)` →
+   `ensure_open_shift_for_invoice(...)` → `assert_invoice_assigned_to_courier(...)`. Write access is
+   `frappe.has_permission("Sales Invoice", ptype="write")` **or** being the courier the invoice is
+   assigned to (`courier_identity.user_is_assigned_courier(...) is True`). Couriers hold no Sales
+   Invoice permission on purpose (a doctype grant exposes every invoice via `/api/resource`); with the
+   bare doctype check every courier action was a 403 (2026-12-12).
 6. **Feature flag read in the service, not the API** — mirroring
    `services/invoice_return.returns_enabled()`.
 7. **Realtime via `utils/realtime.publish_invoice_event` only.** Never `frappe.publish_realtime`

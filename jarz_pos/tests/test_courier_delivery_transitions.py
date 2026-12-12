@@ -656,7 +656,7 @@ class TestAccessGate(unittest.TestCase):
 		recorder = MagicMock()
 		with _Harness(inv):
 			with (
-				patch.object(frappe, "has_permission", side_effect=lambda *a, **k: recorder("perm")),
+				patch.object(frappe, "has_permission", side_effect=lambda *a, **k: recorder("perm") or True),
 				patch.object(
 					cd, "ensure_profile_scoped_invoice_access", side_effect=lambda *a, **k: recorder("branch")
 				),
@@ -675,6 +675,58 @@ class TestAccessGate(unittest.TestCase):
 			recorder.call_args_list,
 			[call("perm"), call("branch"), call("shift"), call("courier")],
 		)
+
+	# ── Couriers hold no Sales Invoice permission; the assigned one gets through ──
+	#
+	# jarz_courier grants the courier role nothing on Sales Invoice (a doctype
+	# grant would expose every invoice through /api/resource), so with the bare
+	# doctype check every courier action was a 403 on staging and production
+	# (found 2026-12-12 on the owner's first test trip).
+
+	def _no_doctype_perm(self, verdict, assigned=None):
+		row = (
+			assigned
+			if assigned is not None
+			else frappe._dict(custom_courier_party_type="Employee", custom_courier_party="HR-EMP-1")
+		)
+		return (
+			patch.object(frappe, "has_permission", return_value=False),
+			patch.object(frappe.db, "get_value", return_value=row),
+			patch.object(cd.courier_identity, "user_is_assigned_courier", return_value=verdict),
+		)
+
+	def test_the_assigned_courier_passes_without_the_doctype_permission(self):
+		inv = _invoice()
+		with _Harness(inv) as harness:
+			perm, get_value, verdict = self._no_doctype_perm(True)
+			with perm, get_value, verdict:
+				cd.mark_invoice_delivered("ACC-SINV-2026-00001")
+		self.assertTrue(harness.updates, "an assigned courier's delivery must be written")
+
+	def test_a_courier_on_someone_elses_stop_is_refused_before_the_invoice_loads(self):
+		inv = _invoice()
+		with _Harness(inv):
+			perm, get_value, verdict = self._no_doctype_perm(False)
+			with perm, get_value, verdict, patch.object(frappe, "get_doc") as get_doc:
+				with self.assertRaises(frappe.PermissionError):
+					cd.mark_invoice_delivered("ACC-SINV-2026-00001")
+				get_doc.assert_not_called()
+
+	def test_a_non_courier_without_the_doctype_permission_is_refused(self):
+		inv = _invoice()
+		with _Harness(inv):
+			perm, get_value, verdict = self._no_doctype_perm(None)
+			with perm, get_value, verdict:
+				with self.assertRaises(frappe.PermissionError):
+					cd.mark_invoice_delivered("ACC-SINV-2026-00001")
+
+	def test_a_missing_invoice_is_a_permission_error_for_a_courier(self):
+		inv = _invoice()
+		with _Harness(inv):
+			perm, get_value, verdict = self._no_doctype_perm(True, assigned=frappe._dict())
+			with perm, patch.object(frappe.db, "get_value", return_value=None), verdict:
+				with self.assertRaises(frappe.PermissionError):
+					cd.mark_invoice_delivered("ACC-SINV-2026-00001")
 
 	def test_permission_error_propagates_as_a_real_403(self):
 		"""Flattened into an envelope, an offline queue would retry it forever."""
