@@ -54,8 +54,7 @@ def _user(email, roles):
 	for role in roles:
 		doc.append("roles", {"role": role})
 	# No password: no test logs in as these users (they act through frappe.set_user), and
-	# hashing one is deliberately slow. setUp makes 5 users for each of 44 tests, so the
-	# 220 hashes were most of this module's ~200 s in CI.
+	# hashing one is deliberately slow.
 	doc.insert(ignore_permissions=True)
 	return doc
 
@@ -97,26 +96,61 @@ def _employee(first_name, user, company):
 	return doc.name
 
 
+FIXTURES_SAVEPOINT = "stf_fixtures"
+
+
+def _rollback_to_fixtures():
+	"""Undo one test's writes, keeping the class's users and employees.
+
+	``frappe.db.rollback(save_point=...)`` only rolls the rows back, so run the same
+	callbacks a full rollback runs: nothing a test queued for commit may leak into the next.
+	"""
+	frappe.db.before_commit.reset()
+	frappe.db.after_commit.reset()
+	frappe.db.before_rollback.run()
+	frappe.db.rollback(save_point=FIXTURES_SAVEPOINT)
+	frappe.db.after_rollback.run()
+
+
 class StaffCase(unittest.TestCase):
-	def setUp(self):
+	"""The 5 users and 3 employees are built once per class, inside the open transaction,
+	and every test rolls back to a savepoint taken right after them: each test still starts
+	from the same rows, and nothing is ever committed. Building them per test cost ~2.9 s
+	a test (an Employee insert re-saves its User), about 130 of this module's 150 s."""
+
+	@classmethod
+	def setUpClass(cls):
 		frappe.set_user("Administrator")
 		frappe.flags.in_test = True
-		# unittest skips tearDown when setUp raises (a subclass skipTest included); cleanups
-		# still run, so the fixtures below never outlive a skipped or failed setUp.
-		self.addCleanup(frappe.db.rollback)
-		self.company = frappe.db.get_value("Company", {}, "name")
-		if not self.company:
-			self.skipTest("site has no Company")
+		# Runs even when setUpClass raises halfway, so no fixture outlives the class.
+		cls.addClassCleanup(frappe.clear_cache)
+		cls.addClassCleanup(frappe.db.rollback)
+		cls.company = frappe.db.get_value("Company", {}, "name")
+		if not cls.company:
+			raise unittest.SkipTest("site has no Company")
+		cls.before_fixtures()
 		_user(CASHIER, ["POS User"])
 		_user(OTHER, ["POS User"])
 		_user(MANAGER, ["JARZ Manager", "POS User"])
 		_user(LINE, ["JARZ line manager", "POS User"])
 		_user(NOBODY, ["POS User"])
-		self.emp = _employee("StfCashier", CASHIER, self.company)
-		self.emp_other = _employee("StfOther", OTHER, self.company)
-		self.emp_mgr = _employee("StfManager", MANAGER, self.company)
+		cls.emp = _employee("StfCashier", CASHIER, cls.company)
+		cls.emp_other = _employee("StfOther", OTHER, cls.company)
+		cls.emp_mgr = _employee("StfManager", MANAGER, cls.company)
+		frappe.db.savepoint(FIXTURES_SAVEPOINT)
 		frappe.clear_cache()
 		tb.clear_cache()
+
+	@classmethod
+	def before_fixtures(cls):
+		"""Hook for a class-level skip that must fire before any fixture is written."""
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		frappe.flags.in_test = True
+		# unittest skips tearDown when setUp raises (a subclass skipTest included); cleanups
+		# still run, so a skipped or failed setUp's writes never reach the next test.
+		self.addCleanup(_rollback_to_fixtures)
 		self.pushes = []
 		patcher = patch.object(svc, "_push", side_effect=lambda *a, **k: self.pushes.append((a, k)))
 		patcher.start()
@@ -124,7 +158,7 @@ class StaffCase(unittest.TestCase):
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
-		frappe.db.rollback()
+		_rollback_to_fixtures()
 		frappe.clear_cache()
 		tb.clear_cache()
 
@@ -558,11 +592,14 @@ class TestAdvances(StaffCase):
 
 
 class TestDayOff(StaffCase):
-	def setUp(self):
+	@classmethod
+	def before_fixtures(cls):
 		if not svc.day_off_ready():
 			# CI tests the pushed code on staging before `bench migrate` creates the table.
-			# Checked before StaffCase.setUp so a skip leaves no fixtures behind.
-			self.skipTest("Jarz Day Off Request not migrated on this site")
+			# Checked before the fixtures are built so a skip leaves none behind.
+			raise unittest.SkipTest("Jarz Day Off Request not migrated on this site")
+
+	def setUp(self):
 		super().setUp()
 		self.d1 = getdate(add_days(nowdate(), 20))
 		self.d2 = getdate(add_days(nowdate(), 22))
