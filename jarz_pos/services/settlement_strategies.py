@@ -323,12 +323,28 @@ def _resolve_delivery_partner(party_type: str | None, party: str | None) -> str 
 		return None
 
 
-def _stamp_partner_fields(inv_name: str, delivery_partner: str):
-	"""Set partner fields on Sales Invoice (allow_on_submit safe via set_value)."""
+def _stamp_partner_fields(
+	inv_name: str,
+	delivery_partner: str,
+	*,
+	party_type: str | None = None,
+	party: str | None = None,
+):
+	"""Set partner and courier attribution fields on Sales Invoice (allow_on_submit safe via set_value)."""
+	fields: dict[str, Any] = {
+		"custom_delivery_partner": delivery_partner,
+		"custom_is_partner_order": 1,
+	}
+	clean_party_type = (party_type or "").strip()
+	clean_party = (party or "").strip()
+	if clean_party_type:
+		fields["custom_courier_party_type"] = clean_party_type
+	if clean_party:
+		fields["custom_courier_party"] = clean_party
 	frappe.db.set_value(
 		"Sales Invoice",
 		inv_name,
-		{"custom_delivery_partner": delivery_partner, "custom_is_partner_order": 1},
+		fields,
 		update_modified=False,
 	)
 
@@ -433,8 +449,8 @@ def _require_partner_fee(inv, delivery_partner: str, partner_fee) -> float:
 		fee = round(float(partner_fee), 2)
 	except (TypeError, ValueError):
 		frappe.throw("The partner delivery cost must be a number.")
-	if fee < 0:
-		frappe.throw("The partner delivery cost cannot be negative.")
+	if fee <= 0:
+		frappe.throw("The partner delivery cost must be greater than zero.")
 	try:
 		frappe.db.set_value("Sales Invoice", inv.name, "custom_shipping_expense", fee, update_modified=False)
 	except Exception:
@@ -513,7 +529,7 @@ def handle_partner_unpaid_settle_now(
 		journal_entry=fee_je,
 		notes="Partner cash order - full amount handed to the branch, rider takes no fee",
 	)
-	_stamp_partner_fields(inv.name, delivery_partner)
+	_stamp_partner_fields(inv.name, delivery_partner, party_type=party_type, party=party)
 
 	res: dict[str, Any] = {
 		"success": True,
@@ -557,7 +573,7 @@ def handle_partner_unpaid_settle_later(
 	res = mark_courier_outstanding(
 		inv.name, courier=None, party_type=party_type, party=party, shipping_override=fee
 	)
-	_stamp_partner_fields(inv.name, delivery_partner)
+	_stamp_partner_fields(inv.name, delivery_partner, party_type=party_type, party=party)
 	if isinstance(res, dict):
 		res.update(
 			{
@@ -614,7 +630,7 @@ def _handle_partner_prepaid(
 		journal_entry=fee_je,
 		notes="Partner prepaid order - no cash position, fee billed weekly",
 	)
-	_stamp_partner_fields(inv.name, delivery_partner)
+	_stamp_partner_fields(inv.name, delivery_partner, party_type=party_type, party=party)
 
 	res: dict[str, Any] = {
 		"success": True,

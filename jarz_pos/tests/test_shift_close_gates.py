@@ -42,11 +42,12 @@ def _match(row, field, cond):
 class _FakeFrappe:
 	"""``frappe.get_all`` over in-memory tables, honouring filters and or_filters."""
 
-	def __init__(self, tables, sql_rows=None, pos_profile_warehouse=None):
+	def __init__(self, tables, sql_rows=None, undelivered_rows=None, pos_profile_warehouse=None):
 		self.tables = tables
 		self.calls = []
 		self.sql_calls = []
 		self.sql_rows = sql_rows or []
+		self.undelivered_rows = undelivered_rows or []
 		self.db = MagicMock()
 		self.db.get_value.side_effect = lambda dt, name, field=None, *a, **k: (
 			(pos_profile_warehouse or {}).get(name) if dt == "POS Profile" else None
@@ -62,6 +63,8 @@ class _FakeFrappe:
 	def _sql(self, query, params=None, **kwargs):
 		self.sql_calls.append((query, params))
 		profile = (params or {}).get("profile")
+		if "NOT IN %(closed)s" in query:
+			return [r for r in self.undelivered_rows if r.get("_branch") == profile]
 		return [r for r in self.sql_rows if r.get("_branch") == profile]
 
 	def get_all(self, doctype, filters=None, or_filters=None, fields=None, pluck=None, **kwargs):
@@ -212,6 +215,7 @@ class CollectorTests(unittest.TestCase):
 				"drawer_expenses": 1,
 				"payment_receipts": 1,
 				"online_payments": 1,
+				"undelivered_orders": 0,
 			},
 		)
 		refs = {i["ref"] for c in result["categories"] for i in c["items"]}
@@ -219,7 +223,7 @@ class CollectorTests(unittest.TestCase):
 		self.assertNotIn("EXP-1", refs)
 		self.assertNotIn("SI-7", refs)
 		# The online-payment query is parameterised by the branch and falls back to pos_profile.
-		query, params = fake.sql_calls[-1]
+		query, params = next((q, p) for q, p in fake.sql_calls if "Awaiting Payment" in q)
 		self.assertEqual(params["profile"], "B")
 		self.assertIn("custom_kanban_profile", query)
 		self.assertIn("pos_profile", query)
@@ -228,7 +232,7 @@ class CollectorTests(unittest.TestCase):
 		# Prod 2026-12-05: credit notes and returned/cancelled orders sat "Awaiting Payment"
 		# forever; counting them would lock the branch out of closing for good.
 		_, fake = self._collect("A")
-		query, params = fake.sql_calls[-1]
+		query, params = next((q, p) for q, p in fake.sql_calls if "Awaiting Payment" in q)
 		self.assertIn("is_return", query)
 		self.assertEqual(set(params["dead"]), {"Returned", "Cancelled"})
 		# An order whose receipt is Unconfirmed is already listed under payment_receipts.
@@ -2024,3 +2028,113 @@ class AllowedCloseWiringTests(unittest.TestCase):
 			result = end_shift("POS-OPE-1", [{"closing_amount": 100, "mode_of_payment": "Cash"}])
 		self.assertEqual(result["closing_entry"], "POS-CLO-1")
 		record.assert_called_once_with(closing=closing, blockers=blockers)
+
+
+class UndeliveredOrdersGateTests(unittest.TestCase):
+	"""Delayed / undelivered orders block shift close unless allowed by a manager."""
+
+	def test_collect_undelivered_orders_formats_and_queries_correctly(self):
+		undelivered = [
+			{
+				"_branch": "6th of october",
+				"name": "ACC-SINV-2026-20872",
+				"woo_order_id": 23714,
+				"customer_name": "عبدالرحمن خالد",
+				"custom_sales_invoice_state": "Recieved",
+				"custom_delivery_date": date(2026, 12, 13),
+				"custom_delivery_time_from": timedelta(hours=14, minutes=30),
+				"posting_date": date(2026, 12, 12),
+				"posting_time": timedelta(hours=23, minutes=36),
+			},
+			{
+				"_branch": "6th of october",
+				"name": "ACC-SINV-2026-20999",
+				"woo_order_id": 0,
+				"customer_name": "Walk-in",
+				"custom_sales_invoice_state": "Out for Delivery",
+				"custom_delivery_date": None,
+				"custom_delivery_time_from": None,
+				"posting_date": date(2026, 12, 13),
+				"posting_time": timedelta(hours=20, minutes=0),
+			},
+			{
+				"_branch": "Dokki",
+				"name": "ACC-SINV-2026-99999",
+				"woo_order_id": 29999,
+				"customer_name": "Other Branch",
+				"custom_sales_invoice_state": "Recieved",
+			},
+		]
+		fake = _FakeFrappe({}, undelivered_rows=undelivered)
+		with (
+			patch(f"{GATES}.frappe", fake),
+			patch(f"{GATES}.single_flag", return_value=False),
+			patch(f"{GATES}.now_datetime", return_value=datetime(2026, 12, 14, 0, 37)),
+		):
+			result = gates.collect_close_blockers("6th of october")
+
+		self.assertTrue(result["blocked"])
+		self.assertEqual(result["total"], 2)
+		by = {c["key"]: c for c in result["categories"]}
+		items = by["undelivered_orders"]["items"]
+		self.assertEqual(len(items), 2)
+		self.assertEqual(items[0]["ref"], "ACC-SINV-2026-20872")
+		self.assertEqual(items[0]["label"], "#23714 · عبدالرحمن خالد")
+		self.assertEqual(items[0]["detail"], "Recieved · 2026-12-13 14:30")
+		self.assertEqual(items[0]["since"], "2026-12-13T14:30:00")
+		self.assertEqual(items[0]["invoice"], "ACC-SINV-2026-20872")
+		self.assertEqual(items[1]["label"], "Walk-in")
+		self.assertEqual(items[1]["detail"], "Out for Delivery")
+
+		query, params = next((q, p) for q, p in fake.sql_calls if "NOT IN %(closed)s" in q)
+		self.assertEqual(params["profile"], "6th of october")
+		self.assertEqual(set(params["closed"]), {"", "Delivered", "Cancelled", "Returned"})
+		self.assertEqual(params["business_date"], date(2026, 12, 13))
+		self.assertEqual(params["rollover_hours"], 3)
+		self.assertIn("Out for Delivery", query)
+		self.assertIn("DATE_SUB", query)
+
+	def test_undelivered_orders_are_never_carried_and_can_be_allowed_by_manager(self):
+		undelivered = [
+			{
+				"_branch": "A",
+				"name": "ACC-SINV-1",
+				"woo_order_id": 1001,
+				"customer_name": "Late Customer",
+				"custom_sales_invoice_state": "Recieved",
+				"custom_delivery_date": date(2026, 12, 8),
+				"custom_delivery_time_from": timedelta(hours=15),
+				"posting_date": date(2026, 12, 8),
+				"posting_time": timedelta(hours=14),
+			},
+		]
+		fake = _CarryFake({}, {"A": ["ACC-SINV-1"]}, undelivered_rows=undelivered)
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}.single_flag", return_value=False):
+			# Even when in_flight contains ACC-SINV-1, undelivered_orders still blocks
+			result = gates.collect_close_blockers("A", SHIFT_START)
+			self.assertTrue(result["blocked"])
+			self.assertEqual(result["total"], 1)
+			self.assertEqual(result["carried"]["count"], 0)
+
+			# Manager allowance snapshot can clear it
+			with patch(f"{GATES}._can_allow", side_effect=lambda u: u == "belal@x"):
+				allowance = gates.read_allowance(_allowance_row([("undelivered_orders", "ACC-SINV-1")]))
+			allowed_result = gates.collect_close_blockers("A", SHIFT_START, allowance=allowance)
+			self.assertFalse(allowed_result["blocked"])
+			self.assertEqual(allowed_result["total"], 0)
+			self.assertEqual(allowed_result["allowed"]["count"], 1)
+
+	def test_close_reminder_body_includes_undelivered_orders_arabic_label(self):
+		blockers = {
+			"total": 1,
+			"categories": [
+				{
+					"key": "undelivered_orders",
+					"count": 1,
+					"items": [gates._item("ACC-SINV-1", "#23714 · علي", "Recieved · 2026-12-13 14:30")],
+				}
+			],
+		}
+		text = gates.close_reminder_body("6th of october", blockers)
+		self.assertIn("طلبات لم تُسلَّم (1)", text)
+		self.assertIn("#23714 · علي", text)

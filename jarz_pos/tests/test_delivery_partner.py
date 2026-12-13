@@ -242,14 +242,19 @@ class TestPartnerFeeIsMandatory(unittest.TestCase):
 		)
 
 	@patch("jarz_pos.services.settlement_strategies.frappe")
-	def test_zero_fee_is_allowed(self, mock_frappe):
-		"""Zero is a real answer (a free trip); only *absent* is refused."""
+	def test_zero_fee_is_refused(self, mock_frappe):
+		"""Zero is refused just like negative or missing fees — every partner trip has a real cost."""
 		from jarz_pos.services.settlement_strategies import _require_partner_fee
 
+		mock_frappe.throw.side_effect = Exception("thrown")
 		inv = MagicMock()
 		inv.name = "INV-1"
-		self.assertEqual(_require_partner_fee(inv, "Partner A", 0), 0.0)
-		mock_frappe.throw.assert_not_called()
+		for bad in (0, 0.0, "0", "0.00"):
+			mock_frappe.throw.reset_mock()
+			with self.assertRaises(Exception):
+				_require_partner_fee(inv, "Partner A", bad)
+			mock_frappe.throw.assert_called_once()
+			self.assertIn("greater than zero", mock_frappe.throw.call_args.args[0])
 
 
 class TestPartnerLinkTyping(unittest.TestCase):
@@ -400,7 +405,7 @@ class TestPartnerCashSettleNow(unittest.TestCase):
 		self.assertEqual(result["payment_entry"], "PE-1")
 		# Nothing is paid to the partner at dispatch — that is the weekly transfer.
 		self.assertNotIn("settlement_journal_entry", result)
-		mock_stamp.assert_called_once_with("INV-PU1", "Partner A")
+		mock_stamp.assert_called_once_with("INV-PU1", "Partner A", party_type="Employee", party="EMP-001")
 		mock_state.assert_called_once_with(inv, "Out for Delivery")
 
 	@patch("jarz_pos.services.settlement_strategies.frappe")
@@ -510,6 +515,222 @@ class TestPartnerPrepaid(unittest.TestCase):
 		self.assertEqual(mock_ct.call_args.kwargs["order_amount"], 0)
 		self.assertEqual(mock_ct.call_args.kwargs["status"], "Settled")
 		self.assertEqual(result["mode"], "partner_paid_settle_later")
+
+	@patch("jarz_pos.services.settlement_strategies.frappe")
+	@patch("jarz_pos.services.settlement_strategies.update_submitted_sales_invoice_state")
+	@patch("jarz_pos.services.settlement_strategies._create_partner_courier_transaction")
+	@patch("jarz_pos.services.settlement_strategies.ensure_delivery_note_for_invoice")
+	@patch("jarz_pos.services.settlement_strategies.create_partner_fee_accrual_je")
+	def test_prepaid_stamps_courier_party_on_invoice(
+		self, mock_fee_je, mock_dn, mock_ct, mock_state, mock_frappe
+	):
+		"""Regression: prepaid partner orders (e.g. #23779) must stamp the rider on Sales Invoice."""
+		from jarz_pos.services.settlement_strategies import handle_partner_paid_settle_now
+
+		inv = MagicMock()
+		inv.name = "ACC-SINV-2026-20917"
+		inv.company = "Test Co"
+		inv.grand_total = 165.0
+		mock_dn.return_value = {"delivery_note": "DN-20917"}
+		mock_fee_je.return_value = "JE-20917"
+		mock_ct.return_value = "CT-20917"
+
+		handle_partner_paid_settle_now(
+			inv,
+			pos_profile="6th of october",
+			payment_type="Online",
+			party_type="Supplier",
+			party="ابو ادهم",
+			delivery_partner="Deliverk",
+			partner_fee=70.0,
+		)
+
+		stamped = [
+			call.args[2] if isinstance(call.args[2], dict) else {call.args[2]: call.args[3]}
+			for call in mock_frappe.db.set_value.call_args_list
+			if call.args[0] == "Sales Invoice" and call.args[1] == "ACC-SINV-2026-20917"
+		]
+		self.assertTrue(
+			any(
+				d.get("custom_delivery_partner") == "Deliverk"
+				and d.get("custom_is_partner_order") == 1
+				and d.get("custom_courier_party_type") == "Supplier"
+				and d.get("custom_courier_party") == "ابو ادهم"
+				for d in stamped
+			),
+			f"Expected courier party stamped on Sales Invoice, got {mock_frappe.db.set_value.call_args_list}",
+		)
+
+	@patch("jarz_pos.services.settlement_strategies.frappe")
+	@patch("jarz_pos.services.settlement_strategies.update_submitted_sales_invoice_state")
+	@patch("jarz_pos.services.settlement_strategies._create_payment_entry")
+	@patch("jarz_pos.services.settlement_strategies._create_partner_courier_transaction")
+	@patch("jarz_pos.services.settlement_strategies.ensure_delivery_note_for_invoice")
+	@patch("jarz_pos.services.settlement_strategies.create_partner_fee_accrual_je")
+	@patch("jarz_pos.services.settlement_strategies.validate_account_exists")
+	@patch("jarz_pos.services.settlement_strategies.get_pos_cash_account", return_value="Cash - J")
+	@patch("jarz_pos.services.settlement_strategies._get_receivable_account", return_value="Debtors - J")
+	def test_unpaid_settle_now_stamps_courier_party_on_invoice(
+		self,
+		_mock_ar,
+		_mock_cash,
+		_mock_val,
+		mock_fee_je,
+		mock_dn,
+		mock_ct,
+		mock_pe,
+		mock_state,
+		mock_frappe,
+	):
+		from jarz_pos.services.settlement_strategies import handle_partner_unpaid_settle_now
+
+		inv = MagicMock()
+		inv.name = "INV-PN1"
+		inv.company = "Test Co"
+		inv.grand_total = 300.0
+		mock_frappe.db.get_value.return_value = 300.0
+		mock_dn.return_value = {"delivery_note": "DN-PN1"}
+		mock_pe.return_value = MagicMock(name="PE-PN1")
+		mock_fee_je.return_value = "JE-PN1"
+		mock_ct.return_value = "CT-PN1"
+
+		handle_partner_unpaid_settle_now(
+			inv,
+			pos_profile="6th of october",
+			payment_type="Cash",
+			party_type="Supplier",
+			party="Rider X",
+			delivery_partner="Deliverk",
+			partner_fee=45.0,
+		)
+
+		set_dicts = [
+			call.args[2]
+			for call in mock_frappe.db.set_value.call_args_list
+			if len(call.args) >= 3 and isinstance(call.args[2], dict)
+		]
+		self.assertTrue(
+			any(
+				d.get("custom_courier_party_type") == "Supplier"
+				and d.get("custom_courier_party") == "Rider X"
+				for d in set_dicts
+			)
+		)
+
+
+class TestPartnerFeeLoopholesClosed(unittest.TestCase):
+	"""Prevent territory fallback on confirm_settlement and zero partner fees."""
+
+	@patch("jarz_pos.services.delivery_handling.frappe")
+	def test_accrue_freight_only_refuses_zero_partner_fee(self, mock_frappe):
+		from jarz_pos.services.delivery_handling import _accrue_courier_freight_only
+
+		mock_frappe._ = lambda msg: msg
+		mock_frappe.throw.side_effect = Exception("thrown")
+		inv = MagicMock()
+		inv.name = "INV-OFD-0"
+		with self.assertRaises(Exception):
+			_accrue_courier_freight_only(
+				inv,
+				party_type="Supplier",
+				party="SUP-1",
+				courier_details={"delivery_partner": "Deliverk"},
+				partner_fee=0.0,
+				notes_tag="tag",
+			)
+		self.assertIn("greater than zero", mock_frappe.throw.call_args.args[0])
+
+	@patch("jarz_pos.api.couriers.frappe")
+	@patch("jarz_pos.api.couriers._guard_invoice_action")
+	@patch("jarz_pos.api.couriers._guard_dispatch")
+	@patch("jarz_pos.api.couriers._peek_settle_preview_token")
+	@patch("jarz_pos.api.couriers._spend_settle_preview_token", return_value=True)
+	@patch("jarz_pos.api.couriers._dispatch_settlement")
+	def test_confirm_settlement_does_not_fallback_to_territory_when_required(
+		self,
+		mock_dispatch,
+		_mock_spend,
+		mock_peek,
+		_mock_disp_guard,
+		_mock_inv_guard,
+		mock_frappe,
+	):
+		from jarz_pos.api.couriers import confirm_settlement
+
+		mock_peek.return_value = (
+			{
+				"invoice": "INV-1",
+				"party_type": "Supplier",
+				"party": "SUP-1",
+				"mode": "later",
+				"order_amount": 300.0,
+				"shipping_amount": 0.0,
+				"net_amount": 300.0,
+				"is_unpaid_effective": True,
+				"is_partner_order": True,
+				"delivery_partner": "Deliverk",
+				"partner_fee": None,
+				"requires_partner_fee": True,
+			},
+			"raw-tok",
+		)
+		mock_dispatch.return_value = {"success": True}
+
+		confirm_settlement(
+			invoice="INV-1",
+			preview_token="tok",
+			mode="later",
+			pos_profile="6th of october",
+			party_type="Supplier",
+			party="SUP-1",
+		)
+		self.assertIsNone(mock_dispatch.call_args.kwargs["partner_fee"])
+
+	@patch("jarz_pos.api.couriers.frappe")
+	@patch("jarz_pos.api.couriers._guard_invoice_action")
+	@patch("jarz_pos.api.couriers._guard_dispatch")
+	@patch("jarz_pos.api.couriers._peek_settle_preview_token")
+	@patch("jarz_pos.api.couriers._spend_settle_preview_token", return_value=True)
+	@patch("jarz_pos.api.couriers._dispatch_settlement")
+	def test_confirm_settlement_keeps_stored_fee_when_not_required(
+		self,
+		mock_dispatch,
+		_mock_spend,
+		mock_peek,
+		_mock_disp_guard,
+		_mock_inv_guard,
+		mock_frappe,
+	):
+		from jarz_pos.api.couriers import confirm_settlement
+
+		mock_peek.return_value = (
+			{
+				"invoice": "INV-2",
+				"party_type": "Supplier",
+				"party": "SUP-1",
+				"mode": "later",
+				"order_amount": 300.0,
+				"shipping_amount": 0.0,
+				"net_amount": 300.0,
+				"is_unpaid_effective": True,
+				"is_partner_order": True,
+				"delivery_partner": "Deliverk",
+				"partner_fee": 85.0,
+				"requires_partner_fee": False,
+			},
+			"raw-tok",
+		)
+		mock_dispatch.return_value = {"success": True}
+
+		confirm_settlement(
+			invoice="INV-2",
+			preview_token="tok",
+			mode="later",
+			pos_profile="6th of october",
+			party_type="Supplier",
+			party="SUP-1",
+		)
+		self.assertEqual(mock_dispatch.call_args.kwargs["partner_fee"], 85.0)
 
 
 class TestPartnerStrategyDict(unittest.TestCase):

@@ -1089,17 +1089,23 @@ def generate_settlement_preview(
 	# collects — the rider hands over every pound and his company bills us weekly.
 	# It lives on the transaction's ``partner_fee``, never on ``shipping_amount``,
 	# which is why the net below is the full amount.
-	partner_fee = 0.0
+	requires_partner_fee = bool(is_partner_order and settlement_ct is None)
+	token_partner_fee: float | None = 0.0
 	if is_partner_order:
 		if settlement_ct is not None:
-			partner_fee = float(settlement_ct.get("partner_fee") or 0)
-		if partner_fee <= 0:
-			partner_fee = float(getattr(inv, "custom_shipping_expense", 0) or 0)
+			token_partner_fee = float(settlement_ct.get("partner_fee") or 0)
+			if token_partner_fee <= 0:
+				token_partner_fee = float(getattr(inv, "custom_shipping_expense", 0) or 0)
+		else:
+			# Before dispatch there is no partner fee on file yet: our territory rate
+			# must never silently fill it in.
+			token_partner_fee = None
 		# Nothing is withheld from the rider, so the branch collects the whole order.
 		shipping = 0.0
 		net_amount = order_amount
 	else:
 		net_amount = order_amount - shipping
+	partner_fee = float(token_partner_fee or 0.0)
 
 	# Online-intent unpaid and credit / on-account orders: no courier cash
 	# collection at all.
@@ -1125,7 +1131,8 @@ def generate_settlement_preview(
 			"last_payment_seconds": last_pe_seconds,
 			"is_partner_order": is_partner_order,
 			"delivery_partner": _dp,
-			"partner_fee": partner_fee,
+			"partner_fee": token_partner_fee,
+			"requires_partner_fee": requires_partner_fee,
 			"is_online_unconfirmed": is_online_unconfirmed,
 			"is_credit_on_account": is_credit_on_account,
 		}
@@ -1151,7 +1158,7 @@ def generate_settlement_preview(
 		# order can go out — our area rates do not map onto the partner's zones, so
 		# there is deliberately no default to fall back on. Already dispatched
 		# orders (a transaction exists) keep the fee they were sent with.
-		"requires_partner_fee": bool(is_partner_order and settlement_ct is None),
+		"requires_partner_fee": requires_partner_fee,
 		"is_online_unconfirmed": is_online_unconfirmed,
 		# Lets the client label the dispatch honestly ("on account — nothing to
 		# collect") instead of showing a zero it cannot explain.
@@ -1255,10 +1262,15 @@ def confirm_settlement(
 		strat_mode = "now" if (mode or data.get("mode")) in {"pay_now", "now"} else "later"
 		# Use separated strategies to perform the correct accounting and CT/JE actions
 		# The partner's own price for this trip, typed by the cashier off the
-		# partner's app. Falls back to the previewed value so a client that already
-		# showed the figure does not have to echo it back.
+		# partner's app. Already-dispatched orders keep the fee they went out
+		# with; new partner dispatches must supply it explicitly (never fall back
+		# to the invoice's territory rate).
 		effective_partner_fee = partner_fee
-		if effective_partner_fee is None and data.get("is_partner_order"):
+		if (
+			effective_partner_fee is None
+			and data.get("is_partner_order")
+			and not data.get("requires_partner_fee")
+		):
 			effective_partner_fee = data.get("partner_fee")
 		res = _dispatch_settlement(
 			inv_name=invoice,

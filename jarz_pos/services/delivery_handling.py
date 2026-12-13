@@ -1578,6 +1578,8 @@ def _mark_courier_outstanding_locked(
 				"does not apply to them."
 			).format(dp_link)
 		)
+	if dp_link and float(shipping_override) <= 0:
+		frappe.throw(_("The partner delivery cost must be greater than zero."))
 
 	# Compute shipping first for CT and later JE
 	# Priority: explicit override > stored SI value > territory calculation
@@ -2090,6 +2092,8 @@ def _accrue_courier_freight_only(
 				).format(_dp_probe)
 			)
 		freight_amount = float(partner_fee)
+		if freight_amount <= 0:
+			frappe.throw(_("The partner delivery cost must be greater than zero."))
 		stored_ship = _safe_float(getattr(inv, "custom_shipping_expense", 0))
 	else:
 		stored_ship = _safe_float(getattr(inv, "custom_shipping_expense", 0))

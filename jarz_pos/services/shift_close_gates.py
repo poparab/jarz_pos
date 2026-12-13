@@ -61,6 +61,7 @@ CATEGORY_KEYS = (
 	"drawer_expenses",
 	"payment_receipts",
 	"online_payments",
+	"undelivered_orders",
 )
 
 #: English label (for the refusal text and the audit comment) and Arabic (for pushes).
@@ -70,6 +71,7 @@ CATEGORY_LABELS = {
 	"drawer_expenses": ("Drawer expenses", "مصروفات الدرج"),
 	"payment_receipts": ("Payment receipts", "إيصالات الدفع"),
 	"online_payments": ("Online payments", "مدفوعات إلكترونية"),
+	"undelivered_orders": ("Undelivered orders", "طلبات لم تُسلَّم"),
 }
 
 SHORTAGE_CAUSES = ("received_not_entered", "count_wrong", "other")
@@ -396,6 +398,93 @@ def collect_online_payments(pos_profile: str) -> list[dict[str, Any]]:
 	return out
 
 
+#: Invoice states that are no longer operationally open.
+_CLOSED_INVOICE_STATES = ("", "Delivered", "Cancelled", "Returned")
+
+
+def _combine_date_and_time(day_val: Any, time_val: Any) -> datetime | None:
+	if not day_val:
+		return None
+	try:
+		dt = datetime.combine(getdate(day_val), time.min)
+		if isinstance(time_val, timedelta):
+			dt += time_val
+		elif isinstance(time_val, time):
+			dt = datetime.combine(getdate(day_val), time_val)
+		elif isinstance(time_val, str) and time_val.strip():
+			td = _to_timedelta(time_val.strip())
+			if td is not None:
+				dt += td
+		return dt
+	except Exception:
+		return None
+
+
+def collect_undelivered_orders(pos_profile: str) -> list[dict[str, Any]]:
+	"""Submitted branch orders that are still open/delayed and not yet delivered.
+
+	Includes any order currently ``Out for Delivery`` as well as ``Recieved`` /
+	``In Progress`` / ``Ready`` orders that have no delivery date or whose
+	business-day-adjusted delivery slot falls on or before today's business day.
+	Pre-orders for a future business day are excluded until their business day
+	arrives.
+	"""
+	rows = frappe.db.sql(
+		"""
+		SELECT si.name, si.woo_order_id, si.customer_name, si.custom_sales_invoice_state,
+		       si.custom_delivery_date, si.custom_delivery_time_from,
+		       si.posting_date, si.posting_time
+		FROM `tabSales Invoice` si
+		WHERE si.docstatus = 1
+		  AND IFNULL(si.is_return, 0) = 0
+		  AND IFNULL(si.custom_sales_invoice_state, '') NOT IN %(closed)s
+		  AND (si.custom_kanban_profile = %(profile)s
+		       OR (IFNULL(si.custom_kanban_profile, '') = '' AND si.pos_profile = %(profile)s))
+		  AND (
+		       si.custom_sales_invoice_state = 'Out for Delivery'
+		       OR si.custom_delivery_date IS NULL
+		       OR DATE(
+		           DATE_SUB(
+		               TIMESTAMP(si.custom_delivery_date, IFNULL(si.custom_delivery_time_from, '00:00:00')),
+		               INTERVAL %(rollover_hours)s HOUR
+		           )
+		       ) <= %(business_date)s
+		  )
+		ORDER BY COALESCE(si.custom_delivery_date, si.posting_date) ASC, si.posting_time ASC
+		LIMIT %(limit)s
+		""",
+		{
+			"profile": pos_profile,
+			"limit": ITEM_LIMIT,
+			"closed": _CLOSED_INVOICE_STATES,
+			"business_date": _business_date(),
+			"rollover_hours": BUSINESS_DAY_ROLLOVER_HOURS,
+		},
+		as_dict=True,
+	)
+	out = []
+	for r in rows or []:
+		woo = cint(r.get("woo_order_id"))
+		customer = str(r.get("customer_name") or r["name"]).strip()
+		label = f"#{woo} · {customer}" if woo else customer
+		state = str(r.get("custom_sales_invoice_state") or "").strip()
+		slot_dt = _combine_date_and_time(r.get("custom_delivery_date"), r.get("custom_delivery_time_from"))
+		posting_dt = _combine_date_and_time(r.get("posting_date"), r.get("posting_time"))
+		since = slot_dt or posting_dt or r.get("custom_delivery_date") or r.get("posting_date")
+		slot_str = slot_dt.strftime("%Y-%m-%d %H:%M") if slot_dt else ""
+		detail = f"{state} · {slot_str}".strip(" ·")
+		out.append(
+			_item(
+				r["name"],
+				label,
+				detail,
+				since,
+				invoice=r["name"],
+			)
+		)
+	return out
+
+
 #: Categories an in-flight online order can appear under (one or the other, never
 #: both: ``collect_online_payments`` skips an order with an Unconfirmed receipt).
 CARRYABLE_CATEGORIES = ("payment_receipts", "online_payments")
@@ -630,6 +719,7 @@ def collect_close_blockers(
 		("drawer_expenses", collect_drawer_expenses),
 		("payment_receipts", collect_payment_receipts),
 		("online_payments", collect_online_payments),
+		("undelivered_orders", collect_undelivered_orders),
 	)
 	enabled = gates_enabled()
 	in_flight: set[str] = set()
