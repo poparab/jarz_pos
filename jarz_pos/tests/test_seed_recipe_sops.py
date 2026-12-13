@@ -264,19 +264,18 @@ BASE_BOMS = {
 			"dr baker cream": 3.0,
 		},
 	),
-	# BOM-Fudge Cake-005 (Cake A, 2026-10-29): 45 eggs -> 14.29 Kg of batter.
+	# Original Fudge Cake recipe (BOM-Fudge Cake-004) scaled 1.5x to 45 eggs -> 13.887 Kg.
 	"Fudge Cake": (
-		14.29,
+		13.887,
 		{
 			"eggs": 45,
 			"sugar": 3.75,
 			"kamina vanilla": 0.027,
 			"flour": 2.7,
 			"coco powder": 0.57,
-			"baking powder": 0.105,
-			"baking soda": 0.0135,
-			"oil": 2.025,
-			"Water (tap)": 2.85,
+			"baking powder": 0.12,
+			"oil": 2.25,
+			"Water (tap)": 2.25,
 		},
 	),
 	"Red Velvet Cake": (
@@ -368,12 +367,12 @@ class TestBaseRecipes(unittest.TestCase):
 		from jarz_pos.scripts import seed_recipe_sops as seed
 
 		versions = {r["item_code"]: r["version"] for r in seed.RECIPES if r["item_code"] in BASE_BOMS}
-		# Fudge Cake is v4 (Cake A, oil into the eggs) so earlier methods stay on file, inactive.
+		# Fudge Cake is v5 (reverted to the original 5-step recipe, scaled 1.5x to 45 eggs).
 		# The ganache had no SOP before ganache B, so it starts at v1.
 		self.assertEqual(
 			{
 				**{code: 2 for code in BASE_BOMS},
-				"Fudge Cake": 4,
+				"Fudge Cake": 5,
 				"Chocolate ganache": 1,
 				"Cocoa soak syrup": 1,
 			},
@@ -433,14 +432,13 @@ class TestBaseRecipes(unittest.TestCase):
 
 	def test_cakes_follow_the_bom_not_the_manual_batch(self):
 		fudge = render_base("Fudge Cake")
-		self.assertIn("Sift 570 g cocoa. Boil 2850 g water", fudge["steps"][0]["instruction_html"])
-		self.assertIn("beat 45 eggs + 3750 g sugar + 27 g vanilla", fudge["steps"][1]["instruction_html"])
-		# v4: the oil streams into the whipped eggs, then dry and cocoa water go in turns.
-		self.assertIn("pour 2025 g oil in a thin stream", fudge["steps"][2]["instruction_html"])
+		self.assertEqual(5, len(fudge["steps"]))
+		self.assertIn("beat 45 eggs + 3750 g sugar + 27 g vanilla", fudge["steps"][0]["instruction_html"])
 		self.assertIn(
-			"2700 g flour, 105 g baking powder, 13.5 g baking soda", fudge["steps"][3]["instruction_html"]
+			"2700 g flour, 120 g baking powder, 570 g cocoa powder", fudge["steps"][1]["instruction_html"]
 		)
-		self.assertNotIn("hot cocoa water", fudge["steps"][2]["instruction_html"])
+		self.assertIn("Mix 2250 g oil with 2250 g boiling water", fudge["steps"][2]["instruction_html"])
+		self.assertNotIn("baking soda", " ".join(s["instruction_html"] for s in fudge["steps"]))
 
 		velvet = render_base("Red Velvet Cake", batches=1.5)
 		self.assertIn("beat 45 eggs + 3750 g sugar", velvet["steps"][0]["instruction_html"])

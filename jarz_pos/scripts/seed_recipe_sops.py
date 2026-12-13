@@ -183,132 +183,45 @@ _CAKE_NOTE = (
 	'"2 trays" is not restated because it is unclear which batch it meant.'
 )
 
-# v3 = Cake A, the official Fudge Cake (owner, 2026-10-29; method approved 2026-11-05).
-# The cocoa is bloomed in the boiling water instead of going in with the dry mix,
-# baking soda joins the dry mix, and the bake is cooler and pulled on centre
-# temperature.  BOM-Fudge Cake-005 is 45 eggs -> 14.29 Kg of batter.
+# v5 = reverted to the original Fudge Cake recipe (BOM-Fudge Cake-004), scaled 1.5x
+# to 45 eggs (13.887 Kg of batter, 2% process loss, no baking soda).
 FUDGE_CAKE = {
 	"item_code": "Fudge Cake",
-	"version": 4,
+	"version": 5,
+	"approved_on": "2026-12-13",
 	"yield_percent": 98,
-	"prep_time_mins": 85,
-	"equipment": "Planetary mixer (whisk then hand), sieve, spatula, trays, oven, probe thermometer",
+	"prep_time_mins": 60,
+	"equipment": "Planetary mixer (whisk then hand), trays, oven",
 	"change_summary": (
-		"The oil now goes into the whipped eggs in a thin stream, and the cocoa "
-		"water is cooled to about 50°C and added in turns with the dry mix. "
-		"v3 stirred the oil into the hot cocoa water: it split out as an oily "
-		"layer at the bottom of the trays and the hot liquid knocked the air out "
-		"of the eggs, so the cake rose poorly."
+		"Reverted from Cake A (v3/v4) back to the original Fudge Cake recipe "
+		"(no baking soda, oil + boiling water), scaled 1.5x to 45 eggs (13.887 Kg)."
 	),
 	"notes": (
-		"Cake A, the official Fudge Cake since 2026-10-29. One BOM batch = 45 eggs = "
-		"14.29 Kg of batter. Cocoa is Cacao Barry Extra Brute (alkalised), so never "
-		"more baking soda than the BOM line. Bake loss target: 10% or less "
-		"(over 12% means overbaked). Don't keep plain cake in the fridge for days; "
-		"freeze what isn't used today.\n"
-		"v4 (2026-11-27): same ingredients, new order. If the cake still rises and "
-		"then sinks in the middle, the next thing to test is less baking powder.\n"
+		"Original Fudge Cake recipe restored 2026-12-13, scaled 1.5x to match the "
+		"manual's 45-egg batch (13.887 Kg, 2% process loss; no baking soda).\n"
 		+ BASES_V2_NOTE
 	),
 	"steps": [
-		{
-			"title": "Bloom the cocoa in the boiling water, then cool it to about 50°C",
-			"instruction": (
-				"Sift {{item:coco powder|grams}} cocoa. Boil {{item:Water (tap)|grams}} water, "
-				"whisk in the cocoa until there are no lumps, cover and leave it until it is "
-				"about 50°C: warm, not hot. Do this first so it cools while the eggs whip.\n"
-				"ينخل {{item:coco powder|grams}} كاكاو. يغلي {{item:Water (tap)|grams}} ماء "
-				"و يضاف عليه الكاكاو مع التقليب بالمضرب اليدوي حتي لا يبقي اي تكتل، "
-				"ثم يغطي و يتساب لحد ما يوصل حوالي 50 درجه: دافي مش سخن. "
-				"يتعمل الاول عشان يبرد علي ما البيض يتخفق."
-			),
-			"duration_mins": 20,
-			"scaling_mode": "Fixed",
-			"capture_type": "Temperature",
-			"capture_label": "Cocoa water temperature before it goes in (°C)",
-			"capture_min": 40,
-			"capture_max": 55,
-			"requires_confirmation": 1,
-		},
 		dict(_CAKE_WHIP),
 		{
-			"title": "Pour the oil into the whipped eggs in a thin stream",
+			"title": "Add the dry mix in three additions on speed 1",
 			"instruction": (
-				"Turn the mixer down to speed 2 and pour {{item:oil|grams}} oil in a thin "
-				"stream down the side of the bowl, over about 2 minutes. The foam should "
-				"stay thick and pale; the egg holds the oil so it can't separate later.\n"
-				"نزل العجان علي سرعه 2 و صب {{item:oil|grams}} زيت خيط رفيع علي جنب "
-				"الطاسه علي مدار حوالي دقيقتين. الخليط لازم يفضل تقيل و فاتح؛ البيض "
-				"بيمسك الزيت فمينفصلش بعد كده."
-			),
-			"duration_mins": 3,
-			"scaling_mode": "Per Batch",
-			"requires_confirmation": 1,
-		},
-		{
-			"title": "On speed 1, add the dry mix and the cocoa water in turns",
-			"instruction": (
-				"Drop to speed 1. Add the dry mix ({{item:flour|grams}} flour, "
-				"{{item:baking powder|grams}} baking powder, {{item:baking soda|grams}} "
-				"baking soda, a pinch of salt) and the warm cocoa water in turns: dry, "
-				"cocoa water, dry, cocoa water, dry. Mix each addition only until it "
-				"disappears. Weigh the soda on the small scale.\n"
-				"انزال المضرب علي سرعه 1. يضاف الخليط الجاف "
+				"Drop to speed 1 and add the dry mix — {{item:flour|grams}} flour, "
+				"{{item:baking powder|grams}} baking powder, {{item:coco powder|grams}} "
+				"cocoa powder, a pinch of salt — in three additions, each until it "
+				"disappears.\n"
+				"انزال المضرب علي سرعه 1 ثم يضاف اليه الخليط الجاف "
 				"( {{item:flour|grams}} دقيق – {{item:baking powder|grams}} بيكنج بودر – "
-				"{{item:baking soda|grams}} بيكنج صودا – رشه ملح ) و ماء الكاكاو الدافي "
-				"بالتبادل: جاف، كاكاو، جاف، كاكاو، جاف. كل اضافه تتقلب لحد ما تختفي بس. "
-				"الصودا توزن علي الميزان الصغير."
+				"{{item:coco powder|grams}} كاكاو – رشه ملح ) علي ثلاث مرات حتي يختفي "
+				"الخليط."
 			),
 			"duration_mins": 5,
 			"scaling_mode": "Per Batch",
 			"requires_confirmation": 1,
 		},
-		{
-			"title": "Scrape the bottom, fill the trays straight away 3–4 cm deep",
-			"instruction": (
-				"Stop the mixer. Scrape the bottom of the bowl with a spatula, where any "
-				"oil hides, and fold it through. Fill the trays straight away, 3–4 cm deep, "
-				"and give the bowl a stir between trays. Each tray goes in the oven as soon "
-				"as it is filled; don't let the batter wait.\n"
-				"يفصل العجان. تتكشط قاعدة الطاسه بالسباتولا، لان الزيت بيستخبي تحت، و "
-				"يتقلب في الخليط. يتوزع علي الصاجات علي طول بارتفاع 3 الي 4 سم، و يتقلب "
-				"الخليط في الطاسه بين كل صاج و التاني. كل صاج يدخل الفرن اول ما يتملي؛ "
-				"الخليط ميستناش."
-			),
-			"duration_mins": 5,
-			"scaling_mode": "Per Batch",
-			"requires_confirmation": 1,
-		},
-		{
-			"title": "Bake at 165–170°C, pull at 95°C in the centre",
-			"instruction": (
-				"Bake at 165–170°C. Pull the tray when the centre reads about 95°C, or a "
-				"skewer comes out with moist crumbs.\n"
-				"يسوي الخليط علي درجه حراره 165 الي 170. يخرج الصاج لما حراره النص "
-				"توصل حوالي 95 درجه، او لما السيخ يطلع عليه فتافيت رطبه."
-			),
-			"duration_mins": 45,
-			"scaling_mode": "Fixed",
-			"capture_type": "Temperature",
-			"capture_label": "Centre temperature at pull (°C)",
-			"capture_min": 92,
-			"capture_max": 98,
-			"requires_confirmation": 1,
-		},
-		{
-			"title": "Cover while warm, cool, freeze what isn't used today",
-			"instruction": (
-				"Cover the trays with film or foil while warm and cool covered to room "
-				"temperature. Freeze any cake not used today; don't keep it in the fridge "
-				"for days.\n"
-				"يغطي الصاج بالاستريتش او الفويل و هو دافي و يبرد و هو مغطي لحد درجه "
-				"حراره الغرفه. اي كيك مش هيستخدم النهارده يدخل الفريزر، و ميتسابش في "
-				"التلاجه ايام."
-			),
-			"duration_mins": 5,
-			"scaling_mode": "Fixed",
-			"requires_confirmation": 1,
-		},
+		dict(_CAKE_OIL_WATER),
+		dict(_CAKE_DIVIDE),
+		dict(_BAKE_180_45),
 	],
 }
 
