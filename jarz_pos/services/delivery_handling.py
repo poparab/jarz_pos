@@ -4859,9 +4859,21 @@ def settle_courier_collected_payment(invoice_name: str, pos_profile: str, party_
 		},
 		fields=["name", "amount", "shipping_amount"],
 		order_by="creation desc",
-		limit=1,
 	)
 	if pending_ct:
+		# Net EVERY open row for this invoice and courier, not just the newest. A partial
+		# return leaves two open rows - the dispatch row (+2300) and a compensating
+		# reversal row (-92). Reading only the newest saw -92, concluded "courier collected
+		# nothing" and refused, which blocked settling Orbit's order at shift close
+		# (2026-12-15). Summing is also exactly the set of rows marked Settled below, and
+		# matches the batch settlement, which nets sum(amount) - sum(shipping_amount).
+		pending_ct = [
+			{
+				"name": pending_ct[0].get("name"),
+				"amount": sum(float(r.get("amount") or 0) for r in pending_ct),
+				"shipping_amount": sum(float(r.get("shipping_amount") or 0) for r in pending_ct),
+			}
+		]
 		# Take the accrued freight verbatim, INCLUDING zero. The payable this settlement clears
 		# was created by the Out-for-Delivery accrual JE (DR Freight / CR Creditors) for exactly
 		# this amount; substituting a territory-derived figure where nothing was accrued debits

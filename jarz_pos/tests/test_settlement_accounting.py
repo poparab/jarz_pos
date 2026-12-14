@@ -1679,6 +1679,61 @@ class TestZeroCollectionSettlementGuards(unittest.TestCase):
 		self.assertAlmostEqual(float(co["credit_in_account_currency"]), 480.0, places=2)
 		self.assertAlmostEqual(je_capture.total_debit, je_capture.total_credit, places=2)
 
+	def test_collected_payment_nets_partial_return_reversal_row(self):
+		"""A partial return leaves a -92 reversal row NEWER than the +2300 dispatch row.
+
+		Reading only the newest row saw -92 and refused ("courier collected nothing"),
+		blocking Orbit's settlement at shift close on 2026-12-15. Every open row nets.
+		"""
+		je_capture = _JournalEntryCapture()
+
+		with patch("jarz_pos.services.delivery_handling.frappe") as mf:
+			mf.utils.nowdate.return_value = "2026-12-15"
+			mf.flags = MagicMock()
+			mf.flags.in_test = True
+			mf.throw.side_effect = Exception
+			mf.new_doc.return_value = je_capture
+
+			inv = _mock_invoice(grand_total=2300.0, outstanding=0.0)
+			inv.custom_shipping_expense = 160.0
+			mf.get_doc.return_value = inv
+			mf.get_all.side_effect = [
+				[  # open rows, newest first: the reversal, then dispatch
+					{"name": "CT-REV", "amount": -92.0, "shipping_amount": 0.0},
+					{"name": "CT-DISPATCH", "amount": 2300.0, "shipping_amount": 160.0},
+				],
+				["CT-REV", "CT-DISPATCH"],  # both close together
+			]
+
+			with (
+				patch("jarz_pos.services.delivery_handling._get_delivery_expense_amount", return_value=160.0),
+				patch("jarz_pos.services.delivery_handling.get_pos_cash_account", return_value=CASH_ACC),
+				patch("jarz_pos.services.delivery_handling.get_creditors_account", return_value=CREDITORS_ACC),
+				patch(
+					"jarz_pos.services.delivery_handling._get_courier_outstanding_account",
+					return_value=COURIER_OUTSTANDING_ACC,
+				),
+				patch("jarz_pos.services.delivery_handling.validate_account_exists"),
+				patch("jarz_pos.services.delivery_handling._find_existing_je_by_tag", return_value=None),
+				patch("jarz_pos.services.delivery_handling._publish_branch_event"),
+			):
+				from jarz_pos.services.delivery_handling import settle_courier_collected_payment
+
+				result = settle_courier_collected_payment(
+					invoice_name=inv.name,
+					pos_profile="POS-001",
+					party_type="Supplier",
+					party="Courier-A",
+				)
+
+		self.assertAlmostEqual(result["order_amount"], 2208.0, places=2)
+		self.assertAlmostEqual(result["shipping_amount"], 160.0, places=2)
+		cash = next(a for a in je_capture.accounts if a["account"] == CASH_ACC)
+		co = next(a for a in je_capture.accounts if a["account"] == COURIER_OUTSTANDING_ACC)
+		self.assertAlmostEqual(float(cash["debit_in_account_currency"]), 2048.0, places=2)
+		self.assertAlmostEqual(float(co["credit_in_account_currency"]), 2208.0, places=2)
+		self.assertAlmostEqual(je_capture.total_debit, je_capture.total_credit, places=2)
+
 
 class TestCourierBalancesBranchScope(unittest.TestCase):
 	"""A branch sees — and settles — only its own courier money.
