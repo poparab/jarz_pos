@@ -284,8 +284,47 @@ def _aggregates(task_names: list[str]) -> dict[str, dict[str, int]]:
 	return out
 
 
-def _card(row: Any, agg: dict[str, int], names: dict[str, str], today_date) -> dict[str, Any]:
-	"""The contract's ``CardSummary``."""
+def _tag_ref(name: Any, color: Any = None) -> dict[str, Any]:
+	return {"name": name, "tag_name": name, "color": color or tb.DEFAULT_TAG_COLOR}
+
+
+def _tag_catalog(include_disabled: bool = True) -> dict[str, dict[str, Any]]:
+	"""Every tag: ``{name: {color, disabled}}``."""
+	filters = None if include_disabled else {"disabled": 0}
+	rows = frappe.get_all(
+		tb.TAG_DOCTYPE,
+		filters=filters,
+		fields=["name", "color", "disabled"],
+		order_by="name asc",
+		limit_page_length=0,
+	)
+	return {r.name: {"color": r.color or tb.DEFAULT_TAG_COLOR, "disabled": cint(r.disabled)} for r in rows}
+
+
+def _card_extras(task_names: list[str]) -> dict[str, dict[str, Any]]:
+	"""Tags and parent-task title for a batch of cards (two queries)."""
+	out: dict[str, dict[str, Any]] = {n: {"tags": []} for n in task_names}
+	if not task_names:
+		return out
+	for parent, tag, color in frappe.db.sql(
+		"""
+        SELECT l.parent, l.tag, g.color FROM `tabJarz Task Tag Link` l
+        JOIN `tabJarz Task Tag` g ON g.name = l.tag
+        WHERE l.parenttype = 'Jarz Task' AND l.parentfield = 'tags' AND l.parent IN %(names)s
+        ORDER BY l.parent, l.idx
+        """,
+		{"names": tuple(task_names)},
+	):
+		if parent in out:
+			out[parent]["tags"].append(_tag_ref(tag, color))
+	return out
+
+
+def _card(
+	row: Any, agg: dict[str, int], names: dict[str, str], today_date, extra: dict[str, Any] | None = None
+) -> dict[str, Any]:
+	"""The contract's ``CardSummary`` (+ ``tags`` / ``parent_task`` from v2)."""
+	extra = extra or {}
 	assigned_to = row.get("assigned_to")
 	created_by = row.get("created_by")
 	return {
@@ -308,6 +347,9 @@ def _card(row: Any, agg: dict[str, int], names: dict[str, str], today_date) -> d
 		"modified": _s(row.get("modified")),
 		"submitted_on": _s(row.get("submitted_on")),
 		"completed_on": _s(row.get("completed_on")),
+		"tags": list(extra.get("tags") or []),
+		"parent_task": row.get("parent_task") or None,
+		"parent_task_title": row.get("parent_task_title") or extra.get("parent_task_title") or None,
 	}
 
 
@@ -419,9 +461,23 @@ def _task_payload(doc: Any, viewer: tb.Viewer) -> dict[str, Any]:
 		"attachments_count": len(card_attachments),
 		"entries_count": sum(1 for e in entries if e.kind in tb.USER_ENTRY_KINDS),
 	}
-	task = _card(doc, agg, names, today_date)
+	extra = _card_extras([name])[name]
+	parent_task = doc.get("parent_task") or None
+	parent_title = frappe.db.get_value(tb.TASK_DOCTYPE, parent_task, "title") if parent_task else None
+	extra["parent_task_title"] = parent_title
+	task = _card(doc, agg, names, today_date, extra)
 	task.update(
 		{
+			"child_tasks": [
+				{"name": c.name, "title": c.title, "status": c.status or tb.STATUS_TODO}
+				for c in frappe.get_all(
+					tb.TASK_DOCTYPE,
+					filters={"parent_task": name},
+					fields=["name", "title", "status"],
+					order_by="creation asc, name asc",
+					limit_page_length=0,
+				)
+			],
 			"description": doc.get("description") or "",
 			"started_on": _s(doc.get("started_on")),
 			"completed_by": doc.get("completed_by") or None,
@@ -431,9 +487,13 @@ def _task_payload(doc: Any, viewer: tb.Viewer) -> dict[str, Any]:
 		}
 	)
 
+	all_steps = sorted(doc.get("steps") or [], key=lambda r: cint(r.idx))
+	names.update(_names([st.done_by for st in all_steps if st.done_by and st.done_by not in names]))
+
 	subtask_rows = []
 	for row in subtasks:
 		due = row.due_date
+		row_steps = [st for st in all_steps if st.subtask_id == row.name]
 		subtask_rows.append(
 			{
 				"id": row.name,
@@ -449,6 +509,20 @@ def _task_payload(doc: Any, viewer: tb.Viewer) -> dict[str, Any]:
 				"is_overdue": bool(due) and not cint(row.is_done) and getdate(due) < today_date,
 				"can_edit": tb.can_edit_subtask(doc, row, viewer),
 				"can_toggle": tb.can_toggle_subtask(doc, row, viewer),
+				"steps": [
+					{
+						"id": st.name,
+						"title": st.title,
+						"is_done": bool(cint(st.is_done)),
+						"done_by": st.done_by or None,
+						"done_by_name": names.get(st.done_by) if st.done_by else None,
+						"done_on": _s(st.done_on),
+					}
+					for st in row_steps
+				],
+				"steps_total": len(row_steps),
+				"steps_done": sum(1 for st in row_steps if cint(st.is_done)),
+				"can_promote": tb.can_promote_subtask(doc, row, viewer),
 			}
 		)
 
@@ -504,6 +578,8 @@ def get_board_context() -> dict[str, Any]:
 		"branches": [],
 		"statuses": list(tb.STATUSES),
 		"priorities": list(tb.PRIORITIES),
+		"tags": [],
+		"can_manage_tags": False,
 	}
 	try:
 		base["me"] = _user_ref(user, _names([user]), viewer.managers)
@@ -536,9 +612,19 @@ def get_board_context() -> dict[str, Any]:
 			# Staff-app people (Active Employee, no board role) a card may be handed to.
 			"staff_users": _staff_user_refs(viewer),
 			"branches": branches,
+			"tags": _enabled_tag_refs(),
+			"can_manage_tags": tb.can_manage_tags(viewer),
 		}
 	)
 	return base
+
+
+def _enabled_tag_refs() -> list[dict[str, Any]]:
+	try:
+		catalog = _tag_catalog(include_disabled=False)
+	except Exception:
+		return []
+	return [_tag_ref(n, catalog[n]["color"]) for n in sorted(catalog, key=lambda x: x.casefold())]
 
 
 def _staff_user_refs(viewer: tb.Viewer) -> list[dict[str, Any]]:
@@ -564,6 +650,7 @@ def get_board(
 	include_archived: Any = 0,
 	search: str | None = None,
 	done_days: Any = 30,
+	tag: str | None = None,
 ) -> dict[str, Any]:
 	"""The board: every visible card, grouped by status column."""
 	viewer = _viewer()
@@ -613,6 +700,14 @@ def get_board(
 	if priority:
 		where.append("t.priority = %(priority)s")
 		params["priority"] = _parse_priority(priority)
+	tag_name = str(tag or "").strip()
+	tag_row = None
+	if tag_name:
+		# A tag that was renamed or deleted since a client stored its filter
+		# yields an empty board, not an error.
+		tag_row = _tag_catalog().get(tag_name) or {"color": tb.DEFAULT_TAG_COLOR}
+		where.append(_TAG_FILTER_SQL)
+		params["tag"] = tag_name
 	if _truthy(overdue_only):
 		where.append("t.due_date IS NOT NULL AND t.due_date < %(today)s AND t.status != %(done)s")
 	text = str(search or "").strip()
@@ -628,8 +723,10 @@ def get_board(
 	rows = frappe.db.sql(
 		f"""
         SELECT t.name, t.title, t.status, t.priority, t.assigned_to, t.created_by,
-               t.due_date, t.branch, t.archived, t.modified, t.submitted_on, t.completed_on
+               t.due_date, t.branch, t.archived, t.modified, t.submitted_on, t.completed_on,
+               t.parent_task, p.title AS parent_task_title
         FROM `tabJarz Task` t
+        LEFT JOIN `tabJarz Task` p ON p.name = t.parent_task
         WHERE {" AND ".join(where) if where else "1=1"}
         ORDER BY t.modified DESC
         LIMIT {int(tb.BOARD_ROW_CAP)}
@@ -641,16 +738,58 @@ def get_board(
 	today_date = getdate(today_str)
 	task_names = [r.name for r in rows]
 	aggregates = _aggregates(task_names)
+	extras = _card_extras(task_names)
 	names = _names([r.assigned_to for r in rows] + [r.created_by for r in rows])
 	columns: dict[str, list[dict[str, Any]]] = {status: [] for status in tb.STATUSES}
 	for row in rows:
 		status = row.status if row.status in columns else tb.STATUS_TODO
-		columns[status].append(_card(row, aggregates.get(row.name, {}), names, today_date))
+		columns[status].append(
+			_card(row, aggregates.get(row.name, {}), names, today_date, extras.get(row.name))
+		)
 	for status in columns:
 		columns[status] = tb.sort_cards(columns[status])
-	return {
+	result: dict[str, Any] = {
 		"columns": columns,
 		"counts": {status: len(cards) for status, cards in columns.items()},
+	}
+	if tag_row is not None:
+		result["tag_progress"] = _tag_progress(viewer, tag_name, tag_row["color"], today_str)
+	return result
+
+
+_TAG_FILTER_SQL = (
+	"EXISTS (SELECT 1 FROM `tabJarz Task Tag Link` tl"
+	" WHERE tl.parent = t.name AND tl.parenttype = 'Jarz Task'"
+	" AND tl.parentfield = 'tags' AND tl.tag = %(tag)s)"
+)
+
+
+def _tag_progress(viewer: tb.Viewer, tag_name: str, color: str, today_str: str) -> dict[str, Any]:
+	"""Total / done / overdue over the visible, non-archived cards carrying *tag_name*.
+
+	Ignores the board's ``done_days`` window and every other filter: finished
+	work is exactly what a progress strip has to count.
+	"""
+	where = ["t.archived = 0", _TAG_FILTER_SQL]
+	visibility = tb.visibility_sql(viewer, "t")
+	if visibility:
+		where.append(visibility)
+	# nosemgrep: frappe-sql-format-injection -- where holds constant fragments plus visibility_sql (db.escape'd users)
+	rows = frappe.db.sql(
+		f"""
+        SELECT t.status, t.due_date FROM `tabJarz Task` t
+        WHERE {" AND ".join(where)}
+        LIMIT {int(tb.BOARD_ROW_CAP)}
+        """,
+		{"tag": tag_name},
+		as_dict=True,
+	)
+	today_date = getdate(today_str)
+	return {
+		"tag": _tag_ref(tag_name, color),
+		"total": len(rows),
+		"done": sum(1 for r in rows if r.status == tb.STATUS_DONE),
+		"overdue": sum(1 for r in rows if tb.is_overdue(r, today_date)),
 	}
 
 
@@ -812,6 +951,55 @@ def download_attachment(file: str) -> None:
 # ── Task mutations ───────────────────────────────────────────────────────────
 
 
+def _require_deadline_fit(task_due: Any, subtasks: Iterable[Any], open_only: bool = False) -> None:
+	"""The subtask-deadline rule: no subtask is due after its task."""
+	violation = tb.subtask_deadline_violation(task_due, subtasks, open_only=open_only)
+	if violation:
+		title, due, limit = violation
+		_throw_invalid(
+			_('Subtask "{title}" is due {date}, after the task deadline {task_date}.').format(
+				title=title, date=due.isoformat(), task_date=limit.isoformat()
+			)
+		)
+
+
+def _parse_tag_names(value: Any) -> list[str]:
+	return [str(v) for v in _parse_list(value, _("Tags")) if v not in (None, "")]
+
+
+def _resolve_tags(requested: Any, current: Iterable[Any] = ()) -> list[str]:
+	known = {name: bool(info["disabled"]) for name, info in _tag_catalog().items()}
+	names, error = tb.resolve_tags(_parse_tag_names(requested), known, current)
+	if error:
+		_throw_invalid(_translate_tag_error(error))
+	return names
+
+
+def _translate_tag_error(error: str) -> str:
+	if error.startswith("Unknown tag: "):
+		return _("Unknown tag: {0}").format(error[len("Unknown tag: ") :])
+	if error.startswith("Tag ") and error.endswith(" is disabled"):
+		return _("Tag {0} is disabled").format(error[4 : -len(" is disabled")])
+	return _("A task can have at most {0} tags").format(tb.MAX_TAGS_PER_TASK)
+
+
+def _require_step_room(doc: Any, subtask_id: str, adding: int = 1) -> None:
+	if tb.step_limit_error(doc, subtask_id, adding):
+		_throw_invalid(_("A subtask can have at most {0} checklist items").format(tb.MAX_STEPS_PER_SUBTASK))
+
+
+def _parse_step_titles(value: Any) -> list[str]:
+	out = []
+	for item in _parse_list(value, _("Steps")):
+		title = _clean_title(item.get("title") if isinstance(item, dict) else item)
+		if not title:
+			_throw_invalid(_("Every checklist item needs a title"))
+		out.append(title)
+	if len(out) > tb.MAX_STEPS_PER_SUBTASK:
+		_throw_invalid(_("A subtask can have at most {0} checklist items").format(tb.MAX_STEPS_PER_SUBTASK))
+	return out
+
+
 @frappe.whitelist(methods=["POST"])
 def create_task(
 	title: str,
@@ -821,6 +1009,7 @@ def create_task(
 	due_date: str | None = None,
 	branch: str | None = None,
 	subtasks: Any = None,
+	tags: Any = None,
 ) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
@@ -836,7 +1025,10 @@ def create_task(
 	clean_branch = _parse_branch(branch)
 	_require_branch_allowed(viewer, clean_branch)
 
+	tag_names = _resolve_tags(tags)
+
 	rows = []
+	step_titles: list[list[str]] = []
 	for spec in _parse_list(subtasks, _("Subtasks")):
 		if not isinstance(spec, dict):
 			_throw_invalid(_("Every subtask must be an object with a title"))
@@ -855,6 +1047,8 @@ def create_task(
 				"created_by": viewer.user,
 			}
 		)
+		step_titles.append(_parse_step_titles(spec.get("steps")))
+	_require_deadline_fit(due, rows)
 
 	doc = frappe.get_doc(
 		{
@@ -868,9 +1062,24 @@ def create_task(
 			"due_date": due,
 			"branch": clean_branch,
 			"subtasks": rows,
+			"tags": [{"tag": t} for t in tag_names],
 		}
 	)
 	doc.insert(ignore_permissions=True)
+	if any(step_titles):
+		# A step points at its subtask row's name, which exists only after the insert.
+		for sub_row, titles in zip(doc.get("subtasks") or [], step_titles, strict=False):
+			for step_title in titles:
+				doc.append(
+					"steps",
+					{
+						"subtask_id": sub_row.name,
+						"title": step_title,
+						"is_done": 0,
+						"created_by": viewer.user,
+					},
+				)
+		doc.save(ignore_permissions=True)
 
 	names = _names([assignee])
 	content = f"Created and assigned to {names.get(assignee, assignee)}"
@@ -906,6 +1115,7 @@ def update_task(
 	assigned_to: str | None = None,
 	clear_due_date: Any = 0,
 	clear_branch: Any = 0,
+	tags: Any = None,
 ) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
@@ -939,6 +1149,14 @@ def update_task(
 	elif due_date not in (None, ""):
 		new_due = _parse_date(due_date, _("Due date"))
 	if new_due != old_due:
+		# Moving the deadline earlier must not strand an unfinished subtask after it.
+		_require_deadline_fit(new_due, doc.get("subtasks") or [], open_only=True)
+		# Finished subtasks past the new deadline are capped to it, so reopening one
+		# later can never leave an open subtask after the task deadline.
+		for done_row in doc.get("subtasks") or []:
+			capped = tb.capped_due(new_due, done_row)
+			if capped is not None:
+				done_row.due_date = capped
 		history.append((tb.EV_DUE_DATE, f"Due date changed from {old_due or 'none'} to {new_due or 'none'}"))
 		doc.due_date = new_due
 		# A new deadline is a new promise: re-arm both reminders.
@@ -957,6 +1175,14 @@ def update_task(
 			(tb.EV_BRANCH, f"Branch changed from {old_branch or 'none'} to {new_branch or 'none'}")
 		)
 		doc.branch = new_branch
+
+	if tags is not None:
+		current_tags = [r.tag for r in doc.get("tags") or []]
+		new_tags = _resolve_tags(tags, current_tags)
+		if new_tags != current_tags:
+			doc.set("tags", [])
+			for tag_name in new_tags:
+				doc.append("tags", {"tag": tag_name})
 
 	previous_assignee = None
 	if assigned_to not in (None, "") and str(assigned_to).strip() != doc.assigned_to:
@@ -1065,6 +1291,7 @@ def add_subtask(
 	if assignee:
 		_require_assignable(assignee)
 	due = _parse_date(due_date, _("Subtask due date"))
+	_require_deadline_fit(doc.due_date, [{"title": sub_title, "due_date": due}])
 
 	doc.append(
 		"subtasks",
@@ -1137,6 +1364,7 @@ def update_subtask(
 	elif due_date not in (None, ""):
 		new_due = _parse_date(due_date, _("Subtask due date"))
 	if new_due != old_due:
+		_require_deadline_fit(doc.due_date, [{"title": row.title, "due_date": new_due}])
 		row.due_date = new_due
 		row.reminder_sent_on = None
 
@@ -1160,6 +1388,8 @@ def delete_subtask(name: str, subtask_id: str) -> dict[str, Any]:
 	if not tb.can_edit_subtask(doc, row, viewer):
 		_refuse(doc, _("You cannot remove this subtask."))
 	removed_title = row.title
+	for step in tb.steps_of(doc, row.name):
+		doc.remove(step)
 	doc.remove(row)
 	doc.save(ignore_permissions=True)
 	_history(doc.name, tb.EV_SUBTASK_REMOVED, f'Removed subtask "{removed_title}"', viewer.user)
@@ -1197,6 +1427,231 @@ def set_subtask_done(name: str, subtask_id: str, done: Any) -> dict[str, Any]:
 			{"subtask_title": row.title, "subtask_created_by": row.created_by},
 		)
 	return _task_payload(doc, viewer)
+
+
+# ── Steps (checklist under a subtask) ────────────────────────────────────────
+
+
+def _find_step(doc: Any, step_id: Any):
+	wanted = str(step_id or "").strip()
+	for row in doc.get("steps") or []:
+		if row.name == wanted:
+			return row
+	frappe.throw(_("Checklist item not found"), frappe.DoesNotExistError)
+
+
+def _subtask_of_step(doc: Any, step: Any):
+	for row in doc.get("subtasks") or []:
+		if row.name == step.subtask_id:
+			return row
+	frappe.throw(_("Subtask not found"), frappe.DoesNotExistError)
+
+
+@frappe.whitelist(methods=["POST"])
+def add_step(name: str, subtask_id: str, title: str) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	doc = _load_task(name, viewer, lock=True)
+	row = _find_subtask(doc, subtask_id)
+	if not tb.can_edit_step(doc, row, viewer):
+		_refuse(doc, _("You cannot edit this subtask."))
+	step_title = _clean_title(title)
+	if not step_title:
+		_throw_invalid(_("Checklist item title is required"))
+	_require_step_room(doc, row.name)
+	doc.append(
+		"steps",
+		{"subtask_id": row.name, "title": step_title, "is_done": 0, "created_by": viewer.user},
+	)
+	doc.save(ignore_permissions=True)
+	return _task_payload(doc, viewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def update_step(name: str, step_id: str, title: str) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	doc = _load_task(name, viewer, lock=True)
+	step = _find_step(doc, step_id)
+	row = _subtask_of_step(doc, step)
+	if not tb.can_edit_step(doc, row, viewer):
+		_refuse(doc, _("You cannot edit this subtask."))
+	step_title = _clean_title(title)
+	if not step_title:
+		_throw_invalid(_("Checklist item title is required"))
+	step.title = step_title
+	doc.save(ignore_permissions=True)
+	return _task_payload(doc, viewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def delete_step(name: str, step_id: str) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	doc = _load_task(name, viewer, lock=True)
+	step = _find_step(doc, step_id)
+	row = _subtask_of_step(doc, step)
+	if not tb.can_edit_step(doc, row, viewer):
+		_refuse(doc, _("You cannot edit this subtask."))
+	doc.remove(step)
+	doc.save(ignore_permissions=True)
+	return _task_payload(doc, viewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def set_step_done(name: str, step_id: str, done: Any) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	doc = _load_task(name, viewer, lock=True)
+	step = _find_step(doc, step_id)
+	row = _subtask_of_step(doc, step)
+	if not tb.can_toggle_step(doc, row, viewer):
+		_refuse(doc, _("You cannot tick this subtask."))
+	want = _truthy(done)
+	if bool(cint(step.is_done)) == want:
+		return _task_payload(doc, viewer)
+	step.is_done = 1 if want else 0
+	step.done_by = viewer.user if want else None
+	step.done_on = now_datetime() if want else None
+	doc.save(ignore_permissions=True)
+	return _task_payload(doc, viewer)
+
+
+# ── Promote a subtask to its own task ────────────────────────────────────────
+
+
+@frappe.whitelist(methods=["POST"])
+def promote_subtask(name: str, subtask_id: str) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	doc = _load_task(name, viewer, lock=True)
+	row = _find_subtask(doc, subtask_id)
+	if cint(row.is_done):
+		_throw_invalid(_("A finished subtask cannot be turned into a task."))
+	if not tb.can_promote_subtask(doc, row, viewer):
+		_refuse(doc, _("You cannot turn this subtask into a task."))
+
+	steps = tb.steps_of(doc, row.name)
+	plan = tb.plan_promotion(doc, row, steps, viewer.user)
+	if not plan["assigned_to"] or not tb.is_assignable(plan["assigned_to"]):
+		# The subtask's person may have left the board since; the parent's assignee still stands.
+		plan["assigned_to"] = doc.assigned_to
+	tag_names = plan.pop("tags")
+	plan["tags"] = [{"tag": t} for t in tag_names]
+	new_doc = frappe.get_doc({"doctype": tb.TASK_DOCTYPE, **plan})
+	new_doc.insert(ignore_permissions=True)
+
+	sub_title = row.title
+	for step in steps:
+		doc.remove(step)
+	doc.remove(row)
+	doc.save(ignore_permissions=True)
+
+	_history(
+		doc.name,
+		tb.EV_SUBTASK_PROMOTED,
+		f'Moved subtask "{sub_title}" to its own task {new_doc.name}',
+		viewer.user,
+	)
+	assignee_name = _names([new_doc.assigned_to]).get(new_doc.assigned_to, new_doc.assigned_to)
+	_history(
+		new_doc.name,
+		tb.EV_CREATED,
+		f'Created from subtask "{sub_title}" of {doc.name} and assigned to {assignee_name}',
+		viewer.user,
+	)
+	_notify(new_doc, tb.N_ASSIGNED, viewer.user, {"due_date": _s(new_doc.due_date)})
+	payload = _task_payload(new_doc, viewer)
+	payload["promoted_from"] = doc.name
+	return payload
+
+
+# ── Tags ─────────────────────────────────────────────────────────────────────
+
+
+@frappe.whitelist()
+def get_tags(include_disabled: Any = 0) -> dict[str, Any]:
+	viewer = _viewer()
+	_require_board(viewer)
+	catalog = _tag_catalog(include_disabled=_truthy(include_disabled))
+	counts: dict[str, int] = {}
+	where = ["l.parenttype = 'Jarz Task'", "l.parentfield = 'tags'", "t.archived = 0"]
+	visibility = tb.visibility_sql(viewer, "t")
+	if visibility:
+		where.append(visibility)
+	# nosemgrep: frappe-sql-format-injection -- constant fragments plus visibility_sql (db.escape'd users)
+	for tag, count in frappe.db.sql(
+		f"""
+        SELECT l.tag, COUNT(*) FROM `tabJarz Task Tag Link` l
+        JOIN `tabJarz Task` t ON t.name = l.parent
+        WHERE {" AND ".join(where)}
+        GROUP BY l.tag
+        """
+	):
+		counts[tag] = cint(count)
+	return {
+		"tags": [
+			{
+				**_tag_ref(n, catalog[n]["color"]),
+				"disabled": bool(catalog[n]["disabled"]),
+				"task_count": counts.get(n, 0),
+			}
+			for n in sorted(catalog, key=lambda x: x.casefold())
+		]
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+def save_tag(
+	tag_name: str, color: str | None = None, disabled: Any = None, name: str | None = None
+) -> dict[str, Any]:
+	"""Create a tag, or (with ``name``) rename / recolour / disable an existing one.
+
+	``disabled`` left out means "unchanged" on an edit and "enabled" on a new tag.
+	"""
+	viewer = _viewer()
+	_require_board(viewer)
+	if not tb.can_manage_tags(viewer):
+		_throw_denied(_("Only managers can manage tags."))
+
+	clean_name = tb.clean_tag_name(tag_name)
+	if not clean_name:
+		_throw_invalid(_("Tag name is required"))
+	wanted_color = None
+	if color not in (None, ""):
+		wanted_color = tb.clean_tag_color(color, default=None)
+		if wanted_color is None:
+			_throw_invalid(_("Colour must look like #RRGGBB"))
+
+	existing = _tag_catalog()
+	editing = str(name or "").strip()
+	if editing and editing not in existing:
+		frappe.throw(_("Tag {0} not found").format(editing), frappe.DoesNotExistError)
+	if tb.tag_name_taken(clean_name, existing, ignore=editing or None):
+		_throw_invalid(_("A tag named {0} already exists").format(clean_name))
+
+	if editing:
+		if clean_name != editing:
+			from frappe.model.rename_doc import rename_doc
+
+			rename_doc(tb.TAG_DOCTYPE, editing, clean_name, merge=False, ignore_permissions=True)
+		doc = frappe.get_doc(tb.TAG_DOCTYPE, clean_name)
+		if wanted_color is not None:
+			doc.color = wanted_color
+		if disabled is not None:
+			doc.disabled = 1 if _truthy(disabled) else 0
+		doc.save(ignore_permissions=True)
+	else:
+		doc = frappe.get_doc(
+			{
+				"doctype": tb.TAG_DOCTYPE,
+				"tag_name": clean_name,
+				"color": wanted_color or tb.DEFAULT_TAG_COLOR,
+				"disabled": 1 if _truthy(disabled) else 0,
+			}
+		)
+		doc.insert(ignore_permissions=True)
+	return {"tag": _tag_ref(doc.name, doc.color)}
 
 
 # ── Entries ──────────────────────────────────────────────────────────────────

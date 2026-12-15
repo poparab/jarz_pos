@@ -922,5 +922,246 @@ class TestOverviewQuery(unittest.TestCase):
 		self.assertEqual(out["people"], [])
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# v2: tags, steps, subtask deadline rule, promote subtask (task-tags-steps)
+# ─────────────────────────────────────────────────────────────────────────────
+
+D = datetime.date
+
+
+class TestTagRules(unittest.TestCase):
+	KNOWN = {"Purchasing": False, "Hot chocolate launch": False, "Old": True}
+
+	def test_only_managers_and_full_access_manage_tags(self):
+		for user in (ADMIN, MGR1, MGR2, OWNER):
+			self.assertTrue(tb.can_manage_tags(V(user)), user)
+		for user in (LM1, LM2, CASHIER, "Guest"):
+			self.assertFalse(tb.can_manage_tags(V(user)), user)
+
+	def test_setting_tags_follows_the_edit_right(self):
+		t = task(created_by=MGR1)
+		self.assertTrue(tb.can_set_tags(t, V(MGR1)))
+		self.assertTrue(tb.can_set_tags(t, V(OWNER)))
+		self.assertFalse(tb.can_set_tags(t, V(LM1)))  # the assignee cannot retag
+		self.assertFalse(tb.can_set_tags(task(status=tb.STATUS_DONE), V(MGR1)))
+		self.assertFalse(tb.can_set_tags(task(archived=1), V(MGR1)))
+
+	def test_names_match_case_insensitively_and_dedupe(self):
+		names, error = tb.resolve_tags(["purchasing", " PURCHASING ", "Hot  chocolate launch"], self.KNOWN)
+		self.assertIsNone(error)
+		self.assertEqual(names, ["Purchasing", "Hot chocolate launch"])
+
+	def test_unknown_tag_is_refused(self):
+		names, error = tb.resolve_tags(["Nope"], self.KNOWN)
+		self.assertEqual(names, [])
+		self.assertEqual(error, "Unknown tag: Nope")
+
+	def test_disabled_tag_cannot_be_added_but_may_stay(self):
+		_, error = tb.resolve_tags(["Old"], self.KNOWN)
+		self.assertEqual(error, "Tag Old is disabled")
+		names, error = tb.resolve_tags(["old", "Purchasing"], self.KNOWN, current=["Old"])
+		self.assertIsNone(error)
+		self.assertEqual(names, ["Old", "Purchasing"])
+
+	def test_at_most_five_tags(self):
+		known = {f"T{i}": False for i in range(7)}
+		names, error = tb.resolve_tags([f"T{i}" for i in range(5)], known)
+		self.assertIsNone(error)
+		self.assertEqual(len(names), 5)
+		_, error = tb.resolve_tags([f"T{i}" for i in range(6)], known)
+		self.assertEqual(error, "A task can have at most 5 tags")
+		# duplicates do not count twice
+		names, error = tb.resolve_tags([f"T{i % 5}" for i in range(9)], known)
+		self.assertIsNone(error)
+		self.assertEqual(len(names), 5)
+
+	def test_empty_request_clears(self):
+		self.assertEqual(tb.resolve_tags([], self.KNOWN), ([], None))
+		self.assertEqual(tb.resolve_tags(["", "  "], self.KNOWN), ([], None))
+
+	def test_duplicate_names_refused_case_insensitively(self):
+		existing = ["Purchasing", "Launch"]
+		self.assertTrue(tb.tag_name_taken("purchasing", existing))
+		self.assertTrue(tb.tag_name_taken("  PURCHASING ", existing))
+		self.assertFalse(tb.tag_name_taken("Packaging", existing))
+
+	def test_renaming_a_tag_to_a_case_variant_of_itself_is_fine(self):
+		self.assertFalse(tb.tag_name_taken("purchasing", ["Purchasing"], ignore="Purchasing"))
+		self.assertTrue(tb.tag_name_taken("launch", ["Purchasing", "Launch"], ignore="Purchasing"))
+
+	def test_colour_validation(self):
+		self.assertEqual(tb.clean_tag_color("#8e5b3a"), "#8E5B3A")
+		self.assertEqual(tb.clean_tag_color(""), tb.DEFAULT_TAG_COLOR)
+		self.assertIsNone(tb.clean_tag_color("red"))
+		self.assertIsNone(tb.clean_tag_color("#fff"))
+		self.assertIsNone(tb.clean_tag_color("#GGGGGG"))
+		self.assertIsNone(tb.clean_tag_color("", default=None))
+
+	def test_tag_name_is_trimmed_and_capped(self):
+		self.assertEqual(tb.clean_tag_name("  a   b "), "a b")
+		self.assertEqual(len(tb.clean_tag_name("x" * 200)), tb.TAG_NAME_MAX_LENGTH)
+
+
+class TestSubtaskDeadlineRule(unittest.TestCase):
+	def test_no_task_deadline_means_no_rule(self):
+		self.assertIsNone(tb.subtask_deadline_violation(None, [sub(due_date=D(2030, 1, 1))]))
+
+	def test_subtask_on_or_before_the_deadline_is_fine(self):
+		rows = [sub(due_date=D(2026, 10, 1)), sub(due_date=D(2026, 9, 30)), sub()]
+		self.assertIsNone(tb.subtask_deadline_violation(D(2026, 10, 1), rows))
+
+	def test_subtask_after_the_deadline_is_named(self):
+		rows = [
+			sub(title="Chocolate", due_date=D(2026, 9, 30)),
+			sub(title="Marshmallow", due_date=D(2026, 10, 5)),
+		]
+		found = tb.subtask_deadline_violation("2026-10-01", rows)
+		self.assertEqual(found, ("Marshmallow", D(2026, 10, 5), D(2026, 10, 1)))
+		self.assertEqual(
+			tb.subtask_deadline_message(found),
+			'Subtask "Marshmallow" is due 2026-10-05, after the task deadline 2026-10-01.',
+		)
+
+	def test_string_dates_are_accepted(self):
+		self.assertIsNotNone(tb.subtask_deadline_violation("2026-10-01", [sub(due_date="2026-10-02")]))
+
+	def test_open_only_ignores_finished_subtasks(self):
+		rows = [sub(title="Done one", due_date=D(2026, 10, 9), is_done=1)]
+		self.assertIsNotNone(tb.subtask_deadline_violation(D(2026, 10, 1), rows))
+		self.assertIsNone(tb.subtask_deadline_violation(D(2026, 10, 1), rows, open_only=True))
+		rows.append(sub(title="Open one", due_date=D(2026, 10, 3)))
+		self.assertEqual(tb.subtask_deadline_violation(D(2026, 10, 1), rows, open_only=True)[0], "Open one")
+
+
+class TestCappedDue(unittest.TestCase):
+	def test_done_subtask_past_the_new_deadline_is_capped(self):
+		row = sub(is_done=1, due_date=D(2026, 10, 9))
+		self.assertEqual(tb.capped_due("2026-10-01", row), D(2026, 10, 1))
+
+	def test_open_or_earlier_or_dateless_subtasks_are_left_alone(self):
+		self.assertIsNone(tb.capped_due(D(2026, 10, 1), sub(is_done=0, due_date=D(2026, 10, 9))))
+		self.assertIsNone(tb.capped_due(D(2026, 10, 1), sub(is_done=1, due_date=D(2026, 9, 9))))
+		self.assertIsNone(tb.capped_due(D(2026, 10, 1), sub(is_done=1, due_date=D(2026, 10, 1))))
+		self.assertIsNone(tb.capped_due(D(2026, 10, 1), sub(is_done=1)))
+		self.assertIsNone(tb.capped_due(None, sub(is_done=1, due_date=D(2026, 10, 9))))
+
+
+class TestStepRules(unittest.TestCase):
+	def _task(self, n_steps=2, **kw):
+		steps = [
+			{"name": f"st{i}", "subtask_id": "row1", "title": f"s{i}", "idx": i + 1, "is_done": 0}
+			for i in range(n_steps)
+		]
+		steps.append({"name": "other", "subtask_id": "row2", "title": "x", "idx": 99, "is_done": 0})
+		return task(subtasks=[sub(), sub(name="row2")], steps=steps, **kw)
+
+	def test_steps_of_filters_by_subtask_and_orders_by_idx(self):
+		t = self._task()
+		self.assertEqual([r["name"] for r in tb.steps_of(t, "row1")], ["st0", "st1"])
+		self.assertEqual([r["name"] for r in tb.steps_of(t, "row2")], ["other"])
+		self.assertEqual(tb.steps_of(t, "nope"), [])
+
+	def test_thirty_step_cap(self):
+		self.assertIsNone(tb.step_limit_error(self._task(29), "row1"))
+		self.assertIsNotNone(tb.step_limit_error(self._task(30), "row1"))
+		self.assertIsNotNone(tb.step_limit_error(self._task(25), "row1", adding=6))
+
+	def test_edit_rights_follow_the_subtask_edit_right(self):
+		t = self._task()
+		row = sub(created_by=LM1)
+		for who in (LM1, MGR1, OWNER):  # subtask creator, task creator, full access
+			self.assertTrue(tb.can_edit_step(t, row, V(who)), who)
+		self.assertFalse(tb.can_edit_step(t, row, V(LM2)))
+		self.assertFalse(tb.can_edit_step(task(status=tb.STATUS_DONE), row, V(MGR1)))
+
+	def test_tick_rights_follow_the_subtask_toggle_right(self):
+		t = self._task()
+		row = sub(assigned_to=LM2)
+		for who in (LM2, LM1, MGR1, OWNER):  # subtask assignee, card assignee, creator, full access
+			self.assertTrue(tb.can_toggle_step(t, row, V(who)), who)
+		self.assertFalse(tb.can_toggle_step(t, row, V(MGR3)))
+		self.assertFalse(tb.can_toggle_step(task(archived=1), row, V(MGR1)))
+
+
+class TestPromoteSubtask(unittest.TestCase):
+	def _parent(self, **kw):
+		base = dict(
+			title="Buy hot chocolate components",
+			priority=tb.PRIORITY_HIGH,
+			branch="Maadi",
+			due_date=D(2026, 10, 10),
+			tags=[{"tag": "Purchasing"}, {"tag": "Hot chocolate launch"}],
+		)
+		base.update(kw)
+		return task(**base)
+
+	def test_who_may_promote(self):
+		t, row = self._parent(), sub()
+		for who in (MGR1, OWNER):  # task creator, full access
+			self.assertTrue(tb.can_promote_subtask(t, row, V(who)), who)
+		self.assertFalse(tb.can_promote_subtask(t, row, V(MGR2)))  # another manager: not the creator
+		self.assertFalse(tb.can_promote_subtask(t, row, V(LM1)))  # may create, may not edit the card
+		self.assertFalse(tb.can_promote_subtask(t, row, V(CASHIER)))
+
+	def test_done_subtask_and_locked_card_cannot_be_promoted(self):
+		self.assertFalse(tb.can_promote_subtask(self._parent(), sub(is_done=1), V(MGR1)))
+		self.assertFalse(tb.can_promote_subtask(self._parent(status=tb.STATUS_DONE), sub(), V(MGR1)))
+		self.assertFalse(tb.can_promote_subtask(self._parent(archived=1), sub(), V(MGR1)))
+
+	def test_plan_copies_parent_and_inherits_missing_values(self):
+		plan = tb.plan_promotion(self._parent(), sub(title="Marshmallow"), [], MGR1)
+		self.assertEqual(plan["title"], "Marshmallow")
+		self.assertEqual(plan["description"], "From task: Buy hot chocolate components")
+		self.assertEqual(plan["status"], tb.STATUS_TODO)
+		self.assertEqual(plan["priority"], tb.PRIORITY_HIGH)
+		self.assertEqual(plan["branch"], "Maadi")
+		self.assertEqual(plan["assigned_to"], LM1)  # parent's, the subtask had none
+		self.assertEqual(plan["due_date"], D(2026, 10, 10))
+		self.assertEqual(plan["created_by"], MGR1)  # the parent's creator, not the promoter
+		self.assertEqual(tb.plan_promotion(self._parent(), sub(), [], OWNER)["created_by"], MGR1)
+		self.assertEqual(plan["parent_task"], "TASK-2026-00001")
+		self.assertEqual(plan["tags"], ["Purchasing", "Hot chocolate launch"])
+		self.assertEqual(plan["subtasks"], [])
+
+	def test_plan_prefers_the_subtask_assignee_and_deadline(self):
+		plan = tb.plan_promotion(self._parent(), sub(assigned_to=LM2, due_date=D(2026, 10, 5)), [], MGR1)
+		self.assertEqual(plan["assigned_to"], LM2)
+		self.assertEqual(plan["due_date"], D(2026, 10, 5))
+
+	def test_steps_become_subtasks_keeping_done_state(self):
+		moment = datetime.datetime(2026, 9, 23, 9, 0)
+		steps = [
+			{"title": "Check Mr Mellow", "is_done": 1, "done_by": LM1, "done_on": moment},
+			{"title": "Check Marshzone", "is_done": 0, "done_by": LM1, "done_on": moment},
+		]
+		plan = tb.plan_promotion(self._parent(), sub(), steps, MGR1)
+		first, second = plan["subtasks"]
+		self.assertEqual(
+			(first["title"], first["is_done"], first["done_by"], first["done_on"]),
+			("Check Mr Mellow", 1, LM1, moment),
+		)
+		self.assertEqual((second["is_done"], second["done_by"], second["done_on"]), (0, None, None))
+		for row in plan["subtasks"]:
+			self.assertIsNone(row["assigned_to"])
+			self.assertIsNone(row["due_date"])
+			self.assertEqual(row["created_by"], MGR1)
+
+	def test_a_parent_without_tags_or_branch(self):
+		plan = tb.plan_promotion(task(), sub(), [], MGR1)
+		self.assertEqual(plan["tags"], [])
+		self.assertIsNone(plan["branch"])
+		self.assertIsNone(plan["due_date"])
+		self.assertEqual(plan["priority"], tb.PRIORITY_NORMAL)
+
+
+class TestV2Constants(unittest.TestCase):
+	def test_doctype_names_and_limits(self):
+		self.assertEqual(tb.TAG_DOCTYPE, "Jarz Task Tag")
+		self.assertEqual(tb.TAG_LINK_DOCTYPE, "Jarz Task Tag Link")
+		self.assertEqual(tb.STEP_DOCTYPE, "Jarz Task Step")
+		self.assertEqual(tb.MAX_TAGS_PER_TASK, 5)
+		self.assertEqual(tb.MAX_STEPS_PER_SUBTASK, 30)
+
+
 if __name__ == "__main__":
 	unittest.main()

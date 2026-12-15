@@ -33,6 +33,7 @@ manager hands another stays between the two of them.
 from __future__ import annotations
 
 import datetime
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -132,6 +133,19 @@ SEED_FULL_ACCESS_USER = "abdelrahmanmamdouh1996@gmail.com"
 #: ``Viewer.is_manager``), and the role alone is not something people hold.
 MANAGER_ROLES = frozenset(ROLES.TASK_MANAGER - {ROLES.ADMINISTRATOR})
 BOARD_ROLES = frozenset(ROLES.LINE_MANAGER_TIER)
+
+# ── Tags / steps (feature ``task-tags-steps``) ─────────────────────────────
+TAG_DOCTYPE = "Jarz Task Tag"
+TAG_LINK_DOCTYPE = "Jarz Task Tag Link"
+STEP_DOCTYPE = "Jarz Task Step"
+
+MAX_TAGS_PER_TASK = 5
+MAX_STEPS_PER_SUBTASK = 30
+TAG_NAME_MAX_LENGTH = 60
+DEFAULT_TAG_COLOR = "#6B7280"
+EV_SUBTASK_PROMOTED = "subtask_promoted"
+
+MSG_SUBTASK_AFTER_DEADLINE = 'Subtask "{title}" is due {date}, after the task deadline {task_date}.'
 
 MSG_OPEN_SUBTASKS = "Finish or remove the open subtasks first"
 MSG_ARCHIVED = "This task is archived and read-only. Unarchive it first."
@@ -430,6 +444,191 @@ def can_remove_attachment(task: Any, viewer: Viewer, uploaded_by: str | None) ->
 	return (
 		(bool(viewer.user) and uploaded_by == viewer.user) or is_creator(task, viewer) or viewer.can_view_all
 	)
+
+
+# ── Tags ───────────────────────────────────────────────────────────────────
+
+_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def can_manage_tags(viewer: Viewer) -> bool:
+	"""Create / rename / recolour / disable tags: managers and full access."""
+	return viewer.is_board_user and (viewer.is_manager or viewer.can_view_all)
+
+
+def can_set_tags(task: Any, viewer: Viewer) -> bool:
+	"""Whoever may edit the card's details may choose its tags."""
+	return can_edit_task(task, viewer)
+
+
+def clean_tag_name(value: Any) -> str:
+	return " ".join(str(value or "").split())[:TAG_NAME_MAX_LENGTH]
+
+
+def clean_tag_color(value: Any, default: str | None = DEFAULT_TAG_COLOR) -> str | None:
+	"""Upper-cased ``#RRGGBB``; ``default`` for an empty value; None for junk."""
+	text = str(value or "").strip()
+	if not text:
+		return default
+	return text.upper() if _HEX_COLOR.match(text) else None
+
+
+def tag_name_taken(name: str, existing: Iterable[Any], ignore: str | None = None) -> bool:
+	"""Case-insensitive duplicate check; *ignore* is the tag being edited."""
+	wanted = clean_tag_name(name).casefold()
+	skip = str(ignore or "").casefold()
+	for other in existing or ():
+		text = str(other or "")
+		if text.casefold() == wanted and text.casefold() != skip:
+			return True
+	return False
+
+
+def resolve_tags(
+	requested: Iterable[Any],
+	known: dict[str, bool],
+	current: Iterable[Any] = (),
+) -> tuple[list[str], str | None]:
+	"""Turn the tag names a client sent into canonical names, or say why not.
+
+	*known* maps every existing tag name to its ``disabled`` flag; *current*
+	is what the task already carries (a disabled tag may stay, not be added).
+	Names match case-insensitively and duplicates collapse. Returns
+	``(canonical_names, error)``; on an error the list is empty.
+	"""
+	by_fold = {str(n).casefold(): str(n) for n in known}
+	already = {str(c).casefold() for c in current or ()}
+	out: list[str] = []
+	seen: set[str] = set()
+	for raw in requested or ():
+		text = clean_tag_name(raw)
+		if not text:
+			continue
+		fold = text.casefold()
+		if fold in seen:
+			continue
+		canonical = by_fold.get(fold)
+		if canonical is None:
+			return [], f"Unknown tag: {text}"
+		if known.get(canonical) and fold not in already:
+			return [], f"Tag {canonical} is disabled"
+		seen.add(fold)
+		out.append(canonical)
+	if len(out) > MAX_TAGS_PER_TASK:
+		return [], f"A task can have at most {MAX_TAGS_PER_TASK} tags"
+	return out, None
+
+
+# ── Subtask deadline rule ──────────────────────────────────────────────────
+
+
+def subtask_deadline_violation(
+	task_due: Any, subtasks: Iterable[Any], open_only: bool = False
+) -> tuple[str, datetime.date, datetime.date] | None:
+	"""The first subtask due after *task_due* as ``(title, due, task_due)``, or None.
+
+	No task deadline means nothing to violate. With ``open_only`` a done
+	subtask is ignored (moving a deadline earlier must not be blocked by work
+	that is already finished).
+	"""
+	limit = _as_date(task_due)
+	if limit is None:
+		return None
+	for row in subtasks or ():
+		if open_only and (_flag(_val(row, "is_done"))):
+			continue
+		due = _as_date(_val(row, "due_date"))
+		if due is not None and due > limit:
+			return str(_val(row, "title", "")), due, limit
+	return None
+
+
+def capped_due(task_due: Any, subtask: Any) -> datetime.date | None:
+	"""The new due date for a DONE subtask that falls after *task_due*, else None.
+
+	Used when a task deadline moves earlier: finished subtasks are pulled in to
+	the new deadline instead of blocking the change.
+	"""
+	limit = _as_date(task_due)
+	due = _as_date(_val(subtask, "due_date"))
+	if limit is None or due is None or not _flag(_val(subtask, "is_done")):
+		return None
+	return limit if due > limit else None
+
+
+def subtask_deadline_message(violation: tuple[str, datetime.date, datetime.date]) -> str:
+	title, due, limit = violation
+	return MSG_SUBTASK_AFTER_DEADLINE.format(title=title, date=due.isoformat(), task_date=limit.isoformat())
+
+
+# ── Steps (the checklist under a subtask) ──────────────────────────────────
+
+
+def steps_of(task: Any, subtask_id: Any) -> list[Any]:
+	wanted = str(subtask_id or "")
+	rows = [r for r in (_val(task, "steps", []) or []) if str(_val(r, "subtask_id", "")) == wanted]
+	return sorted(rows, key=lambda r: int(_val(r, "idx", 0) or 0))
+
+
+def step_limit_error(task: Any, subtask_id: Any, adding: int = 1) -> str | None:
+	if len(steps_of(task, subtask_id)) + adding > MAX_STEPS_PER_SUBTASK:
+		return f"A subtask can have at most {MAX_STEPS_PER_SUBTASK} checklist items"
+	return None
+
+
+def can_edit_step(task: Any, subtask: Any, viewer: Viewer) -> bool:
+	"""Add / rename / delete a step: whoever may edit its subtask."""
+	return can_edit_subtask(task, subtask, viewer)
+
+
+def can_toggle_step(task: Any, subtask: Any, viewer: Viewer) -> bool:
+	"""Tick / untick a step: whoever may tick its subtask."""
+	return can_toggle_subtask(task, subtask, viewer)
+
+
+# ── Promote a subtask to its own task ──────────────────────────────────────
+
+
+def can_promote_subtask(task: Any, subtask: Any, viewer: Viewer) -> bool:
+	"""Edit rights on the parent card, may create tasks, and the subtask is open."""
+	return can_edit_task(task, viewer) and viewer.can_create and not _flag(_val(subtask, "is_done"))
+
+
+def plan_promotion(task: Any, subtask: Any, steps: Iterable[Any], actor: str) -> dict[str, Any]:
+	"""The field values of the task a promoted subtask becomes (no DB).
+
+	Assignee and deadline fall back to the parent's; priority, branch and tags
+	are copied. Every step becomes a subtask of the new task, keeping its
+	done state. The caller still checks that the assignee is assignable.
+	"""
+	parent_title = str(_val(task, "title", ""))
+	tags = [str(_val(r, "tag", "")) for r in (_val(task, "tags", []) or []) if _val(r, "tag")]
+	return {
+		"title": str(_val(subtask, "title", ""))[:TITLE_MAX_LENGTH],
+		"description": f"From task: {parent_title}",
+		"status": STATUS_TODO,
+		"priority": _val(task, "priority") or PRIORITY_NORMAL,
+		"assigned_to": _val(subtask, "assigned_to") or _val(task, "assigned_to"),
+		"due_date": _val(subtask, "due_date") or _val(task, "due_date"),
+		"branch": _val(task, "branch") or None,
+		# The original creator keeps review rights and sight of the new card;
+		# *actor* (who promoted it) goes in the history entries.
+		"created_by": _val(task, "created_by") or actor,
+		"parent_task": _val(task, "name"),
+		"tags": tags,
+		"subtasks": [
+			{
+				"title": str(_val(step, "title", ""))[:TITLE_MAX_LENGTH],
+				"assigned_to": None,
+				"due_date": None,
+				"is_done": 1 if _flag(_val(step, "is_done")) else 0,
+				"done_by": _val(step, "done_by") if _flag(_val(step, "is_done")) else None,
+				"done_on": _val(step, "done_on") if _flag(_val(step, "is_done")) else None,
+				"created_by": actor,
+			}
+			for step in steps or ()
+		],
+	}
 
 
 # ── Status transitions ─────────────────────────────────────────────────────

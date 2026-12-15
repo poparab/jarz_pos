@@ -33,3 +33,16 @@ class JarzTask(Document):
 			row.title = " ".join(str(row.title or "").split())[: tb.TITLE_MAX_LENGTH]
 			if not row.created_by:
 				row.created_by = frappe.session.user
+		self._tidy_steps()
+
+	def _tidy_steps(self):
+		"""Steps belong to a subtask row: drop orphans, trim titles, stamp the creator."""
+		live = {row.name for row in self.get("subtasks") or [] if row.name}
+		for step in list(self.get("steps") or []):
+			# A step of a subtask that no longer exists (or never will) is dead weight.
+			if step.subtask_id and step.subtask_id not in live and not self.is_new():
+				self.remove(step)
+				continue
+			step.title = " ".join(str(step.title or "").split())[: tb.TITLE_MAX_LENGTH]
+			if not step.created_by:
+				step.created_by = frappe.session.user

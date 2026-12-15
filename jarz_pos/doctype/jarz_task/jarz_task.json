@@ -13,10 +13,14 @@
   "created_by",
   "due_date",
   "branch",
+  "section_break_tags",
+  "tags",
+  "parent_task",
   "section_break_description",
   "description",
   "section_break_subtasks",
   "subtasks",
+  "steps",
   "section_break_progress",
   "started_on",
   "submitted_on",
@@ -210,11 +214,37 @@
    "fieldtype": "Date",
    "label": "Due Today Reminder On",
    "read_only": 1
+  },
+  {
+   "fieldname": "section_break_tags",
+   "fieldtype": "Section Break",
+   "label": "Tags"
+  },
+  {
+   "fieldname": "tags",
+   "fieldtype": "Table MultiSelect",
+   "label": "Tags",
+   "options": "Jarz Task Tag Link"
+  },
+  {
+   "fieldname": "parent_task",
+   "fieldtype": "Link",
+   "label": "Parent Task",
+   "options": "Jarz Task",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "steps",
+   "fieldtype": "Table",
+   "hidden": 1,
+   "label": "Subtask Steps",
+   "options": "Jarz Task Step"
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-04 00:00:00.000000",
+ "modified": "2026-12-15 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Task",
