@@ -284,12 +284,44 @@ def _aggregates(task_names: list[str]) -> dict[str, dict[str, int]]:
 	return out
 
 
+_V2_TABLES = (tb.TAG_DOCTYPE, tb.TAG_LINK_DOCTYPE, tb.STEP_DOCTYPE)
+MSG_V2_INSTALLING = "This feature is being installed, try again in a minute."
+
+
+def _v2_ready() -> bool:
+	"""Have the tags / steps / parent_task schema changes been migrated?
+
+	CI and the minutes between a code deploy and ``bench migrate`` run the new
+	code against the old schema. Every v2 read degrades and every v2 write is
+	refused while this is False. Cached on ``frappe.local`` (per request), never
+	per process, so it flips as soon as the migrate lands.
+	"""
+	cached = getattr(frappe.local, "jarz_task_v2_ready", None)
+	if cached is None:
+		try:
+			cached = bool(
+				all(frappe.db.table_exists(d) for d in _V2_TABLES)
+				and frappe.db.has_column(tb.TASK_DOCTYPE, "parent_task")
+			)
+		except Exception:
+			cached = False
+		frappe.local.jarz_task_v2_ready = cached
+	return cached
+
+
+def _require_v2() -> None:
+	if not _v2_ready():
+		_throw_invalid(_(MSG_V2_INSTALLING))
+
+
 def _tag_ref(name: Any, color: Any = None) -> dict[str, Any]:
 	return {"name": name, "tag_name": name, "color": color or tb.DEFAULT_TAG_COLOR}
 
 
 def _tag_catalog(include_disabled: bool = True) -> dict[str, dict[str, Any]]:
-	"""Every tag: ``{name: {color, disabled}}``."""
+	"""Every tag: ``{name: {color, disabled}}`` (empty before the migrate)."""
+	if not _v2_ready():
+		return {}
 	filters = None if include_disabled else {"disabled": 0}
 	rows = frappe.get_all(
 		tb.TAG_DOCTYPE,
@@ -304,7 +336,7 @@ def _tag_catalog(include_disabled: bool = True) -> dict[str, dict[str, Any]]:
 def _card_extras(task_names: list[str]) -> dict[str, dict[str, Any]]:
 	"""Tags and parent-task title for a batch of cards (two queries)."""
 	out: dict[str, dict[str, Any]] = {n: {"tags": []} for n in task_names}
-	if not task_names:
+	if not task_names or not _v2_ready():
 		return out
 	for parent, tag, color in frappe.db.sql(
 		"""
@@ -351,6 +383,21 @@ def _card(
 		"parent_task": row.get("parent_task") or None,
 		"parent_task_title": row.get("parent_task_title") or extra.get("parent_task_title") or None,
 	}
+
+
+def _child_tasks(name: str) -> list[dict[str, Any]]:
+	if not _v2_ready():
+		return []
+	return [
+		{"name": c.name, "title": c.title, "status": c.status or tb.STATUS_TODO}
+		for c in frappe.get_all(
+			tb.TASK_DOCTYPE,
+			filters={"parent_task": name},
+			fields=["name", "title", "status"],
+			order_by="creation asc, name asc",
+			limit_page_length=0,
+		)
+	]
 
 
 def _files_for(task_name: str, entry_names: list[str]) -> list[dict[str, Any]]:
@@ -462,22 +509,13 @@ def _task_payload(doc: Any, viewer: tb.Viewer) -> dict[str, Any]:
 		"entries_count": sum(1 for e in entries if e.kind in tb.USER_ENTRY_KINDS),
 	}
 	extra = _card_extras([name])[name]
-	parent_task = doc.get("parent_task") or None
+	parent_task = (doc.get("parent_task") or None) if _v2_ready() else None
 	parent_title = frappe.db.get_value(tb.TASK_DOCTYPE, parent_task, "title") if parent_task else None
 	extra["parent_task_title"] = parent_title
 	task = _card(doc, agg, names, today_date, extra)
 	task.update(
 		{
-			"child_tasks": [
-				{"name": c.name, "title": c.title, "status": c.status or tb.STATUS_TODO}
-				for c in frappe.get_all(
-					tb.TASK_DOCTYPE,
-					filters={"parent_task": name},
-					fields=["name", "title", "status"],
-					order_by="creation asc, name asc",
-					limit_page_length=0,
-				)
-			],
+			"child_tasks": _child_tasks(name),
 			"description": doc.get("description") or "",
 			"started_on": _s(doc.get("started_on")),
 			"completed_by": doc.get("completed_by") or None,
@@ -620,6 +658,8 @@ def get_board_context() -> dict[str, Any]:
 
 
 def _enabled_tag_refs() -> list[dict[str, Any]]:
+	if not _v2_ready():
+		return []
 	try:
 		catalog = _tag_catalog(include_disabled=False)
 	except Exception:
@@ -702,6 +742,20 @@ def get_board(
 		params["priority"] = _parse_priority(priority)
 	tag_name = str(tag or "").strip()
 	tag_row = None
+	v2 = _v2_ready()
+	if tag_name and not v2:
+		# No tags exist before the migrate: a tag filter matches nothing.
+		empty = {status: [] for status in tb.STATUSES}
+		return {
+			"columns": empty,
+			"counts": {status: 0 for status in tb.STATUSES},
+			"tag_progress": {
+				"tag": _tag_ref(tag_name, tb.DEFAULT_TAG_COLOR),
+				"total": 0,
+				"done": 0,
+				"overdue": 0,
+			},
+		}
 	if tag_name:
 		# A tag that was renamed or deleted since a client stored its filter
 		# yields an empty board, not an error.
@@ -719,14 +773,20 @@ def get_board(
 		where.append("(t.status != %(done)s OR t.completed_on >= %(done_cutoff)s)")
 		params["done_cutoff"] = add_days(now_datetime(), -days)
 
+	parent_select = (
+		"t.parent_task, p.title AS parent_task_title"
+		if v2
+		else "NULL AS parent_task, NULL AS parent_task_title"
+	)
+	parent_join = "LEFT JOIN `tabJarz Task` p ON p.name = t.parent_task" if v2 else ""
 	# nosemgrep: frappe-sql-format-injection -- where holds constant fragments plus visibility_sql (db.escape'd users); LIMIT forced through int()
 	rows = frappe.db.sql(
 		f"""
         SELECT t.name, t.title, t.status, t.priority, t.assigned_to, t.created_by,
                t.due_date, t.branch, t.archived, t.modified, t.submitted_on, t.completed_on,
-               t.parent_task, p.title AS parent_task_title
+               {parent_select}
         FROM `tabJarz Task` t
-        LEFT JOIN `tabJarz Task` p ON p.name = t.parent_task
+        {parent_join}
         WHERE {" AND ".join(where) if where else "1=1"}
         ORDER BY t.modified DESC
         LIMIT {int(tb.BOARD_ROW_CAP)}
@@ -968,6 +1028,9 @@ def _parse_tag_names(value: Any) -> list[str]:
 
 
 def _resolve_tags(requested: Any, current: Iterable[Any] = ()) -> list[str]:
+	if not _parse_tag_names(requested):
+		return []  # nothing asked for: no catalog lookup, works before the migrate
+	_require_v2()
 	known = {name: bool(info["disabled"]) for name, info in _tag_catalog().items()}
 	names, error = tb.resolve_tags(_parse_tag_names(requested), known, current)
 	if error:
@@ -995,6 +1058,8 @@ def _parse_step_titles(value: Any) -> list[str]:
 		if not title:
 			_throw_invalid(_("Every checklist item needs a title"))
 		out.append(title)
+	if out:
+		_require_v2()
 	if len(out) > tb.MAX_STEPS_PER_SUBTASK:
 		_throw_invalid(_("A subtask can have at most {0} checklist items").format(tb.MAX_STEPS_PER_SUBTASK))
 	return out
@@ -1062,7 +1127,7 @@ def create_task(
 			"due_date": due,
 			"branch": clean_branch,
 			"subtasks": rows,
-			"tags": [{"tag": t} for t in tag_names],
+			**({"tags": [{"tag": t} for t in tag_names]} if tag_names else {}),
 		}
 	)
 	doc.insert(ignore_permissions=True)
@@ -1451,6 +1516,7 @@ def _subtask_of_step(doc: Any, step: Any):
 def add_step(name: str, subtask_id: str, title: str) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	doc = _load_task(name, viewer, lock=True)
 	row = _find_subtask(doc, subtask_id)
 	if not tb.can_edit_step(doc, row, viewer):
@@ -1471,6 +1537,7 @@ def add_step(name: str, subtask_id: str, title: str) -> dict[str, Any]:
 def update_step(name: str, step_id: str, title: str) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	doc = _load_task(name, viewer, lock=True)
 	step = _find_step(doc, step_id)
 	row = _subtask_of_step(doc, step)
@@ -1488,6 +1555,7 @@ def update_step(name: str, step_id: str, title: str) -> dict[str, Any]:
 def delete_step(name: str, step_id: str) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	doc = _load_task(name, viewer, lock=True)
 	step = _find_step(doc, step_id)
 	row = _subtask_of_step(doc, step)
@@ -1502,6 +1570,7 @@ def delete_step(name: str, step_id: str) -> dict[str, Any]:
 def set_step_done(name: str, step_id: str, done: Any) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	doc = _load_task(name, viewer, lock=True)
 	step = _find_step(doc, step_id)
 	row = _subtask_of_step(doc, step)
@@ -1524,6 +1593,7 @@ def set_step_done(name: str, step_id: str, done: Any) -> dict[str, Any]:
 def promote_subtask(name: str, subtask_id: str) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	doc = _load_task(name, viewer, lock=True)
 	row = _find_subtask(doc, subtask_id)
 	if cint(row.is_done):
@@ -1573,6 +1643,8 @@ def promote_subtask(name: str, subtask_id: str) -> dict[str, Any]:
 def get_tags(include_disabled: Any = 0) -> dict[str, Any]:
 	viewer = _viewer()
 	_require_board(viewer)
+	if not _v2_ready():
+		return {"tags": []}
 	catalog = _tag_catalog(include_disabled=_truthy(include_disabled))
 	counts: dict[str, int] = {}
 	where = ["l.parenttype = 'Jarz Task'", "l.parentfield = 'tags'", "t.archived = 0"]
@@ -1611,6 +1683,7 @@ def save_tag(
 	"""
 	viewer = _viewer()
 	_require_board(viewer)
+	_require_v2()
 	if not tb.can_manage_tags(viewer):
 		_throw_denied(_("Only managers can manage tags."))
 

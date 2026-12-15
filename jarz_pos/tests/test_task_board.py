@@ -1163,5 +1163,85 @@ class TestV2Constants(unittest.TestCase):
 		self.assertEqual(tb.MAX_STEPS_PER_SUBTASK, 30)
 
 
+class TestBeforeMigrateDegrade(unittest.TestCase):
+	"""CI and the gap between a code deploy and ``bench migrate`` run v2 code on the old schema."""
+
+	def setUp(self):
+		try:
+			from jarz_pos.api import tasks as tasks_api
+		except ImportError:
+			self.skipTest("frappe.utils not importable outside a bench")
+		self.api = tasks_api
+		self.local = SimpleNamespace()
+		self.db = SimpleNamespace(table_exists=lambda d: False, has_column=lambda *a: False)
+		self._patches = [
+			patch.object(tasks_api.frappe, "local", self.local, create=True),
+			patch.object(tasks_api.frappe, "db", self.db, create=True),
+		]
+		for p in self._patches:
+			p.start()
+			self.addCleanup(p.stop)
+
+	def test_not_ready_without_tables_and_cached_per_request(self):
+		self.assertFalse(self.api._v2_ready())
+		self.db.table_exists = lambda d: True  # cached: still False within this request
+		self.assertFalse(self.api._v2_ready())
+		self.local = SimpleNamespace()
+		self.assertFalse(self.api._v2_ready())  # parent_task column still missing
+
+	def test_ready_when_tables_and_column_exist(self):
+		self.db.table_exists = lambda d: True
+		self.db.has_column = lambda *a: True
+		self.assertTrue(self.api._v2_ready())
+
+	def test_reads_degrade_without_touching_the_new_tables(self):
+		def boom(*a, **k):
+			raise AssertionError("SQL on a missing table")
+
+		self.db.sql = boom
+		self.db.get_value = boom
+		self.assertEqual(self.api._card_extras(["T1"]), {"T1": {"tags": []}})
+		self.assertEqual(self.api._tag_catalog(), {})
+		self.assertEqual(self.api._child_tasks("T1"), [])
+		self.assertEqual(self.api._enabled_tag_refs(), [])
+		self.assertEqual(self.api._resolve_tags(None), [])
+		self.assertEqual(self.api._resolve_tags("[]"), [])
+		with (
+			patch.object(self.api, "_viewer", return_value=V(MGR1)),
+			patch.object(tb, "visibility_sql", return_value=""),
+		):
+			self.assertEqual(self.api.get_tags(), {"tags": []})
+			with patch.object(self.api, "nowdate", return_value="2026-09-23"):
+				board = self.api.get_board(tag="Anything")
+		self.assertEqual(sum(board["counts"].values()), 0)
+		self.assertEqual(board["tag_progress"]["total"], 0)
+
+	def test_writes_are_refused_with_a_clear_message(self):
+		class Refused(Exception):
+			pass
+
+		def throw(message, *a, **k):
+			raise Refused(message)
+
+		with patch.object(self.api.frappe, "throw", throw, create=True):
+			with patch.object(self.api, "_viewer", return_value=V(MGR1)):
+				for call in (
+					lambda: self.api.save_tag("X"),
+					lambda: self.api.add_step("T", "r", "x"),
+					lambda: self.api.update_step("T", "s", "x"),
+					lambda: self.api.delete_step("T", "s"),
+					lambda: self.api.set_step_done("T", "s", 1),
+					lambda: self.api.promote_subtask("T", "r"),
+				):
+					with self.assertRaises(Refused) as ctx:
+						call()
+					self.assertIn("being installed", str(ctx.exception))
+			with self.assertRaises(Refused):
+				self.api._resolve_tags(["Some tag"])
+			with self.assertRaises(Refused):
+				self.api._parse_step_titles(["a step"])
+			self.assertEqual(self.api._parse_step_titles([]), [])
+
+
 if __name__ == "__main__":
 	unittest.main()
