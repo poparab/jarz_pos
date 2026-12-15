@@ -4891,6 +4891,13 @@ def settle_courier_collected_payment(invoice_name: str, pos_profile: str, party_
 		# the invoice grand total. Reading grand_total here is how this path drifted from the
 		# batch settlement (which nets sum(amount) - sum(shipping_amount)).
 		ct_amount = float(pending_ct[0].get("amount") or 0)
+		if abs(ct_amount) <= 0.0001 and ct_shipping > 0.0001:
+			# The courier holds no cash for this order but is owed his trip fee: a fully
+			# returned cash order (dispatch row + return reversal row net to 0) or an unpaid
+			# online order. That is the pay-the-fee settlement, so do it rather than refuse
+			# and leave the operator to find the other button — the refusal is how three
+			# returned orders sat unpaid for weeks (2026-12-15).
+			return settle_single_invoice_paid(inv.name, pos_profile, party_type, party)
 		if ct_amount <= 0.0001:
 			# Nothing was collected from the customer by the courier (e.g. an unpaid
 			# InstaPay / Mobile Wallet order that goes Out for Delivery with amount=0 and only
@@ -7090,6 +7097,17 @@ def get_courier_balances(pos_profile: str | None = None):
 			ship = 0.0
 		grp["balance"] += amt - ship
 		inv = r.get("reference_invoice")
+		# ONE line per order, not per row. A return adds a compensating row beside the
+		# dispatch row, so a fully returned cash order used to show as two lines: "+300,
+		# fee 160" (reads "collect 140") and "-300" (reads "pay 300"). Neither is what is
+		# owed — the courier is owed the 160 fee — and orders 22298 / 22757 / 23069 sat
+		# open for weeks behind that pair (2026-12-15). Summed, the line reads "0, fee
+		# 160", which is what the settlement preview and the settle call already compute.
+		merged = grp.setdefault("_by_invoice", {}).get(inv) if inv else None
+		if merged is not None:
+			merged["amount"] = round(merged["amount"] + amt, 2)
+			merged["shipping"] = round(merged["shipping"] + ship, 2)
+			continue
 		loc_label = _get_invoice_city(inv)
 		grp["details"].append(
 			{
@@ -7102,8 +7120,12 @@ def get_courier_balances(pos_profile: str | None = None):
 				"pos_profile": r.get("pos_profile") or "",
 			}
 		)
+		if inv:
+			grp["_by_invoice"][inv] = grp["details"][-1]
 
 	data = list(groups.values())
+	for grp in data:
+		grp.pop("_by_invoice", None)
 	data.sort(key=lambda d: d.get("balance", 0.0), reverse=True)
 	return data
 

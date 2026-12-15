@@ -1544,8 +1544,12 @@ class TestZeroCollectionSettlementGuards(unittest.TestCase):
 		self.assertEqual(result["mode"], "shipping_only_settlement")
 		self.assertAlmostEqual(je.total_debit, 85.0, places=2)
 
-	def test_collected_payment_refuses_zero_amount_transaction(self):
-		"""settle_courier_collected_payment must not invent cash the courier never held."""
+	def test_collected_payment_with_zero_amount_pays_the_freight(self):
+		"""settle_courier_collected_payment must not invent cash the courier never held.
+
+		Since 2026-12-15 it no longer refuses either: with no cash and freight owed it
+		hands over to the pay-the-courier settlement, which books no cash receipt.
+		"""
 		with patch("jarz_pos.services.delivery_handling.frappe") as mf:
 			mf.utils.nowdate.return_value = "2026-03-14"
 			mf.flags = MagicMock()
@@ -1568,16 +1572,23 @@ class TestZeroCollectionSettlementGuards(unittest.TestCase):
 					return_value=COURIER_OUTSTANDING_ACC,
 				),
 				patch("jarz_pos.services.delivery_handling.validate_account_exists"),
+				patch("jarz_pos.services.delivery_handling._guard_courier_money_action"),
+				patch(
+					"jarz_pos.services.delivery_handling.settle_single_invoice_paid",
+					return_value={"success": True},
+				) as pay_fee,
 			):
 				from jarz_pos.services.delivery_handling import settle_courier_collected_payment
 
-				with self.assertRaises(Exception):
-					settle_courier_collected_payment(
-						invoice_name=inv.name,
-						pos_profile="POS-001",
-						party_type="Employee",
-						party="HR-EMP-000004",
-					)
+				settle_courier_collected_payment(
+					invoice_name=inv.name,
+					pos_profile="POS-001",
+					party_type="Employee",
+					party="HR-EMP-000004",
+				)
+
+		pay_fee.assert_called_once_with(inv.name, "POS-001", "Employee", "HR-EMP-000004")
+		mf.new_doc.assert_not_called()
 
 	def test_collected_payment_uses_transaction_amount(self):
 		"""A CT accrued below the invoice total drives the JE, matching the batch net."""
@@ -1886,3 +1897,136 @@ class TestCourierBalancesBranchScope(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class TestReturnedOrderCourierRows(unittest.TestCase):
+	"""A fully returned cash order: dispatch row +X (fee F) beside a return row -X.
+
+	Woo orders 22298 / 22757 / 23069 sat unsettled for weeks (found 2026-12-15): the
+	courier balances screen showed the pair as two lines ("collect X-F" and "pay X"),
+	and the collected-payment settle refused with "courier collected nothing".
+	"""
+
+	INV = "ACC-SINV-2026-20231"
+
+	def _balances(self, rows):
+		with patch("jarz_pos.services.delivery_handling.frappe") as mf:
+			mf.db.get_table_columns.return_value = [
+				"name", "reference_invoice", "amount", "shipping_amount", "party_type", "party",
+			]
+			mf.get_all.return_value = rows
+			with (
+				patch("jarz_pos.services.delivery_handling._get_invoice_city", return_value="Nasr City"),
+				patch("jarz_pos.services.delivery_handling.get_visible_pos_profiles", return_value=["Nasr city"]),
+				patch(
+					"jarz_pos.services.delivery_handling.map_invoice_branches",
+					return_value={self.INV: "Nasr city", "ACC-SINV-2026-00009": "Nasr city"},
+				),
+				patch("jarz_pos.services.delivery_handling.user_has_global_profile_access", return_value=False),
+				patch("jarz_pos.services.delivery_handling.get_woo_order_ids", return_value={}),
+			):
+				from jarz_pos.services.delivery_handling import get_courier_balances
+
+				return get_courier_balances(pos_profile="Nasr city")
+
+	@staticmethod
+	def _row(name, inv, amount, shipping):
+		return {
+			"name": name, "reference_invoice": inv, "amount": amount, "shipping_amount": shipping,
+			"party_type": "Supplier", "party": "Courier-A",
+		}
+
+	def test_balances_show_one_line_per_order_with_the_fee_owed(self):
+		data = self._balances([
+			self._row("CT-1", self.INV, 300.0, 160.0),
+			self._row("CT-2", self.INV, -300.0, 0.0),
+		])
+		self.assertEqual(len(data), 1)
+		details = data[0]["details"]
+		self.assertEqual(len(details), 1)
+		self.assertAlmostEqual(details[0]["amount"], 0.0, places=2)
+		self.assertAlmostEqual(details[0]["shipping"], 160.0, places=2)
+		self.assertAlmostEqual(data[0]["balance"], -160.0, places=2)
+		self.assertNotIn("_by_invoice", data[0])
+
+	def test_balances_keep_an_order_that_nets_to_nothing_as_one_zero_line(self):
+		"""Still listed (someone has to close it), but once, not as +300 and -300."""
+		data = self._balances([
+			self._row("CT-1", self.INV, 300.0, 0.0),
+			self._row("CT-2", self.INV, -300.0, 0.0),
+			self._row("CT-3", "ACC-SINV-2026-00009", 500.0, 50.0),
+		])
+		lines = {d["invoice"]: (d["amount"], d["shipping"]) for grp in data for d in grp["details"]}
+		self.assertEqual(lines, {self.INV: (0.0, 0.0), "ACC-SINV-2026-00009": (500.0, 50.0)})
+		self.assertAlmostEqual(data[0]["balance"], 450.0, places=2)
+
+	def test_collected_settle_with_no_cash_pays_the_fee_instead(self):
+		with patch("jarz_pos.services.delivery_handling.frappe") as mf:
+			mf.throw.side_effect = Exception
+			inv = _mock_invoice(grand_total=300.0, outstanding=0.0)
+			inv.custom_shipping_expense = 160.0
+			mf.get_doc.return_value = inv
+			mf.get_all.return_value = [
+				{"name": "CT-2", "amount": -300.0, "shipping_amount": 0.0},
+				{"name": "CT-1", "amount": 300.0, "shipping_amount": 160.0},
+			]
+			with (
+				patch("jarz_pos.services.delivery_handling._guard_courier_money_action"),
+				patch("jarz_pos.services.delivery_handling._get_delivery_expense_amount", return_value=160.0),
+				patch(
+					"jarz_pos.services.delivery_handling.settle_single_invoice_paid",
+					return_value={"success": True, "shipping_amount": 160.0},
+				) as pay_fee,
+			):
+				from jarz_pos.services.delivery_handling import settle_courier_collected_payment
+
+				result = settle_courier_collected_payment(
+					invoice_name=inv.name, pos_profile="Nasr city", party_type="Supplier", party="Courier-A"
+				)
+
+		pay_fee.assert_called_once_with(inv.name, "Nasr city", "Supplier", "Courier-A")
+		self.assertEqual(result, {"success": True, "shipping_amount": 160.0})
+
+
+class TestReturnClosesNettedCourierRows(unittest.TestCase):
+	"""A return that leaves the courier owed nothing closes the pair at once."""
+
+	def _close(self, rows):
+		with (
+			patch("jarz_pos.services.invoice_return.frappe") as mf,
+			patch("jarz_pos.services.courier_carry.mark_settled", side_effect=lambda names: list(names)) as ms,
+		):
+			mf.db.get_value.return_value = {"party_type": "Supplier", "party": "Courier-A"}
+			mf.get_all.return_value = rows
+			from jarz_pos.services.invoice_return import _close_netted_courier_rows
+
+			return _close_netted_courier_rows("ACC-SINV-2026-20622", "CT-REV"), ms
+
+	def test_pair_with_nothing_owed_is_closed(self):
+		closed, ms = self._close([
+			{"name": "CT-D", "amount": 300.0, "shipping_amount": 45.0, "is_partner_order": 0},
+			{"name": "CT-REV", "amount": -300.0, "shipping_amount": -45.0, "is_partner_order": 0},
+		])
+		self.assertEqual(sorted(closed), ["CT-D", "CT-REV"])
+		ms.assert_called_once()
+
+	def test_pair_with_fee_still_owed_stays_open(self):
+		closed, ms = self._close([
+			{"name": "CT-D", "amount": 300.0, "shipping_amount": 160.0, "is_partner_order": 0},
+			{"name": "CT-REV", "amount": -300.0, "shipping_amount": 0.0, "is_partner_order": 0},
+		])
+		self.assertEqual(closed, [])
+		ms.assert_not_called()
+
+	def test_partner_rows_are_left_alone(self):
+		closed, ms = self._close([
+			{"name": "CT-D", "amount": 300.0, "shipping_amount": 0.0, "is_partner_order": 1},
+			{"name": "CT-REV", "amount": -300.0, "shipping_amount": 0.0, "is_partner_order": 1},
+		])
+		self.assertEqual(closed, [])
+		ms.assert_not_called()
+
+	def test_no_compensating_row_does_nothing(self):
+		from jarz_pos.services.invoice_return import _close_netted_courier_rows
+
+		self.assertEqual(_close_netted_courier_rows("ACC-SINV-2026-20622", None), [])

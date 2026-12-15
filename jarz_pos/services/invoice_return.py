@@ -1452,6 +1452,44 @@ def _compensating_courier_transaction(
 		return None
 
 
+def _close_netted_courier_rows(invoice_name: str, compensating_ct: str | None) -> list[str]:
+	"""Close the courier's open rows on this order when, together, they owe nothing.
+
+	A full return whose fee was also reversed leaves "+X, fee F" beside "-X, fee -F":
+	no cash to collect and no fee to pay. Left open, the pair sits on the courier
+	balances screen and in every shift-close carry list with nothing anyone can settle
+	(order 20622, 2026-12-15). No money moves, so there is no Journal Entry; the rows
+	are only marked Settled, with no shift stamp because no drawer was involved.
+
+	Partner rows are left alone: their ``partner_fee`` is billed on its own schedule
+	and the weekly reconciliation reads those rows.
+	"""
+	if not compensating_ct:
+		return []
+	party = frappe.db.get_value("Courier Transaction", compensating_ct, ["party_type", "party"], as_dict=True)
+	if not party:
+		return []
+	rows = frappe.get_all(
+		"Courier Transaction",
+		filters={
+			"reference_invoice": invoice_name,
+			"party_type": party.get("party_type"),
+			"party": party.get("party"),
+			"status": ["!=", "Settled"],
+		},
+		fields=["name", "amount", "shipping_amount", "is_partner_order"],
+	)
+	if len(rows) < 2 or any(int(r.get("is_partner_order") or 0) for r in rows):
+		return []
+	if abs(sum(flt(r.get("amount")) for r in rows)) > _TOL:
+		return []
+	if abs(sum(flt(r.get("shipping_amount")) for r in rows)) > _TOL:
+		return []
+	from jarz_pos.services.courier_carry import mark_settled
+
+	return mark_settled([r["name"] for r in rows])
+
+
 def _compensating_sales_partner_transaction(inv: Any, *, ratio: float, credit_note_name: str) -> str | None:
 	"""Negate the partner's commission row in proportion to what came back."""
 	partner = inv.get("sales_partner")
@@ -2136,6 +2174,7 @@ def run_invoice_return(
 					raise frappe.ValidationError(
 						_("The courier's balance could not be updated for this return. Nothing was posted; try again.")
 					)
+				_close_netted_courier_rows(inv.name, compensating_ct)
 			compensating_spt = _compensating_sales_partner_transaction(
 				inv, ratio=ratio, credit_note_name=cn.name
 			)
