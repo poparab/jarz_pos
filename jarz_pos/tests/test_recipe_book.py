@@ -529,6 +529,9 @@ class TestClassifyRecipe(unittest.TestCase):
 	def test_a_jar_without_a_size_has_no_family(self):
 		self.assertEqual(("jars", None, None), self.rb.classify_recipe("Cookie jar second bake", None))
 
+	def test_tiramisu_bowl_is_filed_under_jars(self):
+		self.assertEqual(("jars", None, None), self.rb.classify_recipe("Tiramisu Bowl", "Bowl"))
+
 	def test_fillings(self):
 		for title, group in [
 			("Cheesecake Mix", "Sub Assemblies"),

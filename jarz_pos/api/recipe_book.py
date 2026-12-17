@@ -232,7 +232,10 @@ PACKAGING_GROUPS = ("packaging", "labels", "consumable")
 
 # Recipe title / item code (case-insensitive) -> category.  Wins over the
 # heuristic below; empty until the heuristic gets one wrong.
-CATEGORY_OVERRIDES: dict[str, str] = {}
+CATEGORY_OVERRIDES: dict[str, str] = {
+	# No size word and no "jar", so the heuristic would file it under fillings.
+	"Tiramisu Bowl": "jars",
+}
 
 # Jarz SOP.category (Select label) -> category key.
 CATEGORY_BY_LABEL = {c["label"]: c["key"] for c in CATEGORIES}

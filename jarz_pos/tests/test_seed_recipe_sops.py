@@ -70,7 +70,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 		from jarz_pos.scripts import seed_recipe_sops as seed
 
 		codes = [r["item_code"] for r in seed.RECIPES if r["item_code"].startswith("Tiramisu")]
-		self.assertEqual(["Tiramisu Large", "Tiramisu Medium", "Tiramisu Small"], sorted(codes))
+		self.assertEqual(["Tiramisu Bowl", "Tiramisu Large", "Tiramisu Medium", "Tiramisu Small"], sorted(codes))
 		self.assertFalse(hasattr(seed, "TIRAMISU_ASSEMBLY"))
 
 	def test_versions_were_bumped_so_the_old_per_size_sops_stay_on_file(self):
@@ -79,7 +79,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 		versions = {
 			r["item_code"]: r["version"] for r in seed.RECIPES if r["item_code"].startswith("Tiramisu")
 		}
-		self.assertEqual({"Tiramisu Large": 5, "Tiramisu Medium": 6, "Tiramisu Small": 4}, versions)
+		self.assertEqual({"Tiramisu Bowl": 1, "Tiramisu Large": 5, "Tiramisu Medium": 6, "Tiramisu Small": 4}, versions)
 
 	def test_all_sizes_share_the_same_steps_word_for_word(self):
 		# The recipe sheet merges SOPs whose steps are identical; the sizes are
@@ -599,6 +599,64 @@ def render_mango(item_code, jars=JARS):
 		uom_map={code: "Kg" for code in qty},
 		name_map={code: code for code in qty},
 	)
+
+
+BOWL_BOM = {
+	"Savoiardi": 0.48,
+	"Coffee beans": 0.139519,
+	"powder sugar": 0.083719,
+	"Cheesecake Mix": 1.0982,
+	"coco powder": 0.01,
+}
+
+
+def render_bowl(bowls):
+	from jarz_pos.scripts import seed_recipe_sops as seed
+	from jarz_pos.services.sop_rendering import render_sop
+
+	return render_sop(
+		seed.TIRAMISU_BOWL_SOP,
+		batches=bowls,
+		units=bowls,
+		component_qty_map=BOWL_BOM,
+		uom_map={code: "Kg" for code in BOWL_BOM},
+		name_map={code: code for code in BOWL_BOM},
+	)
+
+
+class TestTiramisuBowl(unittest.TestCase):
+	def test_registered_with_its_own_steps(self):
+		from jarz_pos.scripts import seed_recipe_sops as seed
+
+		bowl = next(r for r in seed.RECIPES if r["item_code"] == "Tiramisu Bowl")
+		medium = next(r for r in seed.RECIPES if r["item_code"] == "Tiramisu Medium")
+		# Different steps, so the recipe sheet never merges it into the jars.
+		self.assertNotEqual(bowl["steps"], medium["steps"])
+
+	def test_coffee_shares_use_all_the_sweet_coffee(self):
+		from jarz_pos.scripts import seed_recipe_sops as seed
+
+		self.assertAlmostEqual(
+			seed.BOWL_CREAM_COFFEE_FACTOR + seed.BOWL_SAVOIARDI_COFFEE_FACTOR, 3.6, places=6
+		)
+
+	def test_every_token_resolves(self):
+		self.assertEqual([], render_bowl(1)["unresolved_tokens"])
+
+	def test_one_bowl_is_17_jars_of_cream_and_20_jars_of_soak(self):
+		steps = render_bowl(1)["steps"]
+		self.assertIn("Brew 139.5 g of coffee grinds", steps[0]["instruction_html"])
+		cream = steps[2]["instruction_html"]
+		self.assertIn("Mix 91.8 g of the sweet coffee into 1098.2 g of cheesecake mix = 1190 g of cream", cream)
+		self.assertIn("(410.5 g) is for the savoiardi", cream)
+		build = steps[3]["instruction_html"]
+		self.assertIn("Layer 1: 240 g savoiardi soaked with 205.2 g coffee, then 595 g cream", build)
+		self.assertIn("Dust 10 g cocoa on top", build)
+
+	def test_build_step_is_per_bowl_whatever_the_run(self):
+		build = render_bowl(3)["steps"][3]["instruction_html"]
+		self.assertIn("Layer 1: 240 g savoiardi soaked with 205.2 g coffee, then 595 g cream", build)
+		self.assertIn("Mix 275.4 g", render_bowl(3)["steps"][2]["instruction_html"])
 
 
 class TestMangoOneBowl(unittest.TestCase):

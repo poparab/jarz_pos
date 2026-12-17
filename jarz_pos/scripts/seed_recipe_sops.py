@@ -1002,6 +1002,94 @@ TIRAMISU_SOPS: list[dict[str, Any]] = [
 	build_tiramisu_sop(item_code, portions) for item_code, portions in TIRAMISU_JAR_PORTIONS.items()
 ]
 
+# The Tiramisu Bowl (B2B, owner 2026-12-17; item and BOM from setup/bowl_setup):
+# the cream of 17 Medium jars, the savoiardi soak of 20 Medium jars, 480 g of
+# savoiardi in two layers of 240 g, 10 g cocoa.  Same coffee method as the jars
+# (brew 1:5, liquid 3 x grinds, sugar 20 % of the liquid), but the split of the
+# sweet coffee differs, so the factors on the bowl's grinds line are:
+#
+#   grinds per bowl = 7.201 g x (17 x 0.75 + 20 x 2.85) / 3.6 = 7.201 x 19.375
+#   into the cream  = 17 x 0.75 / 19.375 = 0.658 x the grinds  (about 92 g)
+#   onto savoiardi  = 20 x 2.85 / 19.375 = 2.942 x the grinds  (about 410 g)
+#
+# 0.658 + 2.942 = 3.6 = liquid 3 + sugar 0.6, so the two shares use up all the
+# sweet coffee.  The bowl's steps differ from the jars', so get_recipe_sheet
+# never merges it into the jar sheet.
+BOWL_CREAM_COFFEE_FACTOR = 0.658
+BOWL_SAVOIARDI_COFFEE_FACTOR = 2.942
+_BOWL_CREAM_COFFEE = f"{{{{item:Coffee beans|grams|x{BOWL_CREAM_COFFEE_FACTOR}}}}}"
+_BOWL_SAVOIARDI_COFFEE = f"{{{{item:Coffee beans|grams|x{BOWL_SAVOIARDI_COFFEE_FACTOR}}}}}"
+_BOWL_CREAM = f"{{{{item:Cheesecake Mix+Coffee beans*{BOWL_CREAM_COFFEE_FACTOR}|grams}}}}"
+_BOWL_LAYER_SAVOIARDI = "{{item:Savoiardi|grams|x0.5|each}}"
+_BOWL_LAYER_COFFEE = f"{{{{item:Coffee beans|grams|x{BOWL_SAVOIARDI_COFFEE_FACTOR / 2:g}|each}}}}"
+_BOWL_HALF_CREAM = f"{{{{item:Cheesecake Mix+Coffee beans*{BOWL_CREAM_COFFEE_FACTOR}|grams|x0.5|each}}}}"
+_BOWL_COCOA = "{{item:coco powder|grams|each}}"
+
+TIRAMISU_BOWL_STEPS: list[dict[str, Any]] = [
+	dict(TIRAMISU_STEPS[0]),  # Brew the coffee: same method, bowl quantities
+	dict(TIRAMISU_STEPS[1]),  # Sweeten the coffee
+	{
+		"title": "Make the cream",
+		"instruction": (
+			f"Mix {_BOWL_CREAM_COFFEE} of the sweet coffee into {_MIX} of "
+			f"cheesecake mix = {_BOWL_CREAM} of cream. The rest of the sweet "
+			f"coffee ({_BOWL_SAVOIARDI_COFFEE}) is for the savoiardi.\n"
+			f"اخلط {_BOWL_CREAM_COFFEE} من القهوة المحلاة مع {_MIX} خليط تشيز "
+			f"كيك = {_BOWL_CREAM} كريمة. باقي القهوة المحلاة "
+			f"({_BOWL_SAVOIARDI_COFFEE}) للسافوياردي."
+		),
+		"duration_mins": 10,
+		"scaling_mode": "Fixed",
+		"requires_confirmation": 1,
+	},
+	{
+		"title": "Build each bowl",
+		"instruction": (
+			f"Layer 1: {_BOWL_LAYER_SAVOIARDI} savoiardi soaked with "
+			f"{_BOWL_LAYER_COFFEE} coffee, then {_BOWL_HALF_CREAM} cream. "
+			f"Layer 2: {_BOWL_LAYER_SAVOIARDI} savoiardi soaked with "
+			f"{_BOWL_LAYER_COFFEE} coffee, then {_BOWL_HALF_CREAM} cream. "
+			f"Dust {_BOWL_COCOA} cocoa on top.\n"
+			f"الطبقة 1: {_BOWL_LAYER_SAVOIARDI} سافوياردي متغمس في "
+			f"{_BOWL_LAYER_COFFEE} قهوة، بعدين {_BOWL_HALF_CREAM} كريمة. "
+			f"الطبقة 2: {_BOWL_LAYER_SAVOIARDI} سافوياردي متغمس في "
+			f"{_BOWL_LAYER_COFFEE} قهوة، بعدين {_BOWL_HALF_CREAM} كريمة. "
+			f"رش {_BOWL_COCOA} كاكاو على الوش."
+		),
+		"duration_mins": 5,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	},
+	{
+		"title": "Close and chill",
+		"instruction": (
+			"Close each bowl and keep it in the fridge. It ships in a 30*30 carton.\n"
+			"اقفل كل بول و حطه في التلاجة. بيتشحن في كرتونة 30*30."
+		),
+		"duration_mins": 1,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	},
+]
+
+TIRAMISU_BOWL_SOP: dict[str, Any] = {
+	"item_code": "Tiramisu Bowl",
+	"version": 1,
+	"yield_percent": 100,
+	"prep_time_mins": 40,
+	"equipment": "Coffee brewer, scales, mixing bowl, serving bowls",
+	"notes": (
+		"Tiramisu Bowl per the owner, 2026-12-17 (B2B only). One bowl = the cream "
+		"of 17 Medium jars + the savoiardi soak of 20 Medium jars, 480 g of "
+		"savoiardi in two layers of 240 g, 10 g cocoa. Same coffee method as the "
+		"jars: grinds to water 1:5, liquid = 3 x grinds, sugar = 20% of the "
+		"liquid. Of the sweet coffee, 0.658 x the grinds goes into the cream and "
+		"2.942 x the grinds soaks the savoiardi. Every figure in the steps comes "
+		"from the bowl BOM."
+	),
+	"steps": TIRAMISU_BOWL_STEPS,
+}
+
 # The Mango jars, per the owner's recipe of 2026-11-09 (BOMs Mango Large-003 /
 # Medium-003 / Small-002): mango mix + cheesecake mix + savoiardi, part of the
 # mango stirred into the cream.  The owner's figures per jar:
@@ -1106,6 +1194,7 @@ RECIPES: list[dict[str, Any]] = [
 	CHOCOLATE_GANACHE,
 	COCOA_SOAK_SYRUP,
 	*TIRAMISU_SOPS,
+	TIRAMISU_BOWL_SOP,
 	*MOLTEN_SOPS,
 	*MANGO_SOPS,
 ]
