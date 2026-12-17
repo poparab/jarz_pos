@@ -22,6 +22,7 @@ from jarz_pos.utils.access_control import (
 	ensure_open_shift_for_invoice,
 	ensure_profile_scoped_invoice_access,
 )
+from jarz_pos.utils.credit_utils import is_credit_intent_doc
 from jarz_pos.utils.invoice_utils import normalize_woo_order_id, resolve_woo_order_id
 
 # ---------------------------------------------------------------------------
@@ -545,6 +546,23 @@ def pay_invoice(
 			ensure_open_shift_for_invoice(inv, action_label="registering a payment")
 		if inv.docstatus != 1:
 			frappe.throw("Invoice must be submitted before registering payment")
+
+		# A credit (on-account) order is never paid through this endpoint. The
+		# shop's money arrives later through ``api/credit.record_credit_payment``
+		# (credit account screen); a shop that pays at the door after all goes
+		# through ``change_payment_collection_method`` first. A tap here used to
+		# post a till payment the courier never collected (#24055, 2026-12-17:
+		# 3,128 booked to the Nasr city drawer at night, order still in New),
+		# which marks the debt Paid and inflates the drawer's expected cash.
+		if is_credit_intent_doc(inv):
+			frappe.throw(
+				frappe._(
+					"Order {0} is on Credit (on account), so a payment cannot be registered here. "
+					"Record the shop's payment from its credit account, or change the payment "
+					"method to Cash first if the shop is paying at the door."
+				).format(inv.name),
+				title=frappe._("Credit order"),
+			)
 
 		# Always re-read the latest outstanding from the database to avoid cache/stale values
 		try:

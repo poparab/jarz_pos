@@ -315,6 +315,54 @@ class TestPayInvoiceIdempotency(unittest.TestCase):
 		mock_frappe.new_doc.assert_not_called()
 
 
+class TestPayInvoiceRefusesCreditOrders(unittest.TestCase):
+	"""A credit (on-account) order is never paid through ``pay_invoice``.
+
+	#24055 (2026-12-17): a Credit order still in New got a Cash tap that booked
+	3,128 to the branch drawer although no cash was collected, marking the
+	shop's debt Paid. The shop pays through the credit account; a door payment
+	changes the method to Cash first.
+	"""
+
+	_frappe = TestPayInvoiceIdempotency._frappe
+
+	def _credit_frappe(self, mock_frappe, method):
+		self._frappe(mock_frappe)
+		mock_frappe.get_doc.return_value.custom_payment_method = method
+		mock_frappe._.side_effect = lambda s: s
+		return mock_frappe
+
+	@patch("jarz_pos.api.invoices._clear_awaiting_payment_flag")
+	@patch("jarz_pos.api.invoices.ensure_open_shift_for_invoice")
+	@patch("jarz_pos.api.invoices.ensure_profile_scoped_invoice_access")
+	@patch("jarz_pos.api.invoices.frappe")
+	def test_every_mode_is_refused_on_a_credit_order(self, mock_frappe, _scope, _shift, _flag):
+		from jarz_pos.api.invoices import pay_invoice
+
+		for method in ("Credit", "on account"):
+			for mode in ("cash", "instapay", "wallet"):
+				with self.subTest(method=method, mode=mode):
+					self._credit_frappe(mock_frappe, method)
+					with self.assertRaises(Exception) as exc:
+						pay_invoice("ACC-SINV-0001", mode, pos_profile="Dokki")
+					self.assertIn("Credit", str(exc.exception))
+					mock_frappe.new_doc.assert_not_called()
+
+	@patch("jarz_pos.api.invoices._clear_awaiting_payment_flag")
+	@patch("jarz_pos.api.invoices.ensure_open_shift_for_invoice")
+	@patch("jarz_pos.api.invoices.ensure_profile_scoped_invoice_access")
+	@patch("jarz_pos.api.invoices.frappe")
+	def test_a_cash_order_is_not_refused(self, mock_frappe, _scope, _shift, _flag):
+		from jarz_pos.api.invoices import pay_invoice
+
+		self._credit_frappe(mock_frappe, "Cash")
+		self._frappe(mock_frappe, existing_rows=[{"name": "ACC-PAY-0001", "paid_amount": 480.0}])
+		mock_frappe.get_doc.return_value.custom_payment_method = "Cash"
+
+		result = pay_invoice("ACC-SINV-0001", "cash", pos_profile="Dokki")
+		self.assertEqual(result["payment_entry"], "ACC-PAY-0001")
+
+
 class TestPayInvoiceKashier(unittest.TestCase):
 	"""A line manager records a Kashier payment-link payment on an unpaid order.
 
