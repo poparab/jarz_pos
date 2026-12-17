@@ -60,6 +60,11 @@ from jarz_pos.constants import DEFAULT_UOM, ROLES
 from jarz_pos.services import production_planning as planning
 from jarz_pos.services import subassembly_planning as bases
 
+#: Finished, sellable groups that are never a "base" sub-assembly. Jars plus the
+#: B2B Tiramisu Bowl ("Bowl"), which is not part of the morning jar mix plan
+#: (so it is deliberately NOT in FINISHED_GOODS_GROUPS) but must stay off Bases.
+NON_BASE_FINISHED_GROUPS = FINISHED_GOODS_GROUPS + ("Bowl",)
+
 PLAN_DOCTYPE = "Jarz Production Plan"
 PLAN_LINE_DOCTYPE = "Jarz Production Plan Line"
 SOP_DOCTYPE = "Jarz SOP"
@@ -184,7 +189,7 @@ def _resolve_base_rows(company: str, search: str | None) -> list[dict[str, Any]]
 	the mix is a planning quantity, not a stocked thing.
 	"""
 	rows = planning.exclude_phantom_rows(planning._resolve_producible_rows(company, search))
-	return [row for row in rows if row.get("item_group") not in FINISHED_GOODS_GROUPS]
+	return [row for row in rows if row.get("item_group") not in NON_BASE_FINISHED_GROUPS]
 
 
 def _resolve_mix_item() -> str:

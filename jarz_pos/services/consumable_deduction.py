@@ -14,6 +14,11 @@ Items deducted per "B2B Supply" order — the jars ship in cartons, so NO covier
 colored bag or Nylon Inside bag:
   - B2B Carton      : ceil(medium_qty / 12 + large_qty / 8 + small_qty / 20)
 
+Tiramisu Bowls (Item Group "Bowl", B2B product) ship one per "30*30 carton", on
+either path and ADDITIVE to the jar lines above: 1 x "30*30 carton" per bowl.
+Bowls never count in the covier / bag / B2B Carton formulas, and an order of
+bowls only is deducted too (it no longer returns early).
+
 Stock is deducted from the shipping branch's own warehouse first (the
 ``custom_kanban_profile`` POS Profile's warehouse, see ``_get_branch_warehouse``
 — since late October 2026 the branches hold and count their consumables), and
@@ -110,6 +115,8 @@ _COUVERT_ITEM = "covier"
 _COLORED_BAG_ITEM = "colored bag"
 _NYLON_BAG_ITEM = "Nylon Inside bag"
 _B2B_CARTON_ITEM = "B2B Carton"
+#: The carton one Tiramisu Bowl ships in (Item Group "Consumable"); 1 per bowl.
+_BOWL_CARTON_ITEM = "30*30 carton"
 
 #: ``Sales Invoice.custom_order_purpose`` of a wholesale order: its jars ship in
 #: cartons, not in retail bags.
@@ -194,6 +201,7 @@ def _log_daily(title: str, header: str, line: str) -> None:
 _SMALL_GROUPS = {"Small"}
 _MEDIUM_GROUPS = {"Medium", "Meduim"}  # second spelling is a known data typo
 _LARGE_GROUPS = {"Large"}
+_BOWL_GROUPS = {"Bowl"}
 
 
 # ---------------------------------------------------------------------------
@@ -231,13 +239,14 @@ def deduct_consumables_on_ofd(doc: Any, method: str | None = None) -> None:
 
 		small_qty, medium_qty, large_qty = _calc_jar_quantities(doc)
 		requested = _requested_consumables(
+			bowl_qty=_calc_bowl_quantity(doc),
 			small_qty=small_qty,
 			medium_qty=medium_qty,
 			large_qty=large_qty,
 			is_b2b=_is_b2b_supply(doc),
 		)
 		if not requested:
-			return  # no jars in this order — nothing to deduct
+			return  # no jars or bowls in this order — nothing to deduct
 
 		company = str(getattr(doc, "company", "") or "").strip()
 		if not company:
@@ -326,6 +335,15 @@ def _calc_jar_quantities(doc: Any) -> tuple[float, float, float]:
 	return small_qty, medium_qty, large_qty
 
 
+def _calc_bowl_quantity(doc: Any) -> float:
+	"""Total Tiramisu Bowl qty on the invoice (Item Group "Bowl")."""
+	total = 0.0
+	for item in getattr(doc, "items", []):
+		if str(getattr(item, "item_group", "") or "").strip() in _BOWL_GROUPS:
+			total += float(getattr(item, "qty", 0) or 0)
+	return total
+
+
 def _is_b2b_supply(doc: Any) -> bool:
 	"""Whether the invoice is a wholesale ("B2B Supply") order."""
 	purpose = str(getattr(doc, "custom_order_purpose", "") or "").strip()
@@ -345,12 +363,31 @@ def _requested_consumables(
 	medium_qty: float,
 	large_qty: float,
 	is_b2b: bool,
+	bowl_qty: float = 0.0,
 ) -> list[tuple[str, float]]:
-	"""The ``(item_code, qty)`` lines to issue for one order; ``[]`` for no jars.
+	"""The ``(item_code, qty)`` lines to issue for one order; ``[]`` for no jars or bowls.
 
 	Retail: one covier per jar, bags by the jars each bag holds per size, one
-	Nylon Inside bag per colored bag.  B2B Supply: cartons only.
+	Nylon Inside bag per colored bag.  B2B Supply: cartons only.  Bowls add one
+	"30*30 carton" each on both paths and are not jars for any formula above.
 	"""
+	bowl_qty = max(0.0, float(bowl_qty or 0))
+	lines = _requested_jar_consumables(
+		small_qty=small_qty, medium_qty=medium_qty, large_qty=large_qty, is_b2b=is_b2b
+	)
+	if bowl_qty > 0:
+		lines.append((_BOWL_CARTON_ITEM, bowl_qty))
+	return lines
+
+
+def _requested_jar_consumables(
+	*,
+	small_qty: float,
+	medium_qty: float,
+	large_qty: float,
+	is_b2b: bool,
+) -> list[tuple[str, float]]:
+	"""The jar-driven lines (covier/bags, or B2B Carton); ``[]`` for no jars."""
 	small_qty = max(0.0, float(small_qty or 0))
 	medium_qty = max(0.0, float(medium_qty or 0))
 	large_qty = max(0.0, float(large_qty or 0))

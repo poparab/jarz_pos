@@ -660,6 +660,30 @@ class TestDeductRoutesByOrderPurpose(unittest.TestCase):
 		doc = _invoice(items=[_jar_line("Small", 1)])
 		self.assertEqual(self._lines_sent(doc)["covier"], 1)
 
+	def test_bowl_only_order_deducts_one_30x30_carton_per_bowl(self):
+		for purpose in ("B2B Supply", None):
+			doc = _invoice(items=[_jar_line("Bowl", 3)], order_purpose=purpose)
+			self.assertEqual(self._lines_sent(doc), {"30*30 carton": 3})
+
+	def test_bowls_are_additive_and_not_counted_as_jars(self):
+		doc = _invoice(items=[_jar_line("Medium", 12), _jar_line("Bowl", 2)], order_purpose="B2B Supply")
+		self.assertEqual(self._lines_sent(doc), {"B2B Carton": 1, "30*30 carton": 2})
+		doc = _invoice(items=[_jar_line("Medium", 3), _jar_line("Bowl", 2)])
+		self.assertEqual(
+			self._lines_sent(doc),
+			{"covier": 3, "colored bag": 1, "Nylon Inside bag": 1, "30*30 carton": 2},
+		)
+
+	def test_calc_bowl_quantity_and_jar_quantities_ignore_each_other(self):
+		doc = _invoice(items=[_jar_line("Bowl", 2), _jar_line("Large", 1), _jar_line("Bowl", 1)])
+		self.assertEqual(cd._calc_bowl_quantity(doc), 3.0)
+		self.assertEqual(cd._calc_jar_quantities(doc), (0.0, 0.0, 1.0))
+
+	def test_requested_consumables_without_bowls_is_unchanged(self):
+		self.assertEqual(
+			cd._requested_consumables(small_qty=0, medium_qty=0, large_qty=0, is_b2b=True, bowl_qty=0), []
+		)
+
 	def test_b2b_carton_issues_from_its_own_resolved_warehouse(self):
 		"""B2B Carton is Packaging: the shared router sends it to Raw Material - J."""
 		se = _FakeStockEntry()

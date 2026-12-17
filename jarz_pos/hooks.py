@@ -174,6 +174,9 @@ after_migrate = [
 	# label and 2/3-of-Medium BOM per flavour. Create-only. Must run BEFORE
 	# b2b_pricing, which prices the Small items it creates on the same migrate.
 	"jarz_pos.setup.small_jar_setup.ensure_small_jar_setup",
+	# The B2B-only Tiramisu Bowl: item group "Bowl", container, item and BOM.
+	# Create-only; must also run BEFORE b2b_pricing, which prices it at 750.
+	"jarz_pos.setup.bowl_setup.ensure_bowl_setup",
 	# Seed the B2B base rates (Large 92 / Medium 77 / Small 30) on the "B2B Selling" list, in
 	# the same two layers. Also after b2b_master_data, which creates that list.
 	# CREATE-ONLY on purpose — the exact opposite of employee_pricing above: a B2B

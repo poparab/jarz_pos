@@ -1,4 +1,4 @@
-"""B2B base price list: every large jar 92, every medium jar 77, every small jar 30 — seeded, not enforced.
+"""B2B base price list: every large jar 92, every medium jar 77, every small jar 30, the Tiramisu Bowl 750 — seeded, not enforced.
 
 WHY this exists
 ---------------
@@ -70,12 +70,15 @@ B2B_SUPPLY_PURPOSE = "B2B Supply"
 LARGE_RATE = 92.0
 MEDIUM_RATE = 77.0
 SMALL_RATE = 30.0
+#: The Tiramisu Bowl (item group "Bowl", ``setup/bowl_setup``): B2B only, 750 EGP.
+BOWL_RATE = 750.0
 
 #: Item Groups per size. Large/Medium mirror ``setup/employee_pricing``; Small
 #: has no counterpart there (no staff price for Small yet, by the owner's call).
 _LARGE_GROUPS = ("Large",)
 _MEDIUM_GROUPS = ("Medium", "Meduim")
 _SMALL_GROUPS = ("Small",)
+_BOWL_GROUPS = ("Bowl",)
 
 #: Float comparison tolerance — money here is whole piastres, so anything under
 #: half a piastre is "the same value" and must not count as drift.
@@ -286,7 +289,7 @@ def _report_realignment(log):
 		return
 	message = (
 		f"B2B base price list realigned (Large={LARGE_RATE}, Medium={MEDIUM_RATE}, "
-		f"Small={SMALL_RATE}): " + "; ".join(log["updated"])
+		f"Small={SMALL_RATE}, Bowl={BOWL_RATE}): " + "; ".join(log["updated"])
 	)
 	_logger().warning(message)
 	try:
@@ -296,7 +299,7 @@ def _report_realignment(log):
 
 
 def ensure_b2b_base_prices(realign=False):
-	"""Seed the B2B base rates (Large 92 / Medium 77 / Small 30) on the "B2B Selling" list.
+	"""Seed the B2B base rates (Large 92 / Medium 77 / Small 30 / Bowl 750) on the "B2B Selling" list.
 
 	Registered on ``after_migrate`` with the default ``realign=False``: it creates
 	what is missing and NEVER overwrites an existing rate, so a manager's pricing
@@ -315,6 +318,7 @@ def ensure_b2b_base_prices(realign=False):
 		"large_items": 0,
 		"medium_items": 0,
 		"small_items": 0,
+		"bowl_items": 0,
 		"category_rates_created": 0,
 		"category_rates_updated": 0,
 		"item_prices_created": 0,
@@ -344,8 +348,9 @@ def ensure_b2b_base_prices(realign=False):
 		large_groups = _existing_item_groups(_LARGE_GROUPS)
 		medium_groups = _existing_item_groups(_MEDIUM_GROUPS)
 		small_groups = _existing_item_groups(_SMALL_GROUPS)
-		all_groups = _LARGE_GROUPS + _MEDIUM_GROUPS + _SMALL_GROUPS
-		for missing in set(all_groups) - set(large_groups + medium_groups + small_groups):
+		bowl_groups = _existing_item_groups(_BOWL_GROUPS)
+		all_groups = _LARGE_GROUPS + _MEDIUM_GROUPS + _SMALL_GROUPS + _BOWL_GROUPS
+		for missing in set(all_groups) - set(large_groups + medium_groups + small_groups + bowl_groups):
 			summary["skipped"].append(f"Item Group '{missing}' does not exist")
 
 		# Layer 1: the category rates. Written first because they are the layer that
@@ -356,14 +361,18 @@ def ensure_b2b_base_prices(realign=False):
 			_ensure_category_rate(group, MEDIUM_RATE, realign, log, summary)
 		for group in small_groups:
 			_ensure_category_rate(group, SMALL_RATE, realign, log, summary)
+		for group in bowl_groups:
+			_ensure_category_rate(group, BOWL_RATE, realign, log, summary)
 
 		# Layer 2: per-item prices for everything that exists today.
 		large_items = _items_for_groups(large_groups)
 		medium_items = _items_for_groups(medium_groups)
 		small_items = _items_for_groups(small_groups)
+		bowl_items = _items_for_groups(bowl_groups)
 		summary["large_items"] = len(large_items)
 		summary["medium_items"] = len(medium_items)
 		summary["small_items"] = len(small_items)
+		summary["bowl_items"] = len(bowl_items)
 
 		for code in large_items:
 			_ensure_item_price(code, LARGE_RATE, currency, realign, log, summary)
@@ -371,12 +380,15 @@ def ensure_b2b_base_prices(realign=False):
 			_ensure_item_price(code, MEDIUM_RATE, currency, realign, log, summary)
 		for code in small_items:
 			_ensure_item_price(code, SMALL_RATE, currency, realign, log, summary)
+		for code in bowl_items:
+			_ensure_item_price(code, BOWL_RATE, currency, realign, log, summary)
 
 		logger.info(
 			f"B2B pricing resolved {summary['large_items']} large item(s) in {large_groups} "
 			f"@ {LARGE_RATE}, {summary['medium_items']} medium item(s) in {medium_groups} "
-			f"@ {MEDIUM_RATE} and {summary['small_items']} small item(s) in {small_groups} "
-			f"@ {SMALL_RATE} (realign={bool(realign)})"
+			f"@ {MEDIUM_RATE}, {summary['small_items']} small item(s) in {small_groups} "
+			f"@ {SMALL_RATE} and {summary['bowl_items']} bowl item(s) in {bowl_groups} "
+			f"@ {BOWL_RATE} (realign={bool(realign)})"
 		)
 
 		if log["created"]:

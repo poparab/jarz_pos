@@ -1122,11 +1122,11 @@ def _validate_policy_price_list_coverage(
 
 
 #: Item groups that may only be sold at a price a price list backs. The Small
-#: (147 ml) jar is a B2B sample product priced on "B2B Selling" and has no retail
-#: price, so on a Standard order its rate would come from the client -- the POS
-#: shows 0 -- and book a free jar. Refused in _process_regular_item instead; an
+#: (147 ml) jar and the Tiramisu Bowl ("Bowl", 750) are B2B products priced on
+#: "B2B Selling" with no retail price, so on a Standard order their rate would
+#: come from the client -- the POS shows 0 -- and book a free item. Refused in _process_regular_item instead; an
 #: explicit rate override or a 100%-discount (free sample) order is still allowed.
-PRICE_LIST_ONLY_ITEM_GROUPS = frozenset({"Small"})
+PRICE_LIST_ONLY_ITEM_GROUPS = frozenset({"Small", "Bowl"})
 
 
 def _resolve_item_rate_with_provenance(

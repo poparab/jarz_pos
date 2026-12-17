@@ -43,11 +43,13 @@ from jarz_pos.utils.return_state import not_fully_returned_sql
 _SMALL_GROUPS: set[str] = {"Small"}
 _MEDIUM_GROUPS: set[str] = {"Medium", "Meduim"}
 _LARGE_GROUPS: set[str] = {"Large"}
+_BOWL_GROUPS: set[str] = {"Bowl"}
 
 _TYPE_BUNDLE = "Bundle"
 _TYPE_SMALL = "Small"
 _TYPE_MEDIUM = "Medium"
 _TYPE_LARGE = "Large"
+_TYPE_BOWL = "Bowl"
 
 
 def _ensure_jarz_manager() -> None:
@@ -97,7 +99,9 @@ def _get_bom_costs(item_codes: list[str]) -> dict[str, float]:
 
 
 _TYPE_ORDER = [_TYPE_BUNDLE, _TYPE_SMALL, _TYPE_MEDIUM, _TYPE_LARGE]
-_ALL_SIZE_GROUPS = tuple(sorted(_SMALL_GROUPS | _MEDIUM_GROUPS | _LARGE_GROUPS))
+# Bowl is counted but is not in _TYPE_ORDER: its by_product_type row is appended
+# only when a bowl sold, so the fixed four-row shape is unchanged otherwise.
+_ALL_SIZE_GROUPS = tuple(sorted(_SMALL_GROUPS | _MEDIUM_GROUPS | _LARGE_GROUPS | _BOWL_GROUPS))
 # ``IN ()`` is a syntax error, so an empty bundle list is sent as a code no item has.
 _NO_CODE = "__jarz_no_item__"
 
@@ -229,6 +233,8 @@ def _intrinsic_type(item_group: str) -> str | None:
 		return _TYPE_MEDIUM
 	if item_group in _LARGE_GROUPS:
 		return _TYPE_LARGE
+	if item_group in _BOWL_GROUPS:
+		return _TYPE_BOWL
 	return None
 
 
@@ -319,7 +325,7 @@ def get_product_analytics(
 
 	# ── Aggregation accumulators ─────────────────────────────────────────
 	type_agg: dict[str, dict[str, float]] = {
-		t: {"units": 0.0, "revenue": 0.0, "cost": 0.0} for t in _TYPE_ORDER
+		t: {"units": 0.0, "revenue": 0.0, "cost": 0.0} for t in _TYPE_ORDER + [_TYPE_BOWL]
 	}
 	product_agg: dict[str, dict[str, Any]] = {}
 	bundle_comp: dict[str, dict[str, Any]] = {}
@@ -403,8 +409,10 @@ def get_product_analytics(
 
 	# ── by_product_type ──────────────────────────────────────────────────
 	by_product_type = []
-	for ptype in _TYPE_ORDER:
+	for ptype in _TYPE_ORDER + [_TYPE_BOWL]:
 		agg = type_agg[ptype]
+		if ptype == _TYPE_BOWL and not (agg["units"] or agg["revenue"]):
+			continue
 		revenue = agg["revenue"]
 		cost = agg["cost"]
 		profit = revenue - cost
@@ -429,7 +437,7 @@ def get_product_analytics(
 			{
 				"item_code": p["item_code"],
 				"item_name": p["item_name"],
-				# Lines without a size group only ever appear inside bundles.
+				# Lines without a size/bowl group only ever appear inside bundles.
 				"type": p["type"] or _TYPE_BUNDLE,
 				"total_qty": round(p["total_qty"], 2),
 				"total_revenue": round(revenue, 2),
