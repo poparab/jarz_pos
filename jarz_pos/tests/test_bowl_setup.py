@@ -39,6 +39,10 @@ class _Site:
 			return name in self.items
 		if doctype == "BOM":
 			return bool(self.boms)
+		if doctype == "POS Item Group":
+			return any(
+				r.item_group == "Bowl" for p in self.profiles.values() for r in p.item_groups
+			)
 		return False
 
 	def get_value(self, doctype, name=None, fieldname=None, as_dict=False, **kw):
@@ -137,12 +141,29 @@ class TestEnsureBowlSetup(unittest.TestCase):
 		for profile in site.profiles.values():
 			profile.save.assert_not_called()
 
-	def test_profiles_are_not_rewired_when_the_group_already_exists(self):
+	def test_profiles_are_not_rewired_when_one_already_carries_bowl(self):
+		# A manager took Bowl off P2: the next migrate must not put it back.
+		site = _Site(groups=("Finished Goods", "Packaging", "Bowl"))
+		site.profiles["P1"].item_groups.append(SimpleNamespace(item_group="Bowl"))
+		_run(site)
+		self.assertEqual(site.profiles["P2"].item_groups, [])
+		for profile in site.profiles.values():
+			profile.save.assert_not_called()
+
+	def test_profiles_wired_on_retry_when_creating_run_never_wired(self):
+		# The group exists but no profile has Bowl (the creating run failed early).
 		site = _Site(groups=("Finished Goods", "Packaging", "Bowl"))
 		_run(site)
 		for profile in site.profiles.values():
-			self.assertEqual(profile.item_groups, [])
-			profile.save.assert_not_called()
+			self.assertEqual([r.item_group for r in profile.item_groups], ["Bowl"])
+
+	def test_one_profile_failing_does_not_stop_the_others(self):
+		site = _Site(profiles=("P1", "P2"))
+		site.profiles["P1"].save.side_effect = RuntimeError("locked")
+		log, _ = _run(site)
+		self.assertEqual([r.item_group for r in site.profiles["P2"].item_groups], ["Bowl"])
+		site.profiles["P2"].save.assert_called_once()
+		self.assertTrue(any("P1" in f for f in log["failed"]))
 
 	def test_bom_skipped_when_a_material_is_missing(self):
 		site = _Site(items=("Savoiardi", "Coffee beans"))

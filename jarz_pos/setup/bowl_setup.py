@@ -261,12 +261,21 @@ def _ensure_bowl_bom(company, log):
 def _wire_profiles(log):
 	"""Put Bowl on every enabled POS Profile (a bowl can go out from any profile)."""
 	for profile in frappe.get_all("POS Profile", filters={"disabled": 0}, pluck="name"):
-		doc = frappe.get_doc("POS Profile", profile)
-		if any(r.item_group == BOWL_GROUP for r in doc.get("item_groups") or []):
-			continue
-		doc.append("item_groups", {"item_group": BOWL_GROUP})
-		doc.save(ignore_permissions=True)
-		log["created"].append(f"POS Profile {profile}: + {BOWL_GROUP}")
+		# One profile failing to save must not leave the others unwired.
+		try:
+			doc = frappe.get_doc("POS Profile", profile)
+			if any(r.item_group == BOWL_GROUP for r in doc.get("item_groups") or []):
+				continue
+			doc.append("item_groups", {"item_group": BOWL_GROUP})
+			doc.save(ignore_permissions=True)
+			log["created"].append(f"POS Profile {profile}: + {BOWL_GROUP}")
+		except Exception as exc:
+			log["failed"].append(f"POS Profile {profile}: {exc}")
+			_logger().error(f"Bowl wiring failed for POS Profile {profile}", exc_info=True)
+
+
+def _bowl_on_any_profile():
+	return bool(frappe.db.exists("POS Item Group", {"item_group": BOWL_GROUP, "parenttype": "POS Profile"}))
 
 
 def ensure_bowl_setup():
@@ -277,25 +286,35 @@ def ensure_bowl_setup():
 		company = _company()
 		group_created = _ensure_item_group(log)
 
-		# The container lives next to the glass jars: same group, same store.
-		_ensure_material(
-			CONTAINER_ITEM,
-			_group_like(CONTAINER_WAREHOUSE_SOURCE, PACKAGING_GROUP),
-			"Container (bowl) for the Tiramisu Bowl",
-			company,
-			_default_warehouse(CONTAINER_WAREHOUSE_SOURCE, company),
-			log,
-			valuation_rate=CONTAINER_VALUATION_RATE,
-		)
+		# Each material on its own: one that cannot be created must not stop the
+		# rest (the BOM step then skips itself while the container is missing).
+		try:
+			# The container lives next to the glass jars: same group, same store.
+			_ensure_material(
+				CONTAINER_ITEM,
+				_group_like(CONTAINER_WAREHOUSE_SOURCE, PACKAGING_GROUP),
+				"Container (bowl) for the Tiramisu Bowl",
+				company,
+				_default_warehouse(CONTAINER_WAREHOUSE_SOURCE, company),
+				log,
+				valuation_rate=CONTAINER_VALUATION_RATE,
+			)
+		except Exception as exc:
+			log["failed"].append(f"{CONTAINER_ITEM}: {exc}")
+			logger.error("Bowl container setup failed", exc_info=True)
 
-		_ensure_material(
-			SHIPPING_CARTON_ITEM,
-			_group_like(CONSUMABLE_WAREHOUSE_SOURCE, CONSUMABLE_GROUP),
-			SHIPPING_CARTON_ITEM,
-			company,
-			_default_warehouse(CONSUMABLE_WAREHOUSE_SOURCE, company),
-			log,
-		)
+		try:
+			_ensure_material(
+				SHIPPING_CARTON_ITEM,
+				_group_like(CONSUMABLE_WAREHOUSE_SOURCE, CONSUMABLE_GROUP),
+				SHIPPING_CARTON_ITEM,
+				company,
+				_default_warehouse(CONSUMABLE_WAREHOUSE_SOURCE, company),
+				log,
+			)
+		except Exception as exc:
+			log["failed"].append(f"{SHIPPING_CARTON_ITEM}: {exc}")
+			logger.error("Bowl carton setup failed", exc_info=True)
 
 		# One savepoint for item + BOM: a BOM that cannot be built must not leave
 		# a half-made bowl behind.
@@ -308,7 +327,10 @@ def ensure_bowl_setup():
 			log["failed"].append(f"{BOWL_ITEM}: {exc}")
 			logger.error("Bowl item/BOM setup failed", exc_info=True)
 
-		if group_created:
+		# Wire on the creating run, or on a later run when no profile carries Bowl
+		# yet (the creating run failed before wiring). Once any profile has it, a
+		# manager who takes Bowl off a profile is not overruled by the next migrate.
+		if group_created or not _bowl_on_any_profile():
 			try:
 				_wire_profiles(log)
 			except Exception as exc:
