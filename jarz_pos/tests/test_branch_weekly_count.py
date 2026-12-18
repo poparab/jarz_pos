@@ -393,6 +393,20 @@ class TestSheet(_Base):
 		self.patch(bwc.frappe, "get_all", side_effect=fake_get_all)
 		self.assertEqual([i["item_code"] for i in bwc._sheet_items("Dokki - J")], ["BAG-1"])
 
+	def test_nylon_inside_bag_is_never_on_the_sheet(self):
+		# Owner, 2026-12-19: branches no longer count nylon bags, even with a Bin row.
+		self.patch(bwc, "_resolve_count_item_codes", return_value=["Nylon Inside bag"])
+		self.patch(bwc, "_excluded_item_codes", return_value=set())
+
+		def fake_get_all(doctype, **kwargs):
+			if doctype == "Bin":
+				return ["BAG-1", "Nylon Inside bag"]
+			self.assertNotIn("Nylon Inside bag", kwargs["filters"]["name"][1])
+			return [self._item("BAG-1", "Paper Bag", "Consumable")]
+
+		self.patch(bwc.frappe, "get_all", side_effect=fake_get_all)
+		self.assertEqual([i["item_code"] for i in bwc._sheet_items("Dokki - J")], ["BAG-1"])
+
 	def test_empty_warehouse_is_an_empty_sheet(self):
 		self.patch(bwc, "_resolve_count_item_codes", return_value=[])
 		self.patch(bwc, "_excluded_item_codes", return_value=set())

@@ -47,7 +47,7 @@ from jarz_pos.api.inventory_count import (
 	_reconcile_counts,
 	_resolve_count_item_codes,
 )
-from jarz_pos.constants import ROLES, STATUS
+from jarz_pos.constants import BRANCH_STOCK, ROLES, STATUS
 from jarz_pos.services import label_stock
 from jarz_pos.utils.branches import exclude_desks
 from jarz_pos.utils.courier_visibility import (
@@ -382,6 +382,8 @@ def _sheet_items(warehouse: str) -> list[dict[str, Any]]:
 		c for c in (frappe.get_all("Bin", filters={"warehouse": warehouse}, pluck="item_code") or []) if c
 	)
 	codes.difference_update(_excluded_item_codes(warehouse))
+	# Not counted by branches at all (owner, 2026-12-19), even with a Bin row.
+	codes.difference_update(BRANCH_STOCK.UNTRACKED_ITEMS)
 	if not codes:
 		return []
 	rows = frappe.get_all(

@@ -576,18 +576,18 @@ class TestRequestedConsumables(unittest.TestCase):
 	def test_retail_medium_and_large_unchanged(self):
 		self.assertEqual(
 			self._retail(medium=3),
-			{"covier": 3, "colored bag": 1, "Nylon Inside bag": 1},
+			{"covier": 3, "colored bag": 1},
 		)
 		# ceil(5/5 + 7/7) = 2
 		self.assertEqual(
 			self._retail(medium=7, large=5),
-			{"covier": 12, "colored bag": 2, "Nylon Inside bag": 2},
+			{"covier": 12, "colored bag": 2},
 		)
 
 	def test_retail_small_one_covier_per_jar_ten_per_bag(self):
 		self.assertEqual(
 			self._retail(small=1),
-			{"covier": 1, "colored bag": 1, "Nylon Inside bag": 1},
+			{"covier": 1, "colored bag": 1},
 		)
 		self.assertEqual(self._retail(small=10)["colored bag"], 1)
 		self.assertEqual(self._retail(small=11)["colored bag"], 2)
@@ -596,7 +596,7 @@ class TestRequestedConsumables(unittest.TestCase):
 		# 10/10 + 7/7 + 5/5 = 3 bags exactly; 22 couverts.
 		self.assertEqual(
 			self._retail(small=10, medium=7, large=5),
-			{"covier": 22, "colored bag": 3, "Nylon Inside bag": 3},
+			{"covier": 22, "colored bag": 3},
 		)
 		# 5/10 + 3/7 + 1/5 = 1.13 -> 2
 		self.assertEqual(self._retail(small=5, medium=3, large=1)["colored bag"], 2)
@@ -611,6 +611,10 @@ class TestRequestedConsumables(unittest.TestCase):
 		self.assertEqual(self._cartons(small=10, medium=6, large=4), 2)
 		# Mixed: 24/12 + 0/8 + 1/20 = 2.05 -> 3
 		self.assertEqual(self._cartons(small=1, medium=24), 3)
+
+	def test_retail_never_requests_nylon_inside_bag(self):
+		# Owner, 2026-12-19: Nylon Inside bag is untracked at branches.
+		self.assertNotIn("Nylon Inside bag", self._retail(small=10, medium=7, large=5))
 
 	def test_b2b_requests_no_covier_bag_or_nylon(self):
 		lines = dict(cd._requested_consumables(small_qty=20, medium_qty=12, large_qty=8, is_b2b=True))
@@ -639,14 +643,14 @@ class TestDeductRoutesByOrderPurpose(unittest.TestCase):
 		doc = _invoice(items=[_jar_line("Small", 10), _jar_line("Medium", 7)])
 		self.assertEqual(
 			self._lines_sent(doc),
-			{"covier": 17, "colored bag": 2, "Nylon Inside bag": 2},
+			{"covier": 17, "colored bag": 2},
 		)
 
 	def test_standard_purpose_is_retail(self):
 		doc = _invoice(items=[_jar_line("Large", 5)], order_purpose="Standard")
 		self.assertEqual(
 			self._lines_sent(doc),
-			{"covier": 5, "colored bag": 1, "Nylon Inside bag": 1},
+			{"covier": 5, "colored bag": 1},
 		)
 
 	def test_b2b_supply_order_deducts_only_cartons(self):
@@ -671,7 +675,7 @@ class TestDeductRoutesByOrderPurpose(unittest.TestCase):
 		doc = _invoice(items=[_jar_line("Medium", 3), _jar_line("Bowl", 2)])
 		self.assertEqual(
 			self._lines_sent(doc),
-			{"covier": 3, "colored bag": 1, "Nylon Inside bag": 1, "30*30 carton": 2},
+			{"covier": 3, "colored bag": 1, "30*30 carton": 2},
 		)
 
 	def test_calc_bowl_quantity_and_jar_quantities_ignore_each_other(self):

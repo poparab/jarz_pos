@@ -31,6 +31,8 @@ def _match(row, field, cond):
 		op, operand = cond[0], cond[1]
 		if op == "in":
 			return value in operand
+		if op == "not in":
+			return value not in operand
 		if op == "<":
 			return value is not None and value < operand
 		if op == "=":
@@ -165,6 +167,41 @@ def _fake(**kwargs):
 		pos_profile_warehouse={"A": "WH-A", "B": "WH-B"},
 		**kwargs,
 	)
+
+
+class PackagingNeverBlocksTests(unittest.TestCase):
+	"""Owner, 2026-12-19: packaging only reminds; Nylon Inside bag is untracked."""
+
+	def _fake(self):
+		tables = {
+			"Bin": [
+				{"warehouse": "WH-A", "item_code": "MANGO", "actual_qty": -3},
+				{"warehouse": "WH-A", "item_code": "colored bag", "actual_qty": -4},
+				{"warehouse": "WH-A", "item_code": "Nylon Inside bag", "actual_qty": -32},
+			],
+			"Item": [
+				{"name": "MANGO", "item_name": "Mango Jar", "item_group": "Medium"},
+				{"name": "colored bag", "item_name": "colored bag", "item_group": "Consumable"},
+				{"name": "Nylon Inside bag", "item_name": "Nylon Inside bag", "item_group": "Consumable"},
+			],
+		}
+		return _FakeFrappe(tables, pos_profile_warehouse={"A": "WH-A"})
+
+	def _refs(self, **kwargs):
+		with patch(f"{GATES}.frappe", self._fake()), patch(f"{GATES}._negative_since", return_value={}):
+			return [i["ref"] for i in gates.collect_negative_stock("A", **kwargs)]
+
+	def test_close_gate_lists_only_non_packaging(self):
+		self.assertEqual(self._refs(), ["MANGO"])
+
+	def test_reminder_still_lists_packaging_but_never_untracked_items(self):
+		self.assertEqual(sorted(self._refs(blocking_only=False)), ["MANGO", "colored bag"])
+
+	def test_packaging_only_negative_does_not_block(self):
+		fake = self._fake()
+		fake.tables["Bin"] = [r for r in fake.tables["Bin"] if r["item_code"] != "MANGO"]
+		with patch(f"{GATES}.frappe", fake), patch(f"{GATES}._negative_since", return_value={}):
+			self.assertEqual(gates.collect_negative_stock("A"), [])
 
 
 class CollectorTests(unittest.TestCase):
@@ -773,8 +810,10 @@ class ReminderTests(unittest.TestCase):
 			patch(f"{GATES}._send_close_reminder", self.close_push),
 		]
 		for p in patches:
-			p.start()
+			started = p.start()
 			self.addCleanup(p.stop)
+			if p is patches[1]:
+				self.neg_collect = started
 		return gates.run_reminders(now)
 
 	def test_negative_stock_reminder_is_hourly_per_branch(self):
@@ -787,6 +826,10 @@ class ReminderTests(unittest.TestCase):
 		later = self._run(datetime(2026, 12, 3, 17, 0))
 		self.assertEqual(later["negative_stock_reminder"], 1)
 		self.assertEqual(self.neg_push.call_count, 2)
+
+	def test_reminder_asks_for_packaging_too(self):
+		self._run(datetime(2026, 12, 3, 16, 0))
+		self.assertEqual(self.neg_collect.call_args.kwargs, {"blocking_only": False})
 
 	def test_no_reminder_without_negative_stock_or_outside_trading_hours(self):
 		self.assertEqual(

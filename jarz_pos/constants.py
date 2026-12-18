@@ -345,3 +345,19 @@ class VOUCHER_TYPES:
 	PAYMENT_ENTRY = "Payment Entry"
 	POS_INVOICE = "POS Invoice"
 	DELIVERY_NOTE = "Delivery Note"
+
+
+# ── Branch stock tracking ───────────────────────────────────────────────
+
+
+class BRANCH_STOCK:
+	#: Item groups whose negative branch Bins still raise the hourly line-manager
+	#: reminder but never block a shift close (owner, 2026-12-19). Packaging costs
+	#: a few piastres a piece; a whole branch must not stay open over it.
+	NON_BLOCKING_GROUPS = ("Consumable",)
+	#: Items the branches no longer count or deduct per order (owner, 2026-12-19).
+	#: ``Nylon Inside bag`` is 1 EGP each and impractical to count one by one; a
+	#: late, backdated weekly count of 0 put Dokki at -32 and blocked its close.
+	#: It is expensed when bought instead. Ignored by the per-order deduction,
+	#: the branch weekly count sheet and the negative-stock checks.
+	UNTRACKED_ITEMS = ("Nylon Inside bag",)

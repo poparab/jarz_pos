@@ -367,8 +367,8 @@ def _requested_consumables(
 ) -> list[tuple[str, float]]:
 	"""The ``(item_code, qty)`` lines to issue for one order; ``[]`` for no jars or bowls.
 
-	Retail: one covier per jar, bags by the jars each bag holds per size, one
-	Nylon Inside bag per colored bag.  B2B Supply: cartons only.  Bowls add one
+	Retail: one covier per jar, bags by the jars each bag holds per size (the
+	Nylon Inside bag is not deducted since 2026-12-19).  B2B Supply: cartons only.  Bowls add one
 	"30*30 carton" each on both paths and are not jars for any formula above.
 	"""
 	bowl_qty = max(0.0, float(bowl_qty or 0))
@@ -408,10 +408,11 @@ def _requested_jar_consumables(
 		+ medium_qty / _JARS_PER_BAG["medium"]
 		+ small_qty / _JARS_PER_BAG["small"]
 	)
+	# Nylon Inside bag is no longer deducted per order (owner, 2026-12-19): it is
+	# in BRANCH_STOCK.UNTRACKED_ITEMS, expensed when bought and never counted.
 	return [
 		(_COUVERT_ITEM, jar_qty),
 		(_COLORED_BAG_ITEM, bag_qty),
-		(_NYLON_BAG_ITEM, bag_qty),
 	]
 
 

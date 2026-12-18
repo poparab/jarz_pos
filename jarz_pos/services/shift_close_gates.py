@@ -2,7 +2,9 @@
 
 Three jobs live here, all about the same five kinds of "open item":
 
-``negative_stock``    a Bin in the branch warehouse below zero
+``negative_stock``    a Bin in the branch warehouse below zero (packaging in
+                      ``BRANCH_STOCK.NON_BLOCKING_GROUPS`` only reminds, never
+                      blocks; ``BRANCH_STOCK.UNTRACKED_ITEMS`` are ignored)
 ``stock_movements``   a Jarz Stock Handover still Pending for the branch warehouse
 ``drawer_expenses``   a Jarz Expense Request still waiting for approval
 ``payment_receipts``  a POS Payment Receipt still Unconfirmed
@@ -44,7 +46,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, getdate, now_datetime
 
-from jarz_pos.constants import ROLES, STATUS, TIMING_MODES
+from jarz_pos.constants import BRANCH_STOCK, ROLES, STATUS, TIMING_MODES
 from jarz_pos.utils.settings_utils import single_flag
 
 SETTINGS = "Jarz POS Settings"
@@ -194,13 +196,23 @@ def _negative_since(warehouse: str, item_codes: list[str]) -> dict[str, Any]:
 		return {}
 
 
-def collect_negative_stock(pos_profile: str) -> list[dict[str, Any]]:
+def collect_negative_stock(pos_profile: str, *, blocking_only: bool = True) -> list[dict[str, Any]]:
+	"""Negative Bins in the branch warehouse.
+
+	Items in ``BRANCH_STOCK.UNTRACKED_ITEMS`` are never listed. With
+	*blocking_only* (the close gate) the ``BRANCH_STOCK.NON_BLOCKING_GROUPS``
+	packaging is left out too; the hourly reminder passes ``False`` so line
+	managers still hear about it (owner, 2026-12-19).
+	"""
 	warehouse = _branch_warehouse(pos_profile)
 	if not warehouse:
 		return []
+	filters: dict[str, Any] = {"warehouse": warehouse, "actual_qty": ["<", 0]}
+	if BRANCH_STOCK.UNTRACKED_ITEMS:
+		filters["item_code"] = ["not in", list(BRANCH_STOCK.UNTRACKED_ITEMS)]
 	bins = frappe.get_all(
 		"Bin",
-		filters={"warehouse": warehouse, "actual_qty": ["<", 0]},
+		filters=filters,
 		fields=["item_code", "actual_qty"],
 		order_by="actual_qty asc",
 		limit_page_length=ITEM_LIMIT,
@@ -208,16 +220,22 @@ def collect_negative_stock(pos_profile: str) -> list[dict[str, Any]]:
 	if not bins:
 		return []
 	codes = [b["item_code"] for b in bins]
-	names = {
-		r["name"]: r.get("item_name")
-		for r in frappe.get_all(
+	item_rows = (
+		frappe.get_all(
 			"Item",
 			filters={"name": ["in", codes]},
-			fields=["name", "item_name"],
+			fields=["name", "item_name", "item_group"],
 			limit_page_length=ITEM_LIMIT,
 		)
 		or []
-	}
+	)
+	names = {r["name"]: r.get("item_name") for r in item_rows}
+	if blocking_only:
+		skip = {r["name"] for r in item_rows if r.get("item_group") in BRANCH_STOCK.NON_BLOCKING_GROUPS}
+		bins = [b for b in bins if b["item_code"] not in skip]
+		if not bins:
+			return []
+		codes = [b["item_code"] for b in bins]
 	since = _negative_since(warehouse, codes)
 	return [
 		_item(
@@ -1530,7 +1548,7 @@ def _remind_branch(
 ) -> None:
 	# 1. Negative stock while the branch is trading: at most once an hour.
 	try:
-		negative = collect_negative_stock(profile)
+		negative = collect_negative_stock(profile, blocking_only=False)
 	except Exception:
 		_safe_log("shift_close_reminder_negative_failed")
 		negative = []
