@@ -17,6 +17,7 @@ live map's too: the caller's POS Profiles, never widened.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import frappe
@@ -95,3 +96,54 @@ def _load_invoice(name: str) -> dict[str, Any]:
 	if not rows:
 		frappe.throw(_("Sales Invoice {0} not found").format(name))
 	return rows[0]
+
+
+def _parse_invoice_list(invoices: Any) -> list[str]:
+	if isinstance(invoices, str):
+		text = invoices.strip()
+		if not text:
+			return []
+		try:
+			invoices = json.loads(text)
+		except ValueError:
+			frappe.throw(_("The new order must be a list of invoices"))
+	if not isinstance(invoices, list | tuple):
+		frappe.throw(_("The new order must be a list of invoices"))
+	return [str(name or "").strip() for name in invoices if str(name or "").strip()]
+
+
+def _courier_args(party_type: str, party: str) -> tuple[str, str]:
+	party_type = str(party_type or "").strip()
+	party = str(party or "").strip()
+	if party_type not in _PARTY_TYPES or not party:
+		frappe.throw(_("A courier party type and party are required"))
+	return party_type, party
+
+
+@frappe.whitelist(allow_guest=False, methods=["POST"])
+def set_courier_stop_order(party_type: str, party: str, invoices: Any) -> dict[str, Any]:
+	"""A manager puts a courier's stops in their own order (locked until reset).
+
+	``invoices``: the courier's Out-for-Delivery orders, every one, in the wanted
+	order (JSON list). Scoped to the caller's branches like the live map.
+	"""
+	_ensure_manager()
+	party_type, party = _courier_args(party_type, party)
+	wanted = _parse_invoice_list(invoices)
+	if not wanted:
+		frappe.throw(_("Send the orders in the new order, or reset to the automatic order"))
+	branches = list(access_control.get_user_pos_profiles() or [])
+	route = delivery_routing.set_manual_stop_order(party_type, party, wanted, branches)
+	frappe.db.commit()
+	return {"success": True, "route": route}
+
+
+@frappe.whitelist(allow_guest=False, methods=["POST"])
+def reset_courier_stop_order(party_type: str, party: str) -> dict[str, Any]:
+	"""Hand a courier's stop order back to the route planner."""
+	_ensure_manager()
+	party_type, party = _courier_args(party_type, party)
+	branches = list(access_control.get_user_pos_profiles() or [])
+	route = delivery_routing.set_manual_stop_order(party_type, party, [], branches)
+	frappe.db.commit()
+	return {"success": True, "route": route}

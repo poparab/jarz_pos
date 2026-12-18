@@ -114,6 +114,26 @@ def _cache_set(key: str, value: Any, ttl: int) -> None:
 		pass
 
 
+def _cache_delete(key: str) -> None:
+	try:
+		frappe.cache().delete_value(key)
+	except Exception:
+		pass
+
+
+def _slot_minute(slot_end_s: float | None) -> int | None:
+	"""A slot end on a coarse grid for the cache key: a changed slot is a new route."""
+	return None if slot_end_s is None else int(slot_end_s // 600)
+
+
+def _manual_sequence(row: dict[str, Any]) -> int:
+	"""The manager's stop number for this order, or 0 when the route decides."""
+	try:
+		return max(0, int(row.get(_STATE_SEQUENCE_FIELD) or 0))
+	except (TypeError, ValueError):
+		return 0
+
+
 def _invoice_columns() -> set[str]:
 	try:
 		meta = frappe.get_meta("Sales Invoice")
@@ -243,6 +263,8 @@ class _Hand:
 		self.specs: list[tuple[RoutePoint, float | None, bool]] = []
 		self.slot_end: dict[str, _dt.datetime | None] = {}
 		self.unroutable: list[str] = []
+		#: Orders a manager placed by hand (``custom_delivery_sequence > 0``).
+		self.manual: set[str] = set()
 		self.origin: dict[str, Any] = {
 			"source": "none",
 			"latitude": None,
@@ -268,7 +290,10 @@ class _Hand:
 			origin = [round(self.origin["latitude"], 3), round(self.origin["longitude"], 3)]
 		body = {
 			"p": f"{self.party_type or ''}:{self.party}",
-			"s": [[p.key, round(p.lat, 4), round(p.lng, 4), bool(locked)] for p, _slot, locked in self.specs],
+			"s": [
+				[p.key, round(p.lat, 4), round(p.lng, 4), bool(locked), p.key in self.manual, _slot_minute(slot)]
+				for p, slot, locked in self.specs
+			],
 			"u": self.unroutable,
 			"o": origin,
 		}
@@ -299,8 +324,12 @@ def _gather(
 		rows = [row for row in rows if str(row.get("name")) != exclude_invoice]
 	hand.rows = rows
 
-	for row in rows:
+	ranked: list[tuple[tuple[int, int], tuple[RoutePoint, float | None, bool]]] = []
+	for position, row in enumerate(rows):
 		name = str(row["name"])
+		sequence = _manual_sequence(row)
+		if sequence:
+			hand.manual.add(name)
 		lat, lng = tracking._destination_pin(row)
 		if lat is None or lng is None:
 			hand.unroutable.append(name)
@@ -309,8 +338,13 @@ def _gather(
 		slot_end = window[1] if window else None
 		hand.slot_end[name] = slot_end
 		slot_end_s = (slot_end - hand.now).total_seconds() if slot_end else None
-		locked = delivery_leg.is_leg_open(row)
-		hand.specs.append((RoutePoint(key=name, lat=lat, lng=lng), slot_end_s, locked))
+		leg_open = delivery_leg.is_leg_open(row)
+		# Front of the route: the stop being driven to, then the manager's order
+		# (locked, in their sequence), then everything the solver may move.
+		rank = (0, position) if leg_open else (1, sequence) if sequence else (2, position)
+		locked = leg_open or bool(sequence)
+		ranked.append((rank, (RoutePoint(key=name, lat=lat, lng=lng), slot_end_s, locked)))
+	hand.specs = [spec for _rank, spec in sorted(ranked, key=lambda item: item[0])]
 
 	scan = list(origin_branches or [])
 	if not scan:
@@ -355,6 +389,7 @@ def _build_route(hand: _Hand, plan: solver.PlanResult, dwell_s: int) -> dict[str
 				"eta_minutes": max(1, int(round(arrival / 60.0))) if has_origin else None,
 				"slot_end": _iso(slot_end),
 				"late_by_s": int(round(best.late_by_s[position])) if has_origin else 0,
+				"manual": key in hand.manual,
 			}
 		)
 
@@ -371,6 +406,7 @@ def _build_route(hand: _Hand, plan: solver.PlanResult, dwell_s: int) -> dict[str
 		"saving_s": round(plan.saving_s, 1),
 		"stops": stops,
 		"unroutable": list(hand.unroutable),
+		"manual_order": bool(hand.manual),
 	}
 
 
@@ -424,6 +460,48 @@ def plan_courier_route_safe(
 	except Exception:
 		_log_once("courier route planning failed")
 		return None
+
+
+# ---------------------------------------------------------------------------
+# A manager's own stop order
+# ---------------------------------------------------------------------------
+
+
+def forget_courier_route(party_type: str | None, party: str) -> None:
+	"""Drop the remembered order so the next plan starts from the new rules.
+
+	The whole-route cache needs no clearing: its key hashes the stop order and the
+	locks, which a manager's change alters.
+	"""
+	_cache_delete(_order_memory_key(_Hand(party_type, party)))
+
+
+def set_manual_stop_order(
+	party_type: str, party: str, invoices: list[str], branches: list[str] | None
+) -> dict[str, Any]:
+	"""Write a manager's stop order and return the courier's new route block.
+
+	``invoices`` is the full desired order of the courier's Out-for-Delivery orders
+	in ``branches``; it must name each of them exactly once. Orders the courier
+	still holds but the list leaves out (none, when the caller sent the full list)
+	go back to the automatic order. An empty list resets everything to automatic.
+	"""
+	held = [str(row["name"]) for row in _hand_rows(party_type, party, branches)]
+	wanted = [str(name or "").strip() for name in invoices or []]
+	if len(set(wanted)) != len(wanted):
+		frappe.throw("Each order may appear only once in the new order.")
+	unknown = [name for name in wanted if name not in held]
+	if unknown:
+		frappe.throw(
+			"These orders are not out for delivery with this courier: {0}".format(", ".join(unknown))
+		)
+	sequence = {name: position for position, name in enumerate(wanted, start=1)}
+	for name in held:
+		frappe.db.set_value(
+			"Sales Invoice", name, _STATE_SEQUENCE_FIELD, sequence.get(name, 0), update_modified=False
+		)
+	forget_courier_route(party_type, party)
+	return plan_courier_route(party_type, party, branches)
 
 
 def eta_for_invoice(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -567,11 +645,15 @@ def suggest_for_invoice(invoice: dict[str, Any], branch: str) -> dict[str, Any]:
 			if hand.origin["source"] == "none" and not hand.specs:
 				continue  # no position and nothing in hand: nothing to rank on
 			_route, base_keys = _plan_hand(hand, remember=False)
+			# Measured from THIS hand's clock, so a new 6:30 PM order lands in the same
+			# slot group as the 6:30 PM orders the courier already holds (the solver
+			# groups slots by exact value).
+			hand_slot_end_s = (window[1] - hand.now).total_seconds() if window else None
 			result = solver.compute_insertion(
 				hand.origin_point,
 				hand.specs,
 				base_keys,
-				(new_point, new_slot_end_s),
+				(new_point, hand_slot_end_s),
 				dwell_s=dwell_s,
 				osrm_provider=osrm_client.table,
 			)

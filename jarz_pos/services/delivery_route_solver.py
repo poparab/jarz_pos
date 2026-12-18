@@ -36,8 +36,19 @@ How it solves
 Locked stops
 ------------
 A stop whose delivery leg is open (the courier tapped "Start delivery") is
-already being driven to. It is fixed at the front, in the order given, and every
-move permutes only the free stops behind it.
+already being driven to, and a stop a manager placed by hand is where the manager
+wants it. Both are fixed at the front, in the order given, and every move
+permutes only the free stops behind them.
+
+Earlier slots first
+-------------------
+The owner's rule (2026-12-18): a customer with an earlier delivery slot is always
+visited before one with a later slot, even when the later one is on the way and
+nobody would be late. The free stops are therefore solved slot group by slot
+group (:func:`slot_groups`): every stop whose slot ends first, then the next
+slot, ..., stops without a slot last. Inside one group the objective above
+decides, so two customers of the same slot are still ordered by the fastest
+round.
 
 Hysteresis
 ----------
@@ -421,7 +432,7 @@ def solve_heuristic(
 	"""Best of several deterministic seeds, each polished on the full objective."""
 	seeds: list[list[int]] = [
 		_nearest_neighbour_seed(problem, prefix, free),
-		list(prefix) + [i for i in range(len(problem.stops)) if i not in set(prefix)],
+		list(prefix) + sorted(free),
 		_slot_order_seed(problem, prefix, free),
 	]
 	for extra in extra_seeds:
@@ -437,18 +448,54 @@ def solve_heuristic(
 	return best or list(prefix) + list(free)
 
 
+def slot_groups(problem: RouteProblem, free: Sequence[int]) -> list[list[int]]:
+	"""``free`` split by slot end, earliest slot first; stops with no slot last."""
+	groups: dict[float | None, list[int]] = {}
+	for idx in free:
+		groups.setdefault(problem.stops[idx].slot_end_s, []).append(idx)
+	timed = sorted(k for k in groups if k is not None)
+	ordered = [groups[k] for k in timed]
+	if None in groups:
+		ordered.append(groups[None])
+	return ordered
+
+
+def respects_slot_order(problem: RouteProblem, order: Sequence[int]) -> bool:
+	"""True when no free stop follows a free stop of a later slot (no-slot counts as latest)."""
+	inf = float("inf")
+	last = -inf
+	for idx in order:
+		stop = problem.stops[idx]
+		if stop.locked:
+			continue
+		end = stop.slot_end_s if stop.slot_end_s is not None else inf
+		if end < last:
+			return False
+		last = end
+	return True
+
+
 def solve(problem: RouteProblem, extra_seeds: Sequence[Sequence[int]] = ()) -> list[int]:
-	"""Best visiting order (stop indices). Exact when the free stops are few enough."""
+	"""Best visiting order (stop indices): locked stops, then slot group by slot group.
+
+	Each group is solved exactly when it is small enough, else heuristically, with
+	everything already placed as its fixed prefix.
+	"""
 	if len(problem.stops) > MAX_ROUTE_STOPS:
 		raise ValueError(
 			f"A courier route may hold at most {MAX_ROUTE_STOPS} stops; got {len(problem.stops)}."
 		)
 	prefix, free = _split(problem)
-	if not free:
-		return list(prefix)
-	if len(free) <= EXACT_MAX_STOPS:
-		return solve_exact(problem, prefix, free)
-	return solve_heuristic(problem, prefix, free, extra_seeds)
+	order = list(prefix)
+	groups = slot_groups(problem, free)
+	for group in groups:
+		if len(group) <= EXACT_MAX_STOPS:
+			order = solve_exact(problem, order, group)
+		else:
+			# A whole-route seed only fits when this group is the whole free set.
+			seeds = extra_seeds if len(groups) == 1 else ()
+			order = solve_heuristic(problem, order, group, seeds)
+	return order
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +526,10 @@ def stabilise(
 		return candidate, False
 	previous = order_from_keys(problem, previous_keys)
 	if previous is None or previous == candidate:
+		return candidate, False
+	# An order remembered from before the slot rule (or before a slot changed) is
+	# not kept just because it is cheap: earlier slots first is not negotiable.
+	if not respects_slot_order(problem, previous):
 		return candidate, False
 	old_cost = objective(problem, previous)
 	new_cost = objective(problem, candidate)
@@ -600,16 +651,19 @@ def compute_insertion(
 	best_cost = float("inf")
 	for position in range(locked_count, len(base_order) + 1):
 		cand = base_order[:position] + [new_index] + base_order[position:]
+		# Only where the new order's slot allows it (earlier slots first).
+		if not respects_slot_order(problem, cand):
+			continue
 		cost = objective(problem, cand)
 		if cost < best_cost - _EPS:
 			best_order, best_cost = cand, cost
 
 	prefix, free = _split(problem)
-	if len(free) <= EXACT_MAX_STOPS:
-		exact = solve_exact(problem, prefix, free)
-		exact_cost = objective(problem, exact)
-		if exact_cost < best_cost - _EPS:
-			best_order, best_cost = exact, exact_cost
+	if len(free) <= EXACT_MAX_STOPS or best_order is None:
+		resolved = solve(problem)
+		resolved_cost = objective(problem, resolved)
+		if resolved_cost < best_cost - _EPS:
+			best_order, best_cost = resolved, resolved_cost
 
 	after = evaluate(problem, best_order or [])
 	position = (best_order or []).index(new_index)
@@ -629,12 +683,14 @@ def compute_insertion(
 
 
 def brute_force_best(problem: RouteProblem) -> tuple[float, list[int]]:
-	"""Reference optimum by full enumeration. Tests only; factorial in the stop count."""
+	"""Reference optimum (earlier slots first) by full enumeration. Tests only; factorial."""
 	prefix, free = _split(problem)
 	best_cost = float("inf")
 	best: list[int] = []
 	for perm in itertools.permutations(sorted(free, key=lambda i: problem.stops[i].key)):
 		seq = list(prefix) + list(perm)
+		if not respects_slot_order(problem, seq):
+			continue
 		cost = objective(problem, seq)
 		if cost < best_cost - _EPS:
 			best_cost, best = cost, seq

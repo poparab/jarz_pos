@@ -85,12 +85,34 @@ def record_state_change(
 			}
 		)
 		row.insert(ignore_permissions=True)
+		_clear_manual_stop_number(invoice_name)
 		return row.name
 	except _TRANSACTION_LOST:
 		raise
 	except Exception:
 		_safe_log_error("Invoice State Log write failed")
 		return None
+
+
+def _clear_manual_stop_number(invoice_name) -> None:
+	"""A manager's stop number lives for one Out-for-Delivery trip only.
+
+	Any state change ends that trip: delivered, returned, cancelled, or dispatched
+	again (perhaps to another courier). Left in place, a stale number would put the
+	order at the front of the next courier's route as if a manager had placed it.
+	Never raises; the UPDATE touches no row when there is nothing to clear.
+	"""
+	try:
+		# One conditional UPDATE, no read: this runs on every state change.
+		frappe.db.sql(
+			"""update `tabSales Invoice` set custom_delivery_sequence = 0
+			where name = %s and ifnull(custom_delivery_sequence, 0) != 0""",
+			(invoice_name,),
+		)
+	except _TRANSACTION_LOST:
+		raise
+	except Exception:
+		pass
 
 
 def _state_of(doc) -> str:

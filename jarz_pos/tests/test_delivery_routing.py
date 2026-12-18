@@ -191,6 +191,7 @@ class RouteBlockTests(unittest.TestCase):
 				"saving_s",
 				"stops",
 				"unroutable",
+				"manual_order",
 			},
 		)
 		self.assertEqual(set(route["origin"]), {"source", "latitude", "longitude", "fix_age_sec"})
@@ -205,6 +206,7 @@ class RouteBlockTests(unittest.TestCase):
 				"eta_minutes",
 				"slot_end",
 				"late_by_s",
+				"manual",
 			},
 		)
 
@@ -389,6 +391,84 @@ class BranchOriginTests(unittest.TestCase):
 		with _Env([], fix=None, branch_pin=self.BRANCH_PIN):
 			idle = dr._gather("Employee", PARTY, [BRANCH], origin_branches=[BRANCH], allow_branch_origin=True)
 		self.assertEqual(idle.origin["source"], "branch")
+
+
+class ManagerOrderTests(unittest.TestCase):
+	"""A manager's stop order (custom_delivery_sequence > 0) is locked, in sequence."""
+
+	def test_the_managers_order_wins_over_the_optimiser(self):
+		rows = [
+			_row("SINV-NEAR", custom_delivery_sequence=2),
+			_row("SINV-FAR", custom_delivery_sequence=1),
+			_row("SINV-MID"),
+		]
+		with _Env(rows):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual([s["invoice"] for s in route["stops"]], ["SINV-FAR", "SINV-NEAR", "SINV-MID"])
+		self.assertTrue(route["manual_order"])
+		self.assertEqual([s["manual"] for s in route["stops"]], [True, True, False])
+
+	def test_the_stop_being_driven_to_still_comes_first(self):
+		rows = [
+			_row("SINV-NEAR", custom_delivery_sequence=1),
+			_row("SINV-FAR", custom_leg_started_at="2026-12-12 19:00:00"),
+		]
+		with _Env(rows):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual([s["invoice"] for s in route["stops"]], ["SINV-FAR", "SINV-NEAR"])
+
+	def test_without_a_manager_order_the_flag_is_false(self):
+		with _Env([_row("SINV-NEAR"), _row("SINV-FAR")]):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertFalse(route["manual_order"])
+		self.assertFalse(any(s["manual"] for s in route["stops"]))
+
+	def _set(self, held, wanted):
+		writes = {}
+		with _Env([_row(n) for n in held]), patch.object(
+			dr.frappe.db, "set_value", side_effect=lambda dt, name, field, value, **k: writes.__setitem__(name, value), create=True
+		), patch.object(dr, "_cache_delete") as forget:
+			dr.set_manual_stop_order("Employee", PARTY, wanted, [BRANCH])
+		return writes, forget
+
+	def test_setting_an_order_numbers_the_stops_and_forgets_the_old_route(self):
+		writes, forget = self._set(["SINV-NEAR", "SINV-FAR", "SINV-MID"], ["SINV-MID", "SINV-NEAR", "SINV-FAR"])
+		self.assertEqual(writes, {"SINV-MID": 1, "SINV-NEAR": 2, "SINV-FAR": 3})
+		forget.assert_called_once()
+
+	def test_an_empty_order_resets_to_automatic(self):
+		writes, _ = self._set(["SINV-NEAR", "SINV-FAR"], [])
+		self.assertEqual(writes, {"SINV-NEAR": 0, "SINV-FAR": 0})
+
+	def test_an_order_the_courier_does_not_hold_is_refused(self):
+		with self.assertRaises(Exception):
+			self._set(["SINV-NEAR"], ["SINV-NEAR", "SINV-OTHER"])
+
+	def test_a_duplicate_is_refused(self):
+		with self.assertRaises(Exception):
+			self._set(["SINV-NEAR", "SINV-FAR"], ["SINV-NEAR", "SINV-NEAR"])
+
+
+class ReviewFixTests(unittest.TestCase):
+	def test_a_manager_order_change_is_a_new_cache_key(self):
+		with _Env([_row("SINV-NEAR"), _row("SINV-FAR")]):
+			auto = dr._gather("Employee", PARTY, [BRANCH]).signature()
+		with _Env([_row("SINV-NEAR"), _row("SINV-FAR", custom_leg_started_at="2026-12-12 19:00:00")]):
+			leg = dr._gather("Employee", PARTY, [BRANCH]).signature()
+		with _Env(
+			[_row("SINV-NEAR"), _row("SINV-FAR", custom_leg_started_at="2026-12-12 19:00:00", custom_delivery_sequence=1)]
+		):
+			leg_and_manual = dr._gather("Employee", PARTY, [BRANCH]).signature()
+		self.assertNotEqual(auto, leg)
+		# Same order, same locks -- only the manual flag differs, and it must count.
+		self.assertNotEqual(leg, leg_and_manual)
+
+	def test_a_changed_slot_is_a_new_cache_key(self):
+		with _Env([_row("SINV-NEAR")]):
+			first = dr._gather("Employee", PARTY, [BRANCH]).signature()
+		with _Env([_row("SINV-NEAR", custom_delivery_time_from=dt.timedelta(hours=21))]):
+			moved = dr._gather("Employee", PARTY, [BRANCH]).signature()
+		self.assertNotEqual(first, moved)
 
 
 class CacheAndMemoryTests(unittest.TestCase):
@@ -608,6 +688,41 @@ class SuggestTests(unittest.TestCase):
 
 
 class ApiGateTests(unittest.TestCase):
+	def test_only_a_manager_may_reorder_or_reset(self):
+		with patch.object(api.frappe, "get_roles", return_value=["Jarz Courier"]):
+			with self.assertRaises(frappe.PermissionError):
+				api.set_courier_stop_order("Employee", PARTY, '["SINV-NEAR"]')
+			with self.assertRaises(frappe.PermissionError):
+				api.reset_courier_stop_order("Employee", PARTY)
+
+	def _manager(self, **extra):
+		return (
+			patch.object(api.frappe, "get_roles", return_value=["JARZ Manager"]),
+			patch.object(api.access_control, "get_user_pos_profiles", return_value=[BRANCH]),
+			patch.object(api.frappe.db, "commit", create=True),
+		)
+
+	def test_set_order_parses_the_json_list_and_scopes_to_the_callers_branches(self):
+		route = {"stops": [], "manual_order": True}
+		a, b, c = self._manager()
+		with a, b, c, patch.object(api.delivery_routing, "set_manual_stop_order", return_value=route) as setter:
+			result = api.set_courier_stop_order("Employee", PARTY, '["SINV-FAR", "SINV-NEAR"]')
+		self.assertEqual(result, {"success": True, "route": route})
+		setter.assert_called_once_with("Employee", PARTY, ["SINV-FAR", "SINV-NEAR"], [BRANCH])
+
+	def test_set_order_refuses_an_empty_or_malformed_list(self):
+		a, b, c = self._manager()
+		with a, b, c:
+			for bad in ("[]", "", "not json", '{"a": 1}'):
+				with self.assertRaises(frappe.ValidationError, msg=bad):
+					api.set_courier_stop_order("Employee", PARTY, bad)
+
+	def test_reset_sends_an_empty_order(self):
+		a, b, c = self._manager()
+		with a, b, c, patch.object(api.delivery_routing, "set_manual_stop_order", return_value={}) as setter:
+			api.reset_courier_stop_order("Employee", PARTY)
+		setter.assert_called_once_with("Employee", PARTY, [], [BRANCH])
+
 	def test_a_courier_cannot_read_another_couriers_route(self):
 		with patch.object(api.frappe, "get_roles", return_value=["Jarz Courier"]):
 			with self.assertRaises(frappe.PermissionError):

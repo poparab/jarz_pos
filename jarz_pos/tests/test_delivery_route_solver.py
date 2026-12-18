@@ -174,17 +174,36 @@ class LatenessTests(unittest.TestCase):
 		# Without the slot the near stop wins.
 		self.assertEqual(solver.solve(self._two_sided(None)), [0, 1])
 
-	def test_lateness_is_weighted_three_to_one(self):
-		# Near-first finishes 60 s sooner but makes B late by (240 - slot_end).
-		# 20 s late costs 60 s (a wash); 10 s late (30 s) is cheaper than the 60 s
-		# detour, 30 s late (90 s) is dearer.
-		self.assertEqual(solver.solve(self._two_sided(230.0)), [0, 1])
-		self.assertEqual(solver.solve(self._two_sided(210.0)), [1, 0])
-		for slot_end in (230.0, 210.0):
+	def test_a_slotted_stop_goes_before_an_unslotted_one_even_off_the_way(self):
+		# Owner's rule 2026-12-18: earlier slots first, and "no slot" is the latest.
+		# Near-first would be 60 s faster and only 10 s late; the slot still wins.
+		for slot_end in (230.0, 210.0, 10_000.0):
 			problem = self._two_sided(slot_end)
-			self.assertAlmostEqual(
-				solver.objective(problem, solver.solve(problem)), solver.brute_force_best(problem)[0]
+			order = solver.solve(problem)
+			self.assertEqual(order, [1, 0], slot_end)
+			self.assertAlmostEqual(solver.objective(problem, order), solver.brute_force_best(problem)[0])
+
+	def test_lateness_is_still_weighted_three_to_one_inside_one_slot(self):
+		"""Same slot for both: the objective decides, as before the slot rule."""
+		positions = [0.0, -1.0, 2.0]
+		durations = [[abs(a - b) * 60.0 for b in positions] for a in positions]
+
+		def problem(slot_end):
+			return solver.RouteProblem(
+				stops=[solver.SolverStop(key="A", slot_end_s=slot_end), solver.SolverStop(key="B", slot_end_s=slot_end)],
+				durations_s=durations,
+				distances_m=durations,
+				stop_nodes=[1, 2],
+				origin_node=0,
 			)
+
+		for slot_end in (50.0, 150.0, 230.0, 1000.0):
+			p = problem(slot_end)
+			self.assertAlmostEqual(
+				solver.objective(p, solver.solve(p)), solver.brute_force_best(p)[0], msg=str(slot_end)
+			)
+		# Plenty of time: the shorter round (near stop first) wins.
+		self.assertEqual(solver.solve(problem(1000.0)), [0, 1])
 
 	def test_stops_without_a_slot_add_no_lateness(self):
 		problem = _line_problem(3)
@@ -209,6 +228,54 @@ class LatenessTests(unittest.TestCase):
 		# arrive 60, dwell 240, drive 60 -> arrive 360, dwell 240 -> done at 600.
 		self.assertEqual(evaluation.arrivals_s, [60.0, 360.0])
 		self.assertEqual(evaluation.total_s, 600.0)
+
+
+class SlotOrderTests(unittest.TestCase):
+	"""Earlier slots always first (owner, 2026-12-18)."""
+
+	def _problem(self, slots, xs):
+		positions = [0.0] + xs
+		durations = [[abs(a - b) * 60.0 for b in positions] for a in positions]
+		return solver.RouteProblem(
+			stops=[solver.SolverStop(key=f"S{i}", slot_end_s=s) for i, s in enumerate(slots)],
+			durations_s=durations,
+			distances_m=durations,
+			stop_nodes=[i + 1 for i in range(len(slots))],
+			origin_node=0,
+		)
+
+	def test_a_later_slot_on_the_way_waits_for_the_earlier_slot(self):
+		# S0 (8 PM slot) sits right next to the origin, S1/S2 (6:30 PM) are far out.
+		problem = self._problem([5400.0, 3600.0, 3600.0], [1.0, 20.0, 25.0])
+		order = solver.solve(problem)
+		self.assertEqual(order[-1], 0)
+		self.assertTrue(solver.respects_slot_order(problem, order))
+
+	def test_inside_a_slot_the_fastest_round_wins(self):
+		problem = self._problem([3600.0, 3600.0, 3600.0], [3.0, 1.0, 2.0])
+		self.assertEqual(solver.solve(problem), [1, 2, 0])
+
+	def test_no_slot_goes_last(self):
+		problem = self._problem([None, 3600.0], [1.0, 9.0])
+		self.assertEqual(solver.solve(problem), [1, 0])
+
+	def test_the_heuristic_path_keeps_slot_order_too(self):
+		rng = random.Random(5)
+		problem = _random_problem(rng, 14)
+		self.assertTrue(solver.respects_slot_order(problem, solver.solve(problem)))
+
+	def test_a_remembered_order_that_breaks_slot_order_is_dropped(self):
+		problem = self._problem([5400.0, 3600.0], [1.0, 20.0])
+		candidate = solver.solve(problem)
+		order, kept = solver.stabilise(problem, candidate, ["S0", "S1"])
+		self.assertEqual(order, candidate)
+		self.assertFalse(kept)
+
+	def test_locked_stops_are_exempt(self):
+		problem = self._problem([5400.0, 3600.0], [1.0, 20.0])
+		problem.stops[0] = solver.SolverStop(key="S0", slot_end_s=5400.0, locked=True)
+		self.assertEqual(solver.solve(problem), [0, 1])
+		self.assertTrue(solver.respects_slot_order(problem, [0, 1]))
 
 
 class LockTests(unittest.TestCase):

@@ -122,6 +122,33 @@ class TestRecordStateChange(unittest.TestCase):
 		self.assertEqual(fake.get_doc.call_args.args[0]["pos_profile"], "Dokki")
 
 
+class TestManualStopNumberIsCleared(unittest.TestCase):
+	"""A manager's stop number lives for one Out-for-Delivery trip (2026-12-18)."""
+
+	def test_a_state_change_clears_the_stop_number_in_one_conditional_update(self):
+		fake, _row = _patched_frappe()
+		with patch.object(sl, "frappe", fake):
+			sl.record_state_change("SINV-1", "Out for Delivery", "Delivered", "courier")
+		sql, params = fake.db.sql.call_args.args
+		self.assertIn("custom_delivery_sequence = 0", sql)
+		self.assertIn("ifnull(custom_delivery_sequence, 0) != 0", sql)
+		self.assertEqual(params, ("SINV-1",))
+
+	def test_no_state_change_no_clearing(self):
+		fake, _row = _patched_frappe()
+		with patch.object(sl, "frappe", fake):
+			sl.record_state_change("SINV-1", "Out for Delivery", "Out for Delivery", "x")
+		fake.db.sql.assert_not_called()
+
+	def test_a_clearing_failure_never_breaks_the_log(self):
+		fake, _row = _patched_frappe()
+		fake.db.sql.side_effect = RuntimeError("no column")
+		with patch.object(sl, "frappe", fake):
+			self.assertEqual(
+				sl.record_state_change("SINV-1", "Out for Delivery", "Delivered", "courier"), "ISL-2026-0000001"
+			)
+
+
 class TestNeverRaises(unittest.TestCase):
 	def test_insert_failure_is_swallowed_and_reported(self):
 		fake, _row = _patched_frappe(insert_side_effect=RuntimeError("db gone"))
