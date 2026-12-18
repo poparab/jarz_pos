@@ -79,7 +79,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 		versions = {
 			r["item_code"]: r["version"] for r in seed.RECIPES if r["item_code"].startswith("Tiramisu")
 		}
-		self.assertEqual({"Tiramisu Bowl": 1, "Tiramisu Large": 5, "Tiramisu Medium": 6, "Tiramisu Small": 4}, versions)
+		self.assertEqual({"Tiramisu Bowl": 1, "Tiramisu Large": 6, "Tiramisu Medium": 7, "Tiramisu Small": 5}, versions)
 
 	def test_all_sizes_share_the_same_steps_word_for_word(self):
 		# The recipe sheet merges SOPs whose steps are identical; the sizes are
