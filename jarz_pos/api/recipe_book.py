@@ -474,9 +474,13 @@ def packaging_role(name: str) -> str:
 # figure follows the BOM.  ``result`` rows are the "=" line of a step.
 # Tiramisu, per the 2026-11-07 method (see seed_recipe_sops.TIRAMISU_STEPS):
 # brew grinds:water 1:5 -> liquid 3x grinds; sugar = the BOM line (20 % of the
-# liquid); 25 % of the liquid (0.75x grinds) as sweet coffee into the mix (owner,
-# 2026-12-06: two savoiardi layers, so the soak grew while the cream coffee did
-# not).  The fill (savoiardi, coffee soak, cream, cocoa) is the Layers table.
+# liquid).  The soak follows the savoiardi: 16.2 g of sweet coffee per 28 g of
+# savoiardi on every size (owner, 2026-12-06 two layers; 2026-12-18 Large layer
+# 30 g), and the cream gets the rest of the sweet coffee (liquid + sugar - soak),
+# which keeps it at 7.8 / 5.4 / 3.6 g.  A fixed share of the grinds no longer
+# holds since the Large has less soak per gram of cream than the Medium.
+# The fill (savoiardi, coffee soak, cream, cocoa) is the Layers table.
+TIRAMISU_SOAK_PER_SAVOIARDI = 16.2 / 28  # g of sweet coffee per g of savoiardi
 JAR_PREP: dict[str, list[dict[str, Any]]] = {
 	"tiramisu": [
 		{
@@ -505,12 +509,21 @@ JAR_PREP: dict[str, list[dict[str, Any]]] = {
 			"title": "Cream",
 			"title_ar": "الكريمة",
 			"rows": [
-				{"label": "Sweet coffee", "label_ar": "قهوة محلاة", "parts": {"coffee beans": 0.75}},
+				{
+					"label": "Sweet coffee",
+					"label_ar": "قهوة محلاة",
+					"parts": {"coffee beans": 3, "powder sugar": 1, "savoiardi": -TIRAMISU_SOAK_PER_SAVOIARDI},
+				},
 				{"label": "Cheesecake mix", "label_ar": "خليط تشيز كيك", "parts": {"cheesecake mix": 1}},
 				{
 					"label": "Cream",
 					"label_ar": "كريمة",
-					"parts": {"cheesecake mix": 1, "coffee beans": 0.75},
+					"parts": {
+						"cheesecake mix": 1,
+						"coffee beans": 3,
+						"powder sugar": 1,
+						"savoiardi": -TIRAMISU_SOAK_PER_SAVOIARDI,
+					},
 					"result": True,
 				},
 			],
@@ -519,7 +532,11 @@ JAR_PREP: dict[str, list[dict[str, Any]]] = {
 			"title": "Savoiardi coffee",
 			"title_ar": "قهوة السافوياردي",
 			"rows": [
-				{"label": "Sweet coffee (the rest)", "label_ar": "قهوة محلاة (الباقي)", "parts": {"coffee beans": 2.85}},
+				{
+					"label": "Sweet coffee (the rest)",
+					"label_ar": "قهوة محلاة (الباقي)",
+					"parts": {"savoiardi": TIRAMISU_SOAK_PER_SAVOIARDI},
+				},
 			],
 		},
 	],

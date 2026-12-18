@@ -792,11 +792,16 @@ class TestJarPrep(unittest.TestCase):
 		from jarz_pos.api import recipe_book
 
 		self.rb = recipe_book
-		# Per jar, the live Tiramisu BOMs (2026-12-06 method): Large liquid 31.2062 g.
+		# Per jar, the live Tiramisu BOMs (Large layer 30 g, 2026-12-18): Large liquid 24.825 g.
 		self.grams = {
-			"Large": {"coffee beans": 10.4021, "powder sugar": 6.2412, "cheesecake mix": 89.2, "savoiardi": 50.679},
+			"Large": {"coffee beans": 8.275, "powder sugar": 4.965, "cheesecake mix": 89.2, "savoiardi": 38.009},
 			"Medium": {"coffee beans": 7.2014, "powder sugar": 4.3208, "cheesecake mix": 64.6, "savoiardi": 35.475},
-			"Small": {"coffee beans": 4.8009, "powder sugar": 2.8806, "cheesecake mix": 70 * 2 / 3 - 3.6},
+			"Small": {
+				"coffee beans": 4.8009,
+				"powder sugar": 2.8806,
+				"cheesecake mix": 70 * 2 / 3 - 3.6,
+				"savoiardi": 23.65,
+			},
 		}
 
 	def rows(self, steps):
@@ -809,15 +814,18 @@ class TestJarPrep(unittest.TestCase):
 		)
 		rows = self.rows(steps)
 		large = {k: v["grams"]["Large"] for k, v in rows.items()}
-		self.assertAlmostEqual(10.4021, large[("Coffee", "Coffee grinds")], places=3)
-		self.assertAlmostEqual(52.0105, large[("Coffee", "Water")], places=2)
-		self.assertAlmostEqual(31.2063, large[("Coffee", "Liquid coffee")], places=3)
-		self.assertAlmostEqual(6.2412, large[("Sugar into the coffee", "Powder sugar")], places=3)
-		self.assertAlmostEqual(37.4475, large[("Sugar into the coffee", "Sweet coffee")], places=2)
-		self.assertAlmostEqual(7.8016, large[("Cream", "Sweet coffee")], places=3)
+		self.assertAlmostEqual(8.275, large[("Coffee", "Coffee grinds")], places=3)
+		self.assertAlmostEqual(41.375, large[("Coffee", "Water")], places=2)
+		self.assertAlmostEqual(24.825, large[("Coffee", "Liquid coffee")], places=3)
+		self.assertAlmostEqual(4.965, large[("Sugar into the coffee", "Powder sugar")], places=3)
+		self.assertAlmostEqual(29.79, large[("Sugar into the coffee", "Sweet coffee")], places=2)
+		self.assertAlmostEqual(7.799, large[("Cream", "Sweet coffee")], places=2)
 		self.assertAlmostEqual(89.2, large[("Cream", "Cheesecake mix")], places=3)
-		self.assertAlmostEqual(97.0, large[("Cream", "Cream")], places=2)
-		self.assertAlmostEqual(29.6460, large[("Savoiardi coffee", "Sweet coffee (the rest)")], places=3)
+		self.assertAlmostEqual(97.0, large[("Cream", "Cream")], places=1)
+		self.assertAlmostEqual(21.991, large[("Savoiardi coffee", "Sweet coffee (the rest)")], places=2)
+		medium = {k: v["grams"]["Medium"] for k, v in rows.items()}
+		self.assertAlmostEqual(5.4, medium[("Cream", "Sweet coffee")], places=2)
+		self.assertAlmostEqual(20.525, medium[("Savoiardi coffee", "Sweet coffee (the rest)")], places=2)
 		# the sweet coffee splits exactly into the cream share and the soak
 		for size in ("Small", "Medium", "Large"):
 			whole = rows[("Sugar into the coffee", "Sweet coffee")]["grams"][size]

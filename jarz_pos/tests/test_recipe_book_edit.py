@@ -159,12 +159,12 @@ class TestPlaceholderRoundTrip(unittest.TestCase):
 		self.assertNotIn("{{", brew)
 		fill = next(s for s in form if s["title"] == "Fill each jar")["text"]
 		self.assertIn(f"[Savoiardi {edit.TIMES}0.5 each]", fill)
-		self.assertIn(f"[Coffee beans {edit.TIMES}1.425 each]", fill)
-		self.assertIn("[Cheesecake Mix + Coffee beans each]", fill)
+		self.assertIn(f"[Savoiardi {edit.TIMES}0.289286 each]", fill)
+		self.assertIn("[Cheesecake Mix + Coffee beans + Powder sugar + Savoiardi each]", fill)
 		self.assertEqual("{{item:Coffee beans|grams|x5}}", token_map[f"[Coffee beans {edit.TIMES}5]"])
 		self.assertEqual(
-			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}}",
-			token_map["[Cheesecake Mix + Coffee beans each]"],
+			"{{item:Cheesecake Mix+Coffee beans*3+powder sugar+Savoiardi*-0.578571|grams|each}}",
+			token_map["[Cheesecake Mix + Coffee beans + Powder sugar + Savoiardi each]"],
 		)
 
 	def test_mango_weighted_sums_round_trip_and_labels_never_collide(self):
@@ -1198,8 +1198,8 @@ class TestSeedJarLayers(unittest.TestCase):
 			evaluator(
 				{
 					"Savoiardi|grams|x0.5|each": 11.8,
-					"Coffee beans|grams|x1.425|each": 6.8,
-					"Cheesecake Mix+Coffee beans*0.75|grams|each": 46.74,
+					"Savoiardi|grams|x0.289286|each": 6.8,
+					"Cheesecake Mix+Coffee beans*3+powder sugar+Savoiardi*-0.578571|grams|each": 46.74,
 					"coco powder|grams|each": 1.3,
 				}
 			),

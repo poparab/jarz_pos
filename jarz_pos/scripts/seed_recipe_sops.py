@@ -823,15 +823,16 @@ MOLTEN_SOPS: list[dict[str, Any]] = [
 # (L 4->5, M 5->6, S 4->5) so the earlier SOPs stay on file.
 _SMALL = 2 / 3
 TIRAMISU_JAR_PORTIONS: dict[str, dict[str, Any]] = {
+	# Large layer 30 g (19 g savoiardi + 11 g soak), owner 2026-12-18.
 	"Tiramisu Large": {
-		"version": 5,
-		"liquid": 31.2062,
+		"version": 6,
+		"liquid": 24.825,
 		"cream": 97,
-		"savoiardi": 50.679,
+		"savoiardi": 38.009,
 		"cocoa": 3,
 	},
 	"Tiramisu Medium": {
-		"version": 6,
+		"version": 7,
 		"liquid": 21.6041,
 		"cream": 70,
 		"savoiardi": 35.475,
@@ -839,7 +840,7 @@ TIRAMISU_JAR_PORTIONS: dict[str, dict[str, Any]] = {
 	},
 	# Small is exactly 2/3 of the Medium.
 	"Tiramisu Small": {
-		"version": 4,
+		"version": 5,
 		"liquid": 21.6041 * _SMALL,
 		"cream": 70 * _SMALL,
 		"savoiardi": 35.475 * _SMALL,
@@ -851,21 +852,24 @@ TIRAMISU_JAR_PORTIONS: dict[str, dict[str, Any]] = {
 TIRAMISU_WATER_PER_GRIND = 5
 TIRAMISU_LIQUID_PER_GRIND = 3
 TIRAMISU_SUGAR_SHARE = 0.2  # of the liquid
-TIRAMISU_CREAM_COFFEE_SHARE = 0.25  # of the liquid (0.75 x grinds)
+# The soak follows the savoiardi on every size (16.2 g per 28 g); the cream
+# gets the rest of the sweet coffee (Large 7.8 / Medium 5.4 / Small 3.6 g).
+TIRAMISU_SOAK_PER_SAVOIARDI = 16.2 / 28
 
 
 def tiramisu_jar_spec(portions: dict[str, Any]) -> dict[str, float]:
 	"""Every per-jar figure in grams, derived from the liquid target."""
 	liquid = float(portions["liquid"])
 	sugar = liquid * TIRAMISU_SUGAR_SHARE
-	cream_coffee = liquid * TIRAMISU_CREAM_COFFEE_SHARE
+	savoiardi_coffee = float(portions["savoiardi"]) * TIRAMISU_SOAK_PER_SAVOIARDI
+	cream_coffee = liquid + sugar - savoiardi_coffee
 	return {
 		"grinds": liquid / TIRAMISU_LIQUID_PER_GRIND,
 		"water": liquid / TIRAMISU_LIQUID_PER_GRIND * TIRAMISU_WATER_PER_GRIND,
 		"liquid": liquid,
 		"sugar": sugar,
 		"cream_coffee": cream_coffee,
-		"savoiardi_coffee": liquid + sugar - cream_coffee,
+		"savoiardi_coffee": savoiardi_coffee,
 		"mix": float(portions["cream"]) - cream_coffee,
 		"cream": float(portions["cream"]),
 		"savoiardi": float(portions["savoiardi"]),
@@ -878,12 +882,15 @@ _WATER = "{{item:Coffee beans|grams|x5}}"
 _LIQUID = "{{item:Coffee beans|grams|x3}}"
 _SUGAR = "{{item:powder sugar|grams}}"
 _MIX = "{{item:Cheesecake Mix|grams}}"
-# 25 % of the liquid = 0.75 x the grinds; the rest of the sweet coffee
-# (liquid 3 + sugar 0.6 - 0.75) = 2.85 x the grinds.
-_CREAM_COFFEE = "{{item:Coffee beans|grams|x0.75}}"
-_SAVOIARDI_COFFEE = "{{item:Coffee beans|grams|x2.85}}"
+# Soak = 0.578571 x the savoiardi (16.2 / 28); the cream gets the rest of the
+# sweet coffee: liquid (3 x grinds) + sugar - soak.
+_SOAK = "0.578571"
+_HALF_SOAK = "0.289286"
+_SWEET_INTO_CREAM = "Coffee beans*3+powder sugar+Savoiardi*-" + _SOAK
+_CREAM_COFFEE = "{{item:" + _SWEET_INTO_CREAM + "|grams}}"
+_SAVOIARDI_COFFEE = "{{item:Savoiardi|grams|x" + _SOAK + "}}"
 # The cream is the mix plus the sweet coffee folded into it.
-_CREAM = "{{item:Cheesecake Mix+Coffee beans*0.75|grams}}"
+_CREAM = "{{item:Cheesecake Mix+" + _SWEET_INTO_CREAM + "|grams}}"
 
 TIRAMISU_STEPS: list[dict[str, Any]] = [
 	{
@@ -917,10 +924,10 @@ TIRAMISU_STEPS: list[dict[str, Any]] = [
 	{
 		"title": "Make the cream in one bowl",
 		"instruction": (
-			f"Mix {_CREAM_COFFEE} of the sweet coffee (25% of the liquid) into "
+			f"Mix {_CREAM_COFFEE} of the sweet coffee into "
 			f"{_MIX} of cheesecake mix = {_CREAM} of cream. The rest of the "
 			f"sweet coffee ({_SAVOIARDI_COFFEE}) is for the savoiardi.\n"
-			f"اخلط {_CREAM_COFFEE} من القهوة المحلاة (25% من القهوة السايلة) "
+			f"اخلط {_CREAM_COFFEE} من القهوة المحلاة "
 			f"مع {_MIX} خليط تشيز كيك = {_CREAM} كريمة. باقي القهوة المحلاة "
 			f"({_SAVOIARDI_COFFEE}) للسافوياردي."
 		),
@@ -932,12 +939,12 @@ TIRAMISU_STEPS: list[dict[str, Any]] = [
 		"title": "Fill each jar",
 		"instruction": (
 			"Two layers, each {{item:Savoiardi|grams|x0.5|each}} savoiardi + "
-			"{{item:Coffee beans|grams|x1.425|each}} coffee, then "
-			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}} cream, then "
+			"{{item:Savoiardi|grams|x" + _HALF_SOAK + "|each}} coffee, then "
+			"{{item:Cheesecake Mix+" + _SWEET_INTO_CREAM + "|grams|each}} cream, then "
 			"{{item:coco powder|grams|each}} cocoa on top.\n"
 			"طبقتين، كل طبقة {{item:Savoiardi|grams|x0.5|each}} سافوياردي + "
-			"{{item:Coffee beans|grams|x1.425|each}} قهوة، بعدين "
-			"{{item:Cheesecake Mix+Coffee beans*0.75|grams|each}} كريمة، بعدين "
+			"{{item:Savoiardi|grams|x" + _HALF_SOAK + "|each}} قهوة، بعدين "
+			"{{item:Cheesecake Mix+" + _SWEET_INTO_CREAM + "|grams|each}} كريمة، بعدين "
 			"{{item:coco powder|grams|each}} كاكاو على الوش."
 		),
 		"duration_mins": 1,

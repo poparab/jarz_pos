@@ -28,10 +28,10 @@ MEDIUM = {
 }
 BOM_PER_JAR = {
 	"Tiramisu Large": {
-		"Coffee beans": 0.0104021,
-		"powder sugar": 0.0062412,
+		"Coffee beans": 0.008275,
+		"powder sugar": 0.004965,
 		"Cheesecake Mix": 0.0892,
-		"Savoiardi": 0.050679,
+		"Savoiardi": 0.038009,
 		"coco powder": 0.003,
 	},
 	"Tiramisu Medium": MEDIUM,
@@ -119,9 +119,9 @@ class TestTiramisuRecipes(unittest.TestCase):
 		_, rendered = render_recipe("Tiramisu Large")
 
 		self.assertEqual(
-			"Brew 104 g of coffee grinds with 520.1 g of water (1 to 5). It gives "
-			"312.1 g of liquid coffee. Weigh the liquid: if it is short brew a little "
-			"more, if it is over keep only 312.1 g.",
+			"Brew 82.7 g of coffee grinds with 413.7 g of water (1 to 5). It gives "
+			"248.2 g of liquid coffee. Weigh the liquid: if it is short brew a little "
+			"more, if it is over keep only 248.2 g.",
 			english(rendered, 1),
 		)
 		self.assertEqual(
@@ -130,8 +130,8 @@ class TestTiramisuRecipes(unittest.TestCase):
 			english(rendered, 2),
 		)
 		self.assertEqual(
-			"Mix 78 g of the sweet coffee (25% of the liquid) into 892 g of "
-			"cheesecake mix = 970 g of cream. The rest of the sweet coffee (296.5 g) "
+			"Mix 78 g of the sweet coffee into 892 g of "
+			"cheesecake mix = 970 g of cream. The rest of the sweet coffee (219.9 g) "
 			"is for the savoiardi.",
 			english(rendered, 3),
 		)
@@ -166,7 +166,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 				spec["liquid"] + spec["sugar"], spec["cream_coffee"] + spec["savoiardi_coffee"], msg=item_code
 			)
 			self.assertAlmostEqual(spec["liquid"] * 0.2, spec["sugar"], msg=item_code)
-			self.assertAlmostEqual(spec["liquid"] * 0.25, spec["cream_coffee"], msg=item_code)
+			self.assertAlmostEqual(spec["savoiardi"] * 16.2 / 28, spec["savoiardi_coffee"], msg=item_code)
 			self.assertAlmostEqual(spec["grinds"] * 5, spec["water"], msg=item_code)
 
 	def test_run_totals_scale_with_the_jar_count(self):
@@ -180,7 +180,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 
 	def test_the_jar_step_quotes_one_jar_whatever_the_run(self):
 		expectations = {
-			"Tiramisu Large": ("25.3 g", "14.8 g", "97 g", "3 g"),
+			"Tiramisu Large": ("19 g", "11 g", "97 g", "3 g"),
 			"Tiramisu Medium": ("17.7 g", "10.3 g", "70 g", "2 g"),
 			"Tiramisu Small": ("11.8 g", "6.8 g", "46.7 g", "1.3 g"),
 		}
@@ -197,10 +197,10 @@ class TestTiramisuRecipes(unittest.TestCase):
 	def test_arabic_lines_carry_the_same_figures(self):
 		_, rendered = render_recipe("Tiramisu Large")
 		arabic = step_text(rendered, 1).split("\n")[2]
-		for figure in ("104 g", "520.1 g", "312.1 g"):
+		for figure in ("82.7 g", "413.7 g", "248.2 g"):
 			self.assertIn(figure, arabic)
 		arabic = step_text(rendered, 3).split("\n")[2]
-		for figure in ("78 g", "892 g", "970 g", "296.5 g"):
+		for figure in ("78 g", "892 g", "970 g", "219.9 g"):
 			self.assertIn(figure, arabic)
 
 	def test_notes_keep_the_per_jar_spec(self):
