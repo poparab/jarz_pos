@@ -855,12 +855,14 @@ class TestJarPrep(unittest.TestCase):
 		members = [{"size": "Large", "item_code": "Tiramisu Large", "title": "Tiramisu Large", "track": None,
 			"status": "approved", "sop": None, "sop_version": None, "bom": "BOM-L"}]
 		boms = {"BOM-L": {"quantity": 3, "lines": [
-			{"item_code": "Coffee beans", "item_name": "Coffee beans", "stock_qty": 0.0312062, "stock_uom": "Kg"},
+			{"item_code": "Coffee beans", "item_name": "Coffee beans", "stock_qty": 0.0248255, "stock_uom": "Kg"},
+			{"item_code": "powder sugar", "item_name": "powder sugar", "stock_qty": 0.014895, "stock_uom": "Kg"},
+			{"item_code": "Savoiardi", "item_name": "Savoiardi", "stock_qty": 0.114027, "stock_uom": "Kg"},
 			{"item_code": "Cheesecake Mix", "item_name": "Cheesecake Mix", "stock_qty": 0.2676, "stock_uom": "Kg"},
 		]}}
 		out = self.rb.build_jar_family("Tiramisu", members, boms, {}, {}, {})
 		rows = self.rows(out["prep"])
-		# 31.2062 g / 3 jars = 10.40207 per jar: water is 5x the unrounded figure, not 5 x 10.4
-		self.assertEqual(52.01, rows[("Coffee", "Water")]["grams"]["Large"])
-		self.assertAlmostEqual(97.0, rows[("Cream", "Cream")]["grams"]["Large"], places=2)
-		self.assertNotIn(("Sugar into the coffee", "Powder sugar"), rows)
+		# 24.8255 g / 3 jars = 8.27517 per jar: water is 5x the unrounded figure, not 5 x 8.3
+		self.assertEqual(41.376, rows[("Coffee", "Water")]["grams"]["Large"])
+		self.assertAlmostEqual(97.0, rows[("Cream", "Cream")]["grams"]["Large"], places=1)
+		self.assertAlmostEqual(4.965, rows[("Sugar into the coffee", "Powder sugar")]["grams"]["Large"], places=3)

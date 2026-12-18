@@ -125,7 +125,7 @@ class TestTiramisuRecipes(unittest.TestCase):
 			english(rendered, 1),
 		)
 		self.assertEqual(
-			"When the coffee is done, dissolve 62.4 g of powder sugar in it (20% of "
+			"When the coffee is done, dissolve 49.6 g of powder sugar in it (20% of "
 			"the liquid), then let it cool.",
 			english(rendered, 2),
 		)
