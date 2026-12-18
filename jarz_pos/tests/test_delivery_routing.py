@@ -4,7 +4,7 @@ The solver itself is covered by ``test_delivery_route_solver``. This module pins
 what the I/O layer adds around it:
 
 * the ``route`` block has exactly the contracted keys and units;
-* the origin ladder (live fix, none) and what ETAs do without one;
+* the origin ladder (live fix, branch pin, none) and what ETAs do without one;
 * an open delivery leg is locked at position 1, an unpinned order is listed as
   unroutable, never silently dropped;
 * the 60 s cache and the order memory behind the hysteresis;
@@ -123,9 +123,10 @@ def _row(name: str, **extra):
 class _Env:
 	"""Patches every I/O seam of ``delivery_routing`` and hands back the knobs."""
 
-	def __init__(self, rows, *, fix=COURIER_FIX, osrm=None):
+	def __init__(self, rows, *, fix=COURIER_FIX, osrm=None, branch_pin=None):
 		self.rows = rows
 		self.fix = fix
+		self.branch_pin = branch_pin
 		self.osrm = osrm
 		self.store: dict = {}
 		self.osrm_calls = 0
@@ -147,6 +148,7 @@ class _Env:
 				tracking, "courier_last_known_position", side_effect=lambda branch, party: self.fix or {}
 			),
 			patch.object(tracking, "eta_dwell_minutes", return_value=4),
+			patch.object(dr, "_branch_pin", side_effect=lambda branch: self.branch_pin),
 			patch.object(dr.osrm_client, "table", side_effect=table),
 			patch.object(dr, "_cache_get", side_effect=lambda key: self.store.get(key)),
 			patch.object(
@@ -328,6 +330,65 @@ class RouteBlockTests(unittest.TestCase):
 		self.assertAlmostEqual(
 			route["stops"][0]["leg_duration_s"], plain["stops"][0]["leg_duration_s"] * 1.35, delta=0.2
 		)
+
+
+class BranchOriginTests(unittest.TestCase):
+	"""No GPS fix: the courier's own route starts at the branch pin.
+
+	Staging 2026-12-18: with the phone not sharing, the route had no start, so the
+	first stop was arbitrary and an 8 PM order led three 6:30 PM ones.
+	"""
+
+	#: South of every pin, so the route must run SOUTH -> NEAR -> MID -> FAR.
+	BRANCH_PIN = (29.9700, 31.2357)
+
+	def test_no_fix_starts_the_route_at_the_branch(self):
+		rows = [_row("SINV-FAR"), _row("SINV-SOUTH"), _row("SINV-MID"), _row("SINV-NEAR")]
+		with _Env(rows, fix=None, branch_pin=self.BRANCH_PIN):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual(route["origin"]["source"], "branch")
+		self.assertEqual(
+			(route["origin"]["latitude"], route["origin"]["longitude"]), self.BRANCH_PIN
+		)
+		self.assertEqual(
+			[s["invoice"] for s in route["stops"]],
+			["SINV-SOUTH", "SINV-NEAR", "SINV-MID", "SINV-FAR"],
+		)
+		# Measured from the branch, so ETAs and the finish are real numbers now.
+		self.assertIsNotNone(route["finish_at"])
+		for stop in route["stops"]:
+			self.assertIsNotNone(stop["eta"])
+			self.assertIsNotNone(stop["eta_minutes"])
+
+	def test_a_live_fix_still_wins_over_the_branch(self):
+		with _Env([_row("SINV-NEAR")], branch_pin=self.BRANCH_PIN):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual(route["origin"]["source"], "live_fix")
+
+	def test_a_stale_fix_falls_back_to_the_branch(self):
+		stale = dict(COURIER_FIX, updated_at="2026-12-12 18:00:00")
+		with _Env([_row("SINV-NEAR")], fix=stale, branch_pin=self.BRANCH_PIN):
+			with patch.object(tracking, "_fix_is_fresh", return_value=False):
+				route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual(route["origin"]["source"], "branch")
+
+	def test_a_branch_without_a_pin_leaves_no_origin(self):
+		with _Env([_row("SINV-NEAR")], fix=None, branch_pin=None):
+			route = dr.plan_courier_route("Employee", PARTY, [BRANCH])
+		self.assertEqual(route["origin"]["source"], "none")
+
+	def test_the_customer_page_never_shows_a_branch_based_eta(self):
+		row = dict(_row("SINV-NEAR"), custom_courier_party=PARTY, custom_courier_party_type="Employee")
+		with _Env([row], fix=None, branch_pin=self.BRANCH_PIN, osrm=lambda points: None):
+			self.assertIsNone(dr.eta_for_invoice(row))
+
+	def test_suggest_courier_keeps_branch_origin_for_empty_hands_only(self):
+		with _Env([_row("SINV-NEAR")], fix=None, branch_pin=self.BRANCH_PIN):
+			busy = dr._gather("Employee", PARTY, [BRANCH], allow_branch_origin=True)
+		self.assertEqual(busy.origin["source"], "none")
+		with _Env([], fix=None, branch_pin=self.BRANCH_PIN):
+			idle = dr._gather("Employee", PARTY, [BRANCH], origin_branches=[BRANCH], allow_branch_origin=True)
+		self.assertEqual(idle.origin["source"], "branch")
 
 
 class CacheAndMemoryTests(unittest.TestCase):

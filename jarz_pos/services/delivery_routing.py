@@ -24,10 +24,12 @@ How the numbers are resolved
 * **Slot end**: ``custom_delivery_date + custom_delivery_time_from +
   custom_delivery_duration`` through :func:`tracking._slot_window` -- the same
   reading the customer page uses; a blank duration means one hour.
-* **Origin**: the live fix when it is no older than the ETA fix-age cap; for a
-  courier holding nothing, the branch pin (Shift Location of the POS Profile)
-  when there is no fix; otherwise none, and then ETAs are null while the order is
-  still optimised from the first stop as a free start.
+* **Origin**: the live fix when it is no older than the ETA fix-age cap; else the
+  branch pin (Shift Location of the POS Profile) -- for the courier's own route
+  always, for ``suggest_courier`` only when the courier holds nothing; else none,
+  and then ETAs are null while the order is still optimised from the first stop
+  as a free start. A branch-origin route's ETAs read "leaving the branch now"; the
+  customer page never uses them (:func:`eta_for_invoice` needs a live fix).
 
 Nothing here writes anything but two Redis keys, and nothing here may break its
 callers: the run sheet, the live map and the customer page all treat a failed
@@ -281,7 +283,16 @@ def _gather(
 	exclude_invoice: str | None = None,
 	origin_branches: list[str] | None = None,
 	allow_branch_origin: bool = False,
+	branch_origin_when_no_fix: bool = False,
 ) -> _Hand:
+	"""Read the hand. Origin: live fix, then the branch pin when allowed, else none.
+
+	``allow_branch_origin`` (suggest_courier) starts an EMPTY-handed courier at the
+	branch. ``branch_origin_when_no_fix`` (the courier's own route) does so whatever
+	they hold: with no GPS the route used to have no start at all, so the first stop
+	was arbitrary and slot lateness could not be weighed -- on staging 2026-12-18 an
+	8 PM order was put ahead of three 6:30 PM ones.
+	"""
 	hand = _Hand(party_type, party)
 	rows = _hand_rows(party_type, party, branches)
 	if exclude_invoice:
@@ -307,7 +318,11 @@ def _gather(
 			branch = str(row.get("custom_kanban_profile") or row.get("pos_profile") or "").strip()
 			if branch and branch not in scan:
 				scan.append(branch)
-	hand.origin = _origin(party, scan, allow_branch_origin=allow_branch_origin and not rows)
+	hand.origin = _origin(
+		party,
+		scan,
+		allow_branch_origin=(allow_branch_origin and not rows) or branch_origin_when_no_fix,
+	)
 	return hand
 
 
@@ -391,7 +406,7 @@ def plan_courier_route(
 
 	Use :func:`plan_courier_route_safe` from anything that must not break.
 	"""
-	hand = _gather(party_type, party, branches)
+	hand = _gather(party_type, party, branches, branch_origin_when_no_fix=True)
 	route, _ = _plan_hand(hand)
 	return route
 
