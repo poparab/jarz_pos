@@ -268,7 +268,8 @@ APPLE_FILLING = _recipe(
 	[
 		_ing("Apples", 1000, note="firm, tart, green; 1 cm dice; weighed after peeling and coring"),
 		_ing("Butter", 40),
-		_ing("Brown sugar", 120),
+		_ing("White sugar", 108),
+		_ing("Molasses", 12, note="black molasses"),
 		_ing("Lemon juice", 20),
 		_ing("Cinnamon", 6),
 		_ing("Salt", 1),
@@ -280,9 +281,10 @@ APPLE_FILLING = _recipe(
 		_step(
 			"Toss the apples with lemon and sugar, and rest",
 			"Toss {{item:Apples|grams}} diced apple with {{item:Lemon juice|grams}} lemon juice at once so it doesn't brown, "
-			"then with {{item:Brown sugar|grams}} brown sugar. Rest 20 minutes: the sugar pulls juice out of the apple.\n"
+			"then with {{item:White sugar|grams}} white sugar and {{item:Molasses|grams}} black molasses. "
+			"Rest 20 minutes: the sugar pulls juice out of the apple.\n"
 			"قلّب {{item:Apples|grams}} تفاح مقطع مكعبات مع {{item:Lemon juice|grams}} عصير ليمون على طول عشان ما يسمرش، "
-			"وبعدين مع {{item:Brown sugar|grams}} سكر بني. سيبه 20 دقيقة: السكر بيسحب عصير التفاح.",
+			"وبعدين مع {{item:White sugar|grams}} سكر أبيض و {{item:Molasses|grams}} عسل أسود. سيبه 20 دقيقة: السكر بيسحب عصير التفاح.",
 			22,
 			"Per Batch",
 		),
@@ -312,6 +314,8 @@ APPLE_FILLING = _recipe(
 			10,
 		),
 	],
+	version=2,
+	change_summary="No brown sugar: its 120 g is now 108 g white sugar + 12 g black molasses (2026-12-19).",
 )
 
 APPLE_CRUMBS = _recipe(
@@ -434,8 +438,8 @@ COOKIE_V2 = _recipe(
 	[
 		_ing("Butter", 227, section="Dough", note="Flechard, browned"),
 		_ing("Water", 5, section="Dough", note="put back after browning, only part of what boils off"),
-		_ing("Brown sugar", 200, section="Dough", note="or 185 g white + 15 g black molasses"),
-		_ing("White sugar", 100, section="Dough"),
+		_ing("White sugar", 280, section="Dough", note="100 g + the 180 g that replaced brown sugar"),
+		_ing("Molasses", 20, section="Dough", note="black molasses"),
 		_ing("Whole eggs", 75, section="Dough", note="beaten and weighed; 1.5 eggs, 3 eggs = 2 batches"),
 		_ing("Vanilla", 5, section="Dough"),
 		_ing("Flour", 300, section="Dough", note="the cake flour we already use"),
@@ -468,10 +472,10 @@ COOKIE_V2 = _recipe(
 		),
 		_step(
 			"Wet mix, spatula only",
-			"Stir the butter, {{item:Brown sugar|grams}} brown sugar and {{item:White sugar|grams}} white sugar with a spatula "
+			"Stir the butter, {{item:White sugar|grams}} white sugar and {{item:Molasses|grams}} black molasses with a spatula "
 			"until even. Beat the eggs in a cup, weigh {{item:Whole eggs|grams}}, and stir them in with {{item:Vanilla|grams}} "
 			"vanilla and the water until glossy. No whisk: it beats in air.\n"
-			"قلّب الزبدة مع {{item:Brown sugar|grams}} سكر بني و {{item:White sugar|grams}} سكر أبيض بالسباتولا لحد ما يتجانس. "
+			"قلّب الزبدة مع {{item:White sugar|grams}} سكر أبيض و {{item:Molasses|grams}} عسل أسود بالسباتولا لحد ما يتجانس. "
 			"اضرب البيض في كوباية وزن {{item:Whole eggs|grams}} وقلّبهم مع {{item:Vanilla|grams}} فانيليا والمية لحد ما يلمع. "
 			"من غير خفاقة: بتدخل هوا.",
 			5,
@@ -540,9 +544,10 @@ COOKIE_V2 = _recipe(
 			1,
 		),
 	],
-	version=2,
+	version=3,
 	change_summary=(
-		"After the first bake you tasted only chocolate and the dough was too airy: half the chocolate (150 g sieved 1 cm chunks), "
+		"No brown sugar (2026-12-19): its 200 g is now 180 g white sugar + 20 g black molasses. Otherwise as v2: "
+		"after the first bake you tasted only chocolate and the dough was too airy: half the chocolate (150 g sieved 1 cm chunks), "
 		"less soda (3 g), egg (75 g) and water put back (5 g), no cornstarch, stirred not whisked, and pulled later at 78-82 °C."
 	),
 )
