@@ -683,6 +683,7 @@ class TestOnRealSite(unittest.TestCase):
 		return start.strftime("%H:%M:00"), end.strftime("%H:%M:00")
 
 	def _shift_type(self):
+		self.shift_window = self._off_window()
 		doc = frappe.get_doc(
 			{
 				"doctype": "Shift Type",
@@ -691,8 +692,8 @@ class TestOnRealSite(unittest.TestCase):
 				# gate's branch geofence (not HRMS's shift match) is what answers.
 				# Placed 12 hours from now: a fixed 03:00-03:30 window (plus its
 				# check-out grace) failed every CI run pushed between 03:00 and ~04:30.
-				"start_time": self._off_window()[0],
-				"end_time": self._off_window()[1],
+				"start_time": self.shift_window[0],
+				"end_time": self.shift_window[1],
 			}
 		)
 		doc.insert(ignore_permissions=True)
@@ -746,7 +747,7 @@ class TestOnRealSite(unittest.TestCase):
 		self.assertFalse(out["can_checkout_anywhere"])
 		self.assertEqual(out["today_shift"]["shift_type"], self.shift_type)
 		self.assertEqual(out["today_shift"]["radius"], 200)
-		self.assertEqual(out["today_shift"]["start"], "03:00")
+		self.assertEqual(out["today_shift"]["start"], self.shift_window[0][:5])
 		self.assertIn("server_time", out)
 
 	def test_login_without_employee_is_told_so(self):
