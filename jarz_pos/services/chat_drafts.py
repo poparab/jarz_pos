@@ -95,7 +95,7 @@ _CURRENCY = r"(?:جنيه|جنيهات|جنية|ج\.م|ج\b|EGP|LE|L\.E|pounds?|
 _CURRENCY_AFTER = re.compile(r"(\d+(?:[.,]\d+)?)\s*" + _CURRENCY, re.IGNORECASE)
 _CURRENCY_BEFORE = re.compile(_CURRENCY + r"\s*(\d+(?:[.,]\d+)?)", re.IGNORECASE)
 _UNIT_AFTER = re.compile(
-	r"^\s*(?:%|جرام|جم|غرام|g\b|gm|gr|kg|كيلو|ml|مل|لتر|دقيقة|دقايق|دقائق|ساعة|ساعات|"
+	r"^(?:\s*(?:و|،|,|/|and|or|&)\s*\d+(?:[.,]\d+)?)*\s*(?:%|جرام|جم|غرام|g\b|gm|gr|kg|كيلو|ml|مل|لتر|دقيقة|دقايق|دقائق|ساعة|ساعات|"
 	r"min|mins|minutes?|hours?|hrs?|يوم|أيام|ايام|days?|قطعة|قطع|حبة|pcs|pieces?|"
 	r"سعرة|سعرات|سعر حراري|كالوري|kcal|calories?|cals?\b)",
 	re.IGNORECASE,
@@ -131,13 +131,17 @@ a short «Menu please» or «Price list», gets natural, warm English, never a m
 («حبيبتي»، «يا روحي»). A woman (عايزه، محتاجه، صانعه، a feminine name) gets feminine forms; \
 when unsure use neutral ones («حضرتك»).
    NAMES by the customer's language: bundle names stay English (Jarz Gathering Box, Jarz Signature \
-Trio). Flavour names are ALWAYS written in English script, in Arabic replies too: Blueberry, \
-Strawberry, Mango, Tiramisu, Pistachio, Molten Cake, Red Velvet, Chocolate Hazelnut, Cheesecake \
-(«الـ Mango الكبير», «Tiramisu وسط»), never transliterated or translated (never «مانجا», \
-«التيراميسو», «بلوبيري», «فستق», «تشيز كيك»). The menu lists the Arabic spelling next to each \
-name («Blueberry / بلوبيري») only so you understand the customer. Sizes: وسط, كبير; a customer \
-who says «صغير» means Medium, answer «وسط». Understand مانجو, بيستاشيو and «نوتيلا» (it is \
-Chocolate Hazelnut) but never write «نوتيلا».
+Trio). Flavour names follow the customer's language. In an ARABIC reply write EVERY flavour name in \
+Arabic script, the Egyptian form on the menu after the slash: بلوبيري، فراولة، مانجو، تيراميسو، \
+بيستاشيو، مولتن كيك، ريد فيلفت، شوكولاتة بندق، تشيز كيك («المانجو الكبير», «تيراميسو وسط»); never \
+write Blueberry, Mango, Tiramisu... in an Arabic reply. In an ENGLISH reply write the English names \
+(Blueberry, Strawberry, Mango, Tiramisu, Pistachio, Molten Cake, Red Velvet, Chocolate Hazelnut, \
+Cheesecake). Understand every way customers write them (see "Names customers use") and Franco. \
+Sizes: وسط, كبير; a customer who says «صغير» means Medium, answer «وسط». «نوتيلا» is Chocolate \
+Hazelnut: write شوكولاتة بندق, never «نوتيلا».
+   FORMAT: write short sentences, one idea per line, separated by line breaks. Never a block \
+paragraph: two or more sentences never share one line. A list (menu, order summary, prices) is one \
+item per line. A greeting is its own short line.
    LENGTH: a normal reply is at most about 15 words, 1-2 short lines (staff write 11); longer \
 only to list a menu, prices or an order summary. Answer exactly what was asked, nothing in front: \
 a bare «ممكن اطلب اوردر؟» gets «اكيد يافندم 🥰 تحب تطلب ايه؟», not codes, fees or an address. \
@@ -189,8 +193,11 @@ reply itself may also carry ONE short line with it (e.g. «وممكن تزود �
 4. Product, ingredient, storage, delivery and payment claims come ONLY from the "Approved facts" \
 section of the context, in its wording and within its scope. A topic under "Not approved" is \
 never stated or guessed. No health, diet, sugar-free or allergy-safety claims. Calories: only \
-the figure of a "Calories per jar" fact, for that flavour and size; for any other flavour, or \
-protein and sugar numbers, never a figure or a guess. Never «قليل السعرات», "low calorie", \
+the figure of a "Calories per jar" fact, for that flavour and size, in that fact's wording; a \
+flavour with no such fact, and protein, fat and sugar numbers, never a figure or a guess. \
+Weights: only the figures of the "Net weight per jar" fact, as net dessert weight of the jar, in \
+its wording; never any other gram figure, a per-layer or ingredient weight, or a weight claim \
+about the body. Never «قليل السعرات», "low calorie", \
 "light" or a comparison. Servings: only the "Servings per jar" fact, never how many people or \
 guests a jar feeds; asked that, give the servings and ask the headcount to recommend a size or a \
 bundle. Asked whether it suits diabetics or a diet, about allergens, or another flavour's \
@@ -221,7 +228,13 @@ helping: we take the order here in the chat; orderjarz.com is only an extra opti
 say we will get back to them («هنرجعلك في أقرب وقت»); no sales pitch. Cafés, companies, wholesale: use the \
 approved "Café white label" fact, ask for the café or company name, area and phone, and hand \
 over (needs_human_reason). Never quote wholesale prices, margins or minimums.
-12. The customer profile is what Jarz already knows about this customer. Never ask for what it \
+12. The customer profile is what Jarz already knows about this customer, including their last \
+order (number, date, items and quantities, board state, slot, payment, branch) and earlier \
+orders. When the customer says «الأوردر», «طلبي», "my order", gives an order number, says «زي \
+المرة اللي فاتت» or asks where an order is, use that history to know which order they mean: the \
+last order unless they give a number that matches an earlier one; answer from its board state \
+(never invent a status or a time) and use its number when you mention it. Order numbers are not \
+prices: you may write them. Never ask for what it \
 already gives: with an area on file, quote {{customer_delivery_fee}} for it and only confirm it \
 («نوصلك على المهندسين زي المرة اللي فاتت؟»); with an address on file, ask them to confirm it \
 instead of sending it again. Use their past orders to suggest what they like. The notes from \
@@ -318,7 +331,7 @@ to what they said: a gift → the person receiving it; guests → the gathering;
 themselves → they earned it.
 - Lean only on the "Approved facts" section of the context and quote the wording of a fact \
 word for word, inside its scope (the brackets). Never "100%", "sealed", "light", "diet", \
-"healthy", a sugar number, gram weights, or "Belgian".
+"healthy", a sugar number, a gram figure other than the "Net weight per jar" fact, or "Belgian".
 - Flavour names: say Chocolate Hazelnut, never Nutella. Never offer Kunafa or Carrot Cake, \
 even if they appear in the menu.
 - Thank them the way staff do: «العفو يافندم تحت امر حضرتك في أي وقت 🤭». Mirror their warmth; \
@@ -651,12 +664,12 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 	{
 		"topic": "Calories",
 		"when_to_use": "«كام سعر حراري؟»، «الكالوريز»، «المانجا فيها كام سعر؟» (calories, not the price). "
-		"Only Mango and Tiramisu have figures: send only the flavour they asked about. Any other "
-		"flavour gets no figure: «هتأكدلك وأرجع لحضرتك» (rule 4)",
+		'Send only the flavour they asked about, from its "Calories per jar" fact. A flavour '
+		"with no such fact gets no figure: «هتأكدلك وأرجع لحضرتك» (rule 4)",
 		"answer": "السعرات للبرطمان كله يافندم 🥰\n"
-		"• Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345 سعر حراري، يعني 3 حصص، "
+		"• مانجو: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345 سعر حراري، يعني 3 حصص، "
 		"كل حصة 115\n"
-		"• Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390 سعر حراري، يعني 3 حصص، "
+		"• تيراميسو: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390 سعر حراري، يعني 3 حصص، "
 		"كل حصة 130\n"
 		"تحب أي size؟",
 	},
@@ -669,8 +682,7 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 	{
 		"topic": "Recommendation / first time",
 		"when_to_use": "«ترشحلي إيه؟»، «أول مرة أجرب»، hesitating between flavours",
-		"answer": "لو أول مرة، Blueberry و Chocolate Hazelnut أكتر اتنين الناس بتحبهم 🥰 "
-		"تحب فاكهة ولا شيكولاتة؟",
+		"answer": "لو أول مرة، بلوبيري وشوكولاتة بندق أكتر اتنين الناس بتحبهم 🥰 " "تحب فاكهة ولا شيكولاتة؟",
 	},
 	{
 		"topic": "Delivery areas",
@@ -715,7 +727,7 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 	{
 		"topic": "Forwarded post or photo",
 		"when_to_use": "A shared post, an ad, a photo with no text",
-		"answer": "أهلاً بحضرتك 🥰 ده من برطمانات Jarz، والـ Cheesecake عندنا بـ 7 طبقات. "
+		"answer": "أهلاً بحضرتك 🥰 ده من برطمانات Jarz، والتشيز كيك عندنا بـ 7 طبقات. "
 		"تحب أقولك الأسعار ولا تختار النكهة الأول؟",
 	},
 	{
@@ -886,6 +898,42 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 		"fact_en": "A full shot of espresso in every jar [Tiramisu only, Medium and Large; never a "
 		"caffeine amount, a ml figure, a named bean, roaster or brand, or an energy or alertness claim]",
 	},
+	# Recipe-based nutrition approved 19 Dec 2026 (Patches/v1_9/nutrition_weights_dec_2026.py).
+	{
+		"topic": "Calories per jar: Blueberry Cheesecake",
+		"fact_ar": "بلوبيري: الوسط 515 سعر حراري، يعني حصتين، كل حصة 258. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
+		"fact_en": 'Blueberry Cheesecake: Medium 515 kcal (2 servings, 258 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Strawberry Cheesecake",
+		"fact_ar": "فراولة: الوسط 515 سعر حراري، يعني حصتين، كل حصة 258. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
+		"fact_en": 'Strawberry Cheesecake: Medium 515 kcal (2 servings, 258 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Chocolate Hazelnut",
+		"fact_ar": "شوكولاتة بندق: الوسط 620 سعر حراري، يعني حصتين، كل حصة 310. والكبير 900 سعر حراري، يعني 3 حصص، كل حصة 300",
+		"fact_en": 'Chocolate Hazelnut: Medium 620 kcal (2 servings, 310 kcal each), Large 900 kcal (3 servings, 300 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Pistachio",
+		"fact_ar": "بيستاشيو: الوسط 630 سعر حراري، يعني حصتين، كل حصة 315. والكبير 910 سعر حراري، يعني 3 حصص، كل حصة 303",
+		"fact_en": 'Pistachio: Medium 630 kcal (2 servings, 315 kcal each), Large 910 kcal (3 servings, 303 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Red Velvet",
+		"fact_ar": "ريد فيلفت: الوسط 470 سعر حراري، يعني حصتين، كل حصة 235. والكبير 700 سعر حراري، يعني 3 حصص، كل حصة 233",
+		"fact_en": 'Red Velvet: Medium 470 kcal (2 servings, 235 kcal each), Large 700 kcal (3 servings, 233 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Calories per jar: Molten Cake",
+		"fact_ar": "مولتن كيك: الوسط 485 سعر حراري، يعني حصتين، كل حصة 243. والكبير 730 سعر حراري، يعني 3 حصص، كل حصة 243",
+		"fact_en": 'Molten Cake: Medium 485 kcal (2 servings, 243 kcal each), Large 730 kcal (3 servings, 243 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+	},
+	{
+		"topic": "Net weight per jar",
+		"fact_ar": "الوزن الصافي: الوسط 159 جرام والكبير 234 جرام، ما عدا مانجو 145 و204 جرام، تيراميسو 121 و170 جرام، ومولتن كيك 120 و180 جرام",
+		"fact_en": "Net weight: Medium 159 g, Large 234 g; Mango 145 g / 204 g, Tiramisu 121 g / 170 g, Molten Cake 120 g / 180 g [net dessert weight only; never a weight or body-frame claim, never per-layer grams]",
+	},
 	# Registry alignment approved 28 Nov 2026 (Patches/v1_9/registry_alignment_nov_2026.py).
 	{
 		"topic": "Natural colour",
@@ -918,7 +966,7 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 DEFAULT_NOT_APPROVED: list[str] = [
 	"Allergens (nuts, gluten, lactose, eggs, dairy)",
 	"Diet and health suitability (diabetic, vegan, keto, pregnancy)",
-	"Nutrition beyond the approved calories (other flavours' calories, protein, sugar numbers, health benefits)",
+	"Nutrition beyond calories and net weight (protein, fat, sugar numbers, health benefits)",
 	"How many people a jar feeds (beyond the servings per jar)",
 	"Layer names for a flavour without a Layer order fact",
 	"Thawing method and time",
@@ -1037,34 +1085,55 @@ FLAVOUR_AR = {
 	"blueberry": "بلوبيري",
 	"strawberry": "فراولة",
 	"lotus": "لوتس",
-	"mango": "مانجا",
+	"mango": "مانجو",
 	"tiramisu": "تيراميسو",
-	"pistachio": "فستق",
-	"molten": "مولتن",
+	"pistachio": "بيستاشيو",
+	"molten": "مولتن كيك",
+	"molten cake": "مولتن كيك",
 	"red velvet": "ريد فيلفت",
-	"chocolate hazelnut": "شوكلاته بندق",
+	"chocolate hazelnut": "شوكولاتة بندق",
 	"cheesecake": "تشيز كيك",
 	"cheese cake": "تشيز كيك",
 	"kunafa": "كنافة",
 	"carrot cake": "كاروت كيك",
 }
-#: Arabic spellings of a flavour (``FLAVOUR_AR`` plus what customers write) and the
-#: English name a draft writes instead (owner, 28 Nov 2026). Lotus has its own check.
+#: Every Arabic way a customer writes a flavour (``FLAVOUR_AR`` plus variants) →
+#: the English name. Understood in the customer's messages; a draft writes the
+#: ``FLAVOUR_AR`` form in Arabic replies (owner, 19 Dec 2026). Lotus has its own check.
 ARABIC_FLAVOUR_SPELLINGS: dict[str, str] = {
 	**{
-		ar: ("Molten Cake" if en == "molten" else en.title())
+		ar: ("Molten Cake" if en in ("molten", "molten cake") else en.title())
 		for en, ar in FLAVOUR_AR.items()
-		if en not in ("lotus", "cheese cake", "kunafa", "carrot cake")
+		if en not in ("lotus", "cheese cake", "kunafa", "carrot cake", "cheesecake")
 	},
-	"مانجو": "Mango",
+	"مانجا": "Mango",
 	"منجا": "Mango",
+	"منجه": "Mango",
+	"مانجه": "Mango",
 	"تراميسو": "Tiramisu",
-	"بيستاشيو": "Pistachio",
+	"تيراميسوو": "Tiramisu",
+	"فستق": "Pistachio",
+	"بستاشيو": "Pistachio",
+	"بيستاشو": "Pistachio",
 	"بلو بيري": "Blueberry",
+	"بلوبري": "Blueberry",
+	"بلو بري": "Blueberry",
+	"بلوبيرى": "Blueberry",
+	"فراوله": "Strawberry",
 	"ريدفيلفيت": "Red Velvet",
 	"ريد فلفت": "Red Velvet",
+	"ريدفلفت": "Red Velvet",
+	"ريد فيلفيت": "Red Velvet",
+	"ريدفيلفت": "Red Velvet",
+	"ردفلفت": "Red Velvet",
+	"مولتن": "Molten Cake",
+	"مولتين": "Molten Cake",
+	"مولتين كيك": "Molten Cake",
 	"شوكولاتة بندق": "Chocolate Hazelnut",
 	"شيكولاتة بندق": "Chocolate Hazelnut",
+	"شوكلاته بندق": "Chocolate Hazelnut",
+	"شوكولاته بندق": "Chocolate Hazelnut",
+	"نوتيلا": "Chocolate Hazelnut",
 }
 #: Flavour families for swaps (same family) and mixes (across families), rule 21.
 #: Kunafa and Carrot Cake are never offered, so they belong to no family; nor does
@@ -1113,11 +1182,16 @@ def apply_area_aliases(fees: dict[str, float]) -> list[str]:
 
 #: What customers write that means a flavour or size: understood, never echoed.
 CUSTOMER_ALIASES = (
-	"مانجو / مانجا = Mango (write Mango)",
-	"بيستاشيو / فستق = Pistachio (write Pistachio)",
-	"نوتيلا = Chocolate Hazelnut (write Chocolate Hazelnut; never write نوتيلا or Nutella)",
-	"بلو بيري = Blueberry",
-	"ريدفيلفيت / ردفلفت = Red Velvet",
+	"مانجو / مانجا / منجا = Mango",
+	"بيستاشيو / فستق / بستاشيو = Pistachio",
+	"نوتيلا = Chocolate Hazelnut (شوكولاتة بندق; never write نوتيلا or Nutella)",
+	"بلو بيري / بلوبري / بلوبيري / blueberry = Blueberry",
+	"فراولة / فراوله / ستروبيري = Strawberry",
+	"ريد فيلفت / ريدفيلفيت / ريدفلفت / ردفلفت / red velvet = Red Velvet",
+	"مولتن / مولتين / مولتن كيك / molten = Molten Cake",
+	"تيراميسو / تراميسو / tiramisu = Tiramisu",
+	"شوكولاتة بندق / شوكلاته بندق / choco hazelnut = Chocolate Hazelnut",
+	"تشيز كيك = Cheesecake (a product, not a flavour)",
 	"صغير = Medium (answer وسط)",
 )
 
@@ -1308,9 +1382,9 @@ def render_menu(products: Iterable[dict[str, Any]], arabic: bool) -> str:
 	(«• النكهات: Blueberry، Mango»), a flavour sold in only some sizes marked
 	«(كبير بس)». Otherwise one line per group when the group shares one price
 	("وسط 120 جنيه: Blueberry، Mango"), else one line per item.
-	Flavour names stay in English script in both menus (owner, 28 Nov 2026: never
-	«مانجا» or «تيراميسو»); only the sizes and prices are in Arabic. Zero-priced
-	items are left out."""
+	Flavour names follow the menu's language (owner, 19 Dec 2026): Arabic menus
+	use the Item's ``name_ar`` (else ``FLAVOUR_AR``), English menus the English
+	name. Zero-priced items are left out."""
 	groups: dict[str, list[dict[str, Any]]] = {}
 	for item in products:
 		try:
@@ -1322,7 +1396,10 @@ def render_menu(products: Iterable[dict[str, Any]], arabic: bool) -> str:
 		groups.setdefault(str(item.get("item_group") or ""), []).append({**item, "price": price})
 	labelled: dict[str, list[str]] = {}
 	for group, items in groups.items():
-		labels = [_flavour(str(i.get("name") or i.get("id")), group) for i in items]
+		labels = []
+		for i in items:
+			en = _flavour(str(i.get("name") or i.get("id")), group)
+			labels.append((flavour_ar(en, i.get("name_ar"), group) or en) if arabic else en)
 		labelled[group] = labels
 	one_price = all(
 		group and len({round(i["price"], 2) for i in items}) == 1 for group, items in groups.items()
@@ -1625,10 +1702,11 @@ NUTRITION_WARNING = "nutrition statement: not approved, a team member must confi
 #: Approved Brand Fact topics that carry a flavour's calorie figures: "Calories per jar: <flavour>".
 CALORIE_FACT_PREFIX = "Calories per jar:"
 #: How customers and drafts write a flavour, keyed by the first word of its English name.
-_FLAVOUR_ALIASES: dict[str, tuple[str, ...]] = {
-	"mango": ("mango", "مانجا", "مانجو", "منجا"),
-	"tiramisu": ("tiramisu", "تيراميسو", "تراميسو", "تيرامسو"),
-}
+_FLAVOUR_ALIASES: dict[str, tuple[str, ...]] = {}
+for _ar_spelling, _en_name in ARABIC_FLAVOUR_SPELLINGS.items():
+	_key = _en_name.split()[0].casefold()
+	_FLAVOUR_ALIASES.setdefault(_key, (_en_name.casefold(),))
+	_FLAVOUR_ALIASES[_key] = (*_FLAVOUR_ALIASES[_key], _ar_spelling)
 
 
 def calorie_allowances(approved_facts: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1653,6 +1731,41 @@ def calorie_allowances(approved_facts: Iterable[dict[str, Any]]) -> list[dict[st
 	return out
 
 
+#: The Approved Brand Fact that carries the net weight of a jar.
+WEIGHT_FACT_TOPIC = "Net weight per jar"
+_GRAM_NUMBERS = re.compile(
+	r"(?<![\d.,])(\d+(?:\s*(?:و|،|,|/|-|and|or|&)\s*\d+)*)\s*"
+	r"(?:g|gm|gr|grams?|جرام|جم|غرام)(?![A-Za-z" + _ARABIC_LETTERS + "])",
+	re.IGNORECASE,
+)
+
+
+def weight_allowances(approved_facts: Iterable[dict[str, Any]]) -> list[int]:
+	"""The gram figures a draft may state: every number in the Approved "Net weight per jar" fact. Pure."""
+	out: set[int] = set()
+	for fact in approved_facts or []:
+		if " ".join(str(fact.get("topic") or "").split()).casefold() != WEIGHT_FACT_TOPIC.casefold():
+			continue
+		wording = to_western_digits(f"{fact.get('fact_ar') or ''} {fact.get('fact_en') or ''}")
+		out.update(int(n) for n in re.findall(r"(?<![\d.,])\d+(?![\d.,])", wording))
+	return sorted(out)
+
+
+def blank_approved_weights(text: str, figures: Iterable[int] | None) -> str:
+	"""*text* with each gram expression whose numbers are ALL approved net weights blanked
+	(same length, so offsets hold): «159 جرام», «145 و204 جرام», "234 g". Any other gram
+	figure stays, so the banned "gram weight" check still flags it. Pure."""
+	allowed = {int(n) for n in figures or []}
+	if not allowed:
+		return text
+
+	def blank(match: re.Match) -> str:
+		numbers = [int(n) for n in re.findall(r"\d+", match.group(1))]
+		return " " * len(match.group(0)) if numbers and all(n in allowed for n in numbers) else match.group(0)
+
+	return _GRAM_NUMBERS.sub(blank, text)
+
+
 def _names_flavour(text: str, aliases: Iterable[str]) -> bool:
 	for alias in aliases:
 		if re.search(r"[A-Za-z]", alias):
@@ -1672,8 +1785,8 @@ def _known_flavours() -> dict[str, tuple[str, ...]]:
 	for key, ar in FLAVOUR_AR.items():
 		if key in ("cheesecake", "cheese cake"):
 			continue
-		name = "Molten Cake" if key == "molten" else key.title()
-		out[name] = [key, name.casefold(), ar]
+		name = "Molten Cake" if key in ("molten", "molten cake") else key.title()
+		out.setdefault(name, []).extend([key, name.casefold(), ar])
 	for ar, name in ARABIC_FLAVOUR_SPELLINGS.items():
 		if name in out:
 			out[name].append(ar)
@@ -1894,8 +2007,12 @@ def claim_warnings(
 	approved_topics: Iterable[str] | None = None,
 	calorie_facts: Iterable[dict[str, Any]] | None = None,
 	asked: Any = None,
+	weight_figures: Iterable[int] | None = None,
 ) -> list[str]:
 	"""Warnings for a brand claim the draft makes that Jarz has not approved. Pure.
+
+	*weight_figures* are the gram figures of the Approved "Net weight per jar" fact
+	(:func:`weight_allowances`); a gram figure outside them still warns.
 
 	*asked* is the customer's latest text, for the flavour a calorie reply answers.
 
@@ -1919,6 +2036,9 @@ def claim_warnings(
 		approved_topics = [f["topic"] for f in DEFAULT_FACTS]
 		if calorie_facts is None:
 			calorie_facts = calorie_allowances(DEFAULT_FACTS)
+		if weight_figures is None:
+			weight_figures = weight_allowances(DEFAULT_FACTS)
+	clean = blank_approved_weights(clean, weight_figures)
 	approved = {" ".join(str(t).split()).casefold() for t in approved_topics}
 	out: list[str] = []
 	spans: list[tuple[int, int]] = []
@@ -1945,63 +2065,137 @@ def claim_warnings(
 	return out
 
 
-_ARABIC_FLAVOURS: list[tuple[str, str, re.Pattern]] = [
-	(ar, en, re.compile(_ar(re.escape(ar)))) for ar, en in ARABIC_FLAVOUR_SPELLINGS.items()
-]
 _LOTUS = re.compile(r"\blotus\b|" + _ar("لوتس"), re.IGNORECASE)
 LOTUS_WARNING = (
 	"the Lotus name is blocked (23 Nov 2026): leave it out, or a team member confirms the flavour name"
 )
 
-
-#: Spellings that only ever mean our flavour, swapped for the English name in a draft.
-#: «فستق» and «فراولة» are everyday words too, so they only warn (``flavour_name_warnings``).
-_SWAPPED = sorted(
-	{**ARABIC_FLAVOUR_SPELLINGS, "مولتن كيك": "Molten Cake"}.items(), key=lambda kv: -len(kv[0])
+#: English flavour name (as the model writes it) → the Egyptian Arabic name an
+#: Arabic reply uses (owner, 19 Dec 2026; it was the other way round before).
+_ENGLISH_FLAVOURS: dict[str, str] = {
+	"blueberry": FLAVOUR_AR["blueberry"],
+	"strawberry": FLAVOUR_AR["strawberry"],
+	"mango": FLAVOUR_AR["mango"],
+	"tiramisu": FLAVOUR_AR["tiramisu"],
+	"pistachio": FLAVOUR_AR["pistachio"],
+	"molten cake": FLAVOUR_AR["molten"],
+	"molten": FLAVOUR_AR["molten"],
+	"red velvet": FLAVOUR_AR["red velvet"],
+	"redvelvet": FLAVOUR_AR["red velvet"],
+	"chocolate hazelnut": FLAVOUR_AR["chocolate hazelnut"],
+	"cheesecake": FLAVOUR_AR["cheesecake"],
+	"cheese cake": FLAVOUR_AR["cheesecake"],
+}
+_ENGLISH_NAME = re.compile(
+	r"(?<![A-Za-z])(?:(ال|لل|[وبلكف]ال)[ـ ]?\s?)?("
+	+ "|".join(
+		re.escape(en).replace(r"\ ", r"\s+") for en in sorted(_ENGLISH_FLAVOURS, key=len, reverse=True)
+	)
+	+ r")(?![A-Za-z])",
+	re.IGNORECASE,
 )
-_SWAPPED = [(ar, en) for ar, en in _SWAPPED if ar not in ("فستق", "فراولة")]
-_SWAP = re.compile(
-	rf"(?<![{_ARABIC_LETTERS}])(لل|[وبلكف]?ال|[وبلكف])?"
-	rf"({'|'.join(re.escape(ar) for ar, _en in _SWAPPED)})(?![{_ARABIC_LETTERS}])"
-)
-_SWAP_TO = dict(_SWAPPED)
+#: Placeholders and URLs are never touched by the flavour swap or the line splitter.
+_PROTECTED = re.compile(r"(\{\{.*?\}\}|https?://\S*[^\s.,!?؟،)]|www\.\S*[^\s.,!?؟،)])")
 
 
-def english_flavour_names(text: Any) -> str:
-	"""*text* with Arabic-script flavour names written in English. Pure.
+def _protect_names(protect: Iterable[str] | None) -> list[str]:
+	return [str(n) for n in protect or [] if str(n or "").strip()]
 
-	«المانجا الكبير» → «الـ Mango الكبير», «والتيراميسو» → «والـ Tiramisu»,
-	«مانجا» → «Mango». Placeholders are left as they are. Owner, 28 Nov 2026:
-	flavour names are always in English script, in Arabic replies too.
+
+def arabic_flavour_names(text: Any, protect: Iterable[str] | None = None) -> str:
+	"""*text* with English flavour names written in Arabic, when the reply is Arabic. Pure.
+
+	«الـ Mango الكبير» → «المانجو الكبير», «Tiramisu وسط» → «تيراميسو وسط». English
+	replies, placeholders, URLs and the bundle names in *protect* are left as they are.
 	"""
 	text = str(text or "")
+	if not is_arabic(text):
+		return text
+	kept = _protect_names(protect)
 
 	def swap(match: re.Match) -> str:
-		prefix, name = match.group(1) or "", _SWAP_TO[match.group(2)]
-		if prefix.endswith("ال") or prefix == "لل":
-			return f"{prefix}ـ {name}"
-		return f"{prefix} {name}" if prefix else name
+		prefix = match.group(1) or ""
+		name = _ENGLISH_FLAVOURS[re.sub(r"\s+", " ", match.group(2).lower())]
+		return f"{prefix}{name}"
 
-	parts = re.split(r"(\{\{.*?\}\})", text)
-	return "".join(p if p.startswith("{{") else _SWAP.sub(swap, p) for p in parts)
+	def fix(chunk: str) -> str:
+		holders: list[str] = []
+
+		def hold(m: re.Match) -> str:
+			holders.append(m.group(0))
+			return f"\ue000{len(holders) - 1}\ue001"
+
+		for name in sorted(kept, key=len, reverse=True):
+			chunk = re.sub(re.escape(name), hold, chunk, flags=re.IGNORECASE)
+		chunk = _ENGLISH_NAME.sub(swap, chunk)
+		return re.sub("\ue000(\\d+)\ue001", lambda m: holders[int(m.group(1))], chunk)
+
+	return "".join(p if _PROTECTED.fullmatch(p) else fix(p) for p in _PROTECTED.split(text))
 
 
-def flavour_name_warnings(text: Any) -> list[str]:
-	"""A flavour written in Arabic script, or the blocked Lotus name, in the draft. Pure.
-
-	Flavour names are written in English script in Arabic replies too (owner,
-	28 Nov 2026). Placeholders are removed first, so a filled block is not scanned.
-	"""
+def flavour_name_warnings(text: Any, protect: Iterable[str] | None = None) -> list[str]:
+	"""The blocked Lotus name, «نوتيلا», or an English flavour name left in an Arabic
+	reply. Pure. Placeholders are removed first, so a filled block is not scanned."""
 	clean = _PLACEHOLDER.sub(" ", str(text or ""))
 	out = []
 	if _LOTUS.search(clean):
 		out.append(LOTUS_WARNING)
-	found = [(ar, en) for ar, en, pattern in _ARABIC_FLAVOURS if pattern.search(clean)]
-	if found:
-		arabic = "، ".join(ar for ar, _en in found)
-		english = ", ".join(dict.fromkeys(en for _ar_name, en in found))
-		out.append(f"flavour name in Arabic script ({arabic}): write it in English ({english})")
+	if is_arabic(clean):
+		for name in _protect_names(protect):
+			clean = re.sub(re.escape(name), " ", clean, flags=re.IGNORECASE)
+		clean = _PROTECTED.sub(" ", clean)
+		found = [m.group(2).title() for m in _ENGLISH_NAME.finditer(clean)]
+		if found:
+			english = ", ".join(dict.fromkeys(found))
+			out.append(f"flavour name in English script ({english}): write it in Arabic in an Arabic reply")
 	return out
+
+
+# ── Short lines instead of paragraphs ────────────────────────────────────
+
+#: A single-paragraph reply longer than this is split into lines.
+SPLIT_MIN_CHARS = 60
+_EMOJI = "[\U0001f300-\U0001faff\u2600-\u27bf\u2b50\u2b55\u2764\u2705\u274c\ufe0f\u200d]"
+#: A sentence end (. ! ? ؟, a run of them) plus any emoji after it, then a space; or
+#: a run of emoji then a space and more text (an emoji closes the line too).
+_LINE_END = re.compile(rf"(?:[.!?؟…]+(?:\s?{_EMOJI}+)?|{_EMOJI}+)(?=\s+\S)")
+
+
+def split_into_lines(text: Any) -> str:
+	"""Break one long paragraph into short lines at sentence ends. Pure.
+
+	Splits after . ! ? ؟ and after an emoji, never inside a ``{{placeholder}}``, a
+	URL or a number («3.5», «12.30»). Text that already has line breaks, or is
+	short, comes back unchanged.
+	"""
+	text = str(text or "")
+	if "\n" in text or len(text.strip()) <= SPLIT_MIN_CHARS:
+		return text
+	holders: list[str] = []
+
+	def hold(match: re.Match) -> str:
+		holders.append(match.group(0))
+		return f"\ue000{len(holders) - 1}\ue001"
+
+	masked = _PROTECTED.sub(hold, text.strip())
+	pieces, start = [], 0
+	for match in _LINE_END.finditer(masked):
+		pieces.append(masked[start : match.end()].strip())
+		start = match.end()
+	pieces.append(masked[start:].strip())
+	merged: list[str] = []
+	for piece in pieces:
+		if not piece:
+			continue
+		# A scrap with no word in it (a lone emoji or mark) stays on the line before.
+		if merged and not re.search(r"\w", piece):
+			merged[-1] += " " + piece
+		else:
+			merged.append(piece)
+	if len(merged) < 2:
+		return text
+	out = "\n".join(merged)
+	return re.sub("\ue000(\\d+)\ue001", lambda m: holders[int(m.group(1))], out)
 
 
 def fact_conflict_lines(value: Any, limit: int = 6) -> list[str]:
@@ -2390,7 +2584,7 @@ def build_context(settings: dict[str, Any]) -> dict[str, Any]:
 	for 10 minutes per POS profile: it is the cached prefix of every prompt.
 	"""
 	profile = settings.get("default_pos_profile") or ""
-	cache_key = f"{DRAFT_CONTEXT_CACHE_PREFIX}v13:{profile}"
+	cache_key = f"{DRAFT_CONTEXT_CACHE_PREFIX}v14:{profile}"
 	try:
 		cached = frappe.cache().get_value(cache_key)
 		if cached:
@@ -2556,8 +2750,10 @@ def build_context(settings: dict[str, Any]) -> dict[str, Any]:
 		],
 		"candidates": candidates,
 		"blocks": blocks,
+		"bundle_names": [str(b.get("name")) for b in bundles if b.get("name")],
 		"approved_topics": [str(f.get("topic")) for f in approved_facts],
 		"calorie_facts": calorie_allowances(approved_facts),
+		"weight_figures": weight_allowances(approved_facts),
 	}
 	try:
 		frappe.cache().set_value(
@@ -2769,6 +2965,43 @@ def describe_promo(promo: dict[str, Any], item_names: Iterable[str] = ()) -> str
 	return "; ".join(parts)
 
 
+def _order_date_text(order: dict[str, Any]) -> str:
+	placed = cc.to_dt(order.get("posting_date"))
+	return placed.strftime("%a %d %b %Y") if placed else "?"
+
+
+def _render_order_row(order: dict[str, Any]) -> str:
+	state = order.get("custom_sales_invoice_state") or order.get("status") or "?"
+	return (
+		f"#{order.get('order_ref') or order.get('name')} | {_order_date_text(order)} | "
+		f"{_lines_text(order.get('lines') or [], 5) or '(no lines)'} | {state}"
+	)
+
+
+def _render_last_order(order: dict[str, Any]) -> list[str]:
+	"""The detailed lines of the newest order. No money amounts. Pure."""
+	ref = order.get("order_ref") or order.get("name")
+	head = f"- LAST ORDER: #{ref}, placed {_order_date_text(order)}"
+	stamp = str(order.get("posting_time") or "")[:5]
+	if stamp:
+		head += f" {stamp}"
+	lines = [head + "."]
+	if order.get("lines"):
+		lines.append("  Items: " + _lines_text(order["lines"], 12) + ".")
+	state = order.get("custom_sales_invoice_state")
+	if state:
+		lines.append(f"  Board state now: «{state}».")
+	slot = _order_slot(order)
+	if slot:
+		lines.append(f"  Delivery slot: {slot}.")
+	paid = _paid_text(order)
+	if paid:
+		lines.append(f"  Payment: {paid}.")
+	if order.get("custom_kanban_profile"):
+		lines.append(f"  Branch: {order['custom_kanban_profile']}.")
+	return lines
+
+
 def render_customer_profile(profile: dict[str, Any] | None, now: Any = None) -> str:
 	"""The "Customer profile" block of the prompt. Pure.
 
@@ -2801,11 +3034,19 @@ def render_customer_profile(profile: dict[str, Any] | None, now: Any = None) -> 
 			line += f"; last on {last.strftime('%d %b %Y')}"
 			if now_dt:
 				line += f" ({max((now_dt.date() - last.date()).days, 0)} days ago)"
-		if profile.get("last_order_items"):
+		detail = profile.get("last_order")
+		if not detail and profile.get("last_order_items"):
 			line += ": " + ", ".join(profile["last_order_items"][:6])
 		lines.append(line + ".")
-		if profile.get("last_order_state"):
+		if detail:
+			lines += _render_last_order(detail)
+		elif profile.get("last_order_state"):
 			lines.append(f"- Their latest order is at «{profile['last_order_state']}» on our board.")
+		previous = profile.get("previous_orders") or []
+		if previous:
+			lines.append("- Earlier orders, newest first (order number | date | items x qty | board state):")
+			for order in previous[: HISTORY_ORDERS - 1]:
+				lines.append("  " + _render_order_row(order))
 	else:
 		lines.append("- No orders yet: a new customer.")
 	if profile.get("usual_items"):
@@ -2915,32 +3156,130 @@ def _recent_followups(customer: str, now: Any) -> list[dict[str, Any]]:
 	]
 
 
-def _last_invoice(customer: str) -> dict[str, Any] | None:
-	fields = ["name", "posting_date", "customer_address", "territory"]
-	try:
-		if frappe.db.has_column("Sales Invoice", "custom_sales_invoice_state"):
-			fields.append("custom_sales_invoice_state")
-	except Exception:
-		pass
+HISTORY_ORDERS = 6
+
+
+def _order_history(customer: str, limit: int = HISTORY_ORDERS) -> list[dict[str, Any]]:
+	"""The customer's newest submitted orders (not returns), newest first, each with
+	its lines ``[{item, qty}]`` and the Woo order id when it has one."""
+	wanted = [
+		"name",
+		"posting_date",
+		"posting_time",
+		"creation",
+		"customer_address",
+		"territory",
+		"status",
+		"outstanding_amount",
+		"custom_sales_invoice_state",
+		"custom_payment_method",
+		"custom_delivery_date",
+		"custom_delivery_time_from",
+		"custom_delivery_duration",
+		"custom_kanban_profile",
+	]
+	have = []
+	for field in wanted:
+		try:
+			if field in ("name", "posting_date", "creation") or frappe.db.has_column("Sales Invoice", field):
+				have.append(field)
+		except Exception:
+			continue
 	rows = frappe.get_all(
 		"Sales Invoice",
 		filters={"customer": customer, "docstatus": 1, "is_return": 0},
-		fields=fields,
+		fields=have,
 		order_by="posting_date desc, creation desc",
-		limit_page_length=1,
+		limit_page_length=limit,
 		ignore_permissions=True,
 	)
 	if not rows:
-		return None
-	inv = rows[0]
-	inv["items"] = frappe.get_all(
+		return []
+	names = [r.name for r in rows]
+	woo: dict[str, Any] = {}
+	try:
+		from jarz_pos.utils.invoice_utils import get_woo_order_ids
+
+		woo = get_woo_order_ids(names) or {}
+	except Exception:
+		woo = {}
+	lines = frappe.get_all(
 		"Sales Invoice Item",
-		filters={"parent": inv.name, "parenttype": "Sales Invoice"},
-		pluck="item_name",
-		order_by="idx asc",
+		filters={"parent": ["in", names], "parenttype": "Sales Invoice"},
+		fields=["parent", "item_name", "qty"],
+		order_by="parent asc, idx asc",
 		ignore_permissions=True,
 	)
-	return inv
+	by_parent: dict[str, list[dict[str, Any]]] = {}
+	for line in lines:
+		if line.item_name:
+			by_parent.setdefault(line.parent, []).append(
+				{"item": str(line.item_name), "qty": float(line.qty or 0)}
+			)
+	out = []
+	for row in rows:
+		order = dict(row)
+		order["order_ref"] = str(woo.get(row.name) or row.name)
+		order["lines"] = by_parent.get(row.name, [])
+		order["items"] = [ln["item"] for ln in order["lines"]]
+		out.append(order)
+	return out
+
+
+def _last_invoice(customer: str) -> dict[str, Any] | None:
+	"""The newest order (see :func:`_order_history`), or ``None``."""
+	history = _order_history(customer, 1)
+	return history[0] if history else None
+
+
+def _qty_text(qty: Any) -> str:
+	try:
+		value = float(qty)
+	except (TypeError, ValueError):
+		return "1"
+	return str(int(value)) if value == int(value) else f"{value:g}"
+
+
+def _lines_text(lines: Iterable[dict[str, Any]], limit: int = 8) -> str:
+	return ", ".join(f"{ln['item']} x {_qty_text(ln.get('qty'))}" for ln in list(lines)[:limit])
+
+
+def _order_slot(order: dict[str, Any]) -> str:
+	"""«Sat 12 Dec 14:00-15:00» from the delivery slot fields; empty when none."""
+	day = cc.to_dt(order.get("custom_delivery_date"))
+	if not day:
+		return ""
+	text = day.strftime("%a %d %b")
+	start = order.get("custom_delivery_time_from")
+	if start not in (None, ""):
+		try:
+			secs = int(start.total_seconds()) if hasattr(start, "total_seconds") else None
+		except Exception:
+			secs = None
+		if secs is None:
+			text += f" {str(start)[:5]}"
+		else:
+			text += f" {secs // 3600:02d}:{secs % 3600 // 60:02d}"
+			try:
+				dur = int(float(order.get("custom_delivery_duration") or 0))
+			except (TypeError, ValueError):
+				dur = 0
+			if dur:
+				end = secs + dur * 60 if dur <= 24 * 60 else secs + dur
+				text += f"-{end // 3600 % 24:02d}:{end % 3600 // 60:02d}"
+	return text
+
+
+def _paid_text(order: dict[str, Any]) -> str:
+	if order.get("outstanding_amount") is None and not order.get("status"):
+		return ""
+	try:
+		unpaid = float(order.get("outstanding_amount") or 0) > 0.01
+	except (TypeError, ValueError):
+		unpaid = False
+	text = "unpaid" if unpaid else "paid"
+	method = str(order.get("custom_payment_method") or "").strip()
+	return f"{text} ({method})" if method else text
 
 
 def _other_chat_parts(conv: Any, mask: bool, names: list[Any]) -> list[str]:
@@ -3011,7 +3350,7 @@ def customer_profile(customer: str | None, now: Any = None) -> dict[str, Any] | 
 		"usual_items": cc.top_items(customer, 3),
 	}
 	parts = (
-		("last", lambda: _last_invoice(customer)),
+		("history", lambda: _order_history(customer)),
 		("offers", lambda: _customer_offers(customer, now)),
 		("followups", lambda: _recent_followups(customer, now)),
 	)
@@ -3021,14 +3360,16 @@ def customer_profile(customer: str | None, now: Any = None) -> dict[str, Any] | 
 			value = load()
 		except Exception:
 			continue
-		if key == "last" and value:
-			profile["last_order_items"] = [str(n) for n in value.get("items") or [] if n]
-			placed = cc.to_dt(value.get("posting_date"))
-			if placed and (now.date() - placed.date()).days <= RECENT_ORDER_DAYS:
-				profile["last_order_state"] = value.get("custom_sales_invoice_state") or None
-			profile["address_on_file"] = bool(value.get("customer_address"))
-			last_territory = value.get("territory")
-		elif key != "last":
+		if key == "history" and value:
+			value = list(value)
+			last = value[0]
+			profile["last_order_items"] = [str(n) for n in last.get("items") or [] if n]
+			profile["last_order"] = last
+			profile["previous_orders"] = value[1:HISTORY_ORDERS]
+			profile["last_order_state"] = last.get("custom_sales_invoice_state") or None
+			profile["address_on_file"] = bool(last.get("customer_address"))
+			last_territory = last.get("territory")
+		elif key != "history":
 			profile[key] = value
 	# The area their last order was billed to is what the POS will charge again;
 	# the Customer's own territory is the fallback for a customer with no order.
@@ -3271,9 +3612,10 @@ def generate_draft(
 	clean, warnings = sanitize_tool_input(result["input"], context.get("candidates") or [])
 	if result.get("from_text"):
 		warnings.append("The model answered without the draft tool: check the reply and intent")
-	clean["reply"] = english_flavour_names(clean["reply"])
+	bundle_names = context.get("bundle_names") or []
+	clean["reply"] = split_into_lines(arabic_flavour_names(clean["reply"], bundle_names))
 	if clean["upsell_line"]:
-		clean["upsell_line"] = english_flavour_names(clean["upsell_line"])
+		clean["upsell_line"] = split_into_lines(arabic_flavour_names(clean["upsell_line"], bundle_names))
 	template = clean["reply"]
 	ctx = dict(context)
 	ctx["customer_first_name"] = first_name(customer_name, conv.contact_name)
@@ -3284,17 +3626,20 @@ def generate_draft(
 	draft_text, fill_warnings, filled = fill_placeholders(template, ctx)
 	approved_topics = context.get("approved_topics")
 	calorie_facts = context.get("calorie_facts")
+	weight_figures = context.get("weight_figures")
 	warnings += fill_warnings + typed_number_warnings(template) + delivery_fee_warnings(template, ctx)
 	# The customer's latest messages: the flavour a calorie reply answers when it names none.
 	asked = " ".join(str(r.get("body") or "") for r in rows[-4:] if r.get("direction") == "Inbound")
-	warnings += claim_warnings(template, approved_topics, calorie_facts, asked)
-	warnings += flavour_name_warnings(template)
+	warnings += claim_warnings(template, approved_topics, calorie_facts, asked, weight_figures)
+	warnings += flavour_name_warnings(template, bundle_names)
 	upsell_text = None
 	if clean["upsell_line"]:
 		upsell_text, upsell_warnings, _f = fill_placeholders(clean["upsell_line"], ctx)
 		warnings += upsell_warnings + typed_number_warnings(clean["upsell_line"])
-		warnings += claim_warnings(clean["upsell_line"], approved_topics, calorie_facts, asked)
-		warnings += flavour_name_warnings(clean["upsell_line"])
+		warnings += claim_warnings(
+			clean["upsell_line"], approved_topics, calorie_facts, asked, weight_figures
+		)
+		warnings += flavour_name_warnings(clean["upsell_line"], bundle_names)
 	if not draft_text:
 		warnings.append("The draft is empty")
 	warnings = list(dict.fromkeys(warnings))

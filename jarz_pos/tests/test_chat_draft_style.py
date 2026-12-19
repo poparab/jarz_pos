@@ -54,12 +54,12 @@ class FlavourNamesTest(unittest.TestCase):
 			"blueberry": "بلوبيري",
 			"strawberry": "فراولة",
 			"lotus": "لوتس",
-			"mango": "مانجا",
+			"mango": "مانجو",
 			"tiramisu": "تيراميسو",
-			"pistachio": "فستق",
-			"molten": "مولتن",
+			"pistachio": "بيستاشيو",
+			"molten": "مولتن كيك",
 			"red velvet": "ريد فيلفت",
-			"chocolate hazelnut": "شوكلاته بندق",
+			"chocolate hazelnut": "شوكولاتة بندق",
 			"cheesecake": "تشيز كيك",
 			"kunafa": "كنافة",
 			"carrot cake": "كاروت كيك",
@@ -70,18 +70,19 @@ class FlavourNamesTest(unittest.TestCase):
 
 	def test_item_name_ar_wins_and_loses_its_size(self):
 		self.assertEqual(d.flavour_ar("Mango", "مانجو كبير", "Large"), "مانجو")
-		self.assertEqual(d.flavour_ar("Mango", None, "Large"), "مانجا")
+		self.assertEqual(d.flavour_ar("Mango", None, "Large"), "مانجو")
 		self.assertEqual(d.flavour_ar("Unknown Thing"), "")
 
-	def test_both_menus_write_flavour_names_in_english(self):
-		# Owner, 28 Nov 2026: flavour names in English script, in Arabic replies too.
+	def test_menus_follow_the_reply_language(self):
+		# Owner, 19 Dec 2026: Arabic menu in Arabic names, English menu in English.
 		ar = d.render_menu(PRODUCTS, True)
 		self.assertEqual(
 			ar,
 			"• وسط 120 جنيه\n• كبير 160 جنيه\n"
-			"• النكهات: Blueberry (وسط بس)، Red Velvet (وسط بس)، Chocolate Hazelnut (وسط بس)، Mango (كبير بس)",
+			"• النكهات: بلوبيري (وسط بس)، ريد فيلفت (وسط بس)، شوكولاتة بندق (وسط بس)، مانجو (كبير بس)",
 		)
 		self.assertNotIn("Redvelvet", ar)
+		self.assertNotIn("Blueberry", ar)
 		en = d.render_menu(PRODUCTS, False)
 		self.assertIn("Blueberry (Medium only), Red Velvet (Medium only), Chocolate Hazelnut", en)
 
@@ -98,10 +99,8 @@ class FlavourNamesTest(unittest.TestCase):
 			for p in PRODUCTS[:3]
 		]
 		ar = d.render_menu(both, True)
-		self.assertEqual(
-			ar, "• وسط 120 جنيه\n• كبير 160 جنيه\n• النكهات: Blueberry، Red Velvet، Chocolate Hazelnut"
-		)
-		self.assertEqual(ar.count("Blueberry"), 1)
+		self.assertEqual(ar, "• وسط 120 جنيه\n• كبير 160 جنيه\n• النكهات: بلوبيري، ريد فيلفت، شوكولاتة بندق")
+		self.assertEqual(ar.count("بلوبيري"), 1)
 
 	def test_context_menu_lines_carry_both_names_and_red_velvet_spacing(self):
 		self.assertEqual(d.display_name("Redvelvet Medium", "Medium"), "Red Velvet Medium")
@@ -141,12 +140,13 @@ class FlavourNamesTest(unittest.TestCase):
 
 
 class PromptStyleTest(unittest.TestCase):
-	def test_flavour_names_are_written_in_english_script(self):
-		# Owner, 28 Nov 2026: replaces the transliterated Arabic names.
+	def test_flavour_names_follow_the_customer_language(self):
+		# Owner, 19 Dec 2026: Arabic replies say flavours in Arabic (it was English before).
 		p = d.SYSTEM_PROMPT
-		self.assertIn("Flavour names are ALWAYS written in English script", p)
-		self.assertIn("never transliterated or translated", p)
-		self.assertNotIn("use the Arabic one", p)
+		self.assertIn("In an ARABIC reply write EVERY flavour name in Arabic script", p)
+		self.assertIn("In an ENGLISH reply write the English names", p)
+		self.assertNotIn("ALWAYS written in English script", p)
+		self.assertIn("never «نوتيلا»", p)
 		self.assertNotIn("لوتس", p)
 		self.assertIn("«صغير» means Medium", p)
 
@@ -304,8 +304,8 @@ class SlotsFamiliesAreasTest(unittest.TestCase):
 
 	def test_families_have_arabic_names(self):
 		text = d.render_flavour_families()
-		self.assertIn("Fruity: Blueberry / بلوبيري, Strawberry / فراولة, Mango / مانجا", text)
-		self.assertIn("Molten Cake / مولتن", text)
+		self.assertIn("Fruity: Blueberry / بلوبيري, Strawberry / فراولة, Mango / مانجو", text)
+		self.assertIn("Molten Cake / مولتن كيك", text)
 		self.assertNotIn("Kunafa", text)
 		# Lotus is paused and its name blocked (23 Nov 2026): never suggested.
 		self.assertNotIn("Lotus", text)

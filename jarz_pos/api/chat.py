@@ -1131,3 +1131,48 @@ def import_chat_history(source: str = "status", business_number: str | None = No
 	if source != "status":
 		frappe.throw(_("Source must be whatsapp, messenger, instagram or status."))
 	return {"status": chat_history.history_status()}
+
+
+# ── order numbers and payment receipts from the chat ───────────────────
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def resolve_order_ref(ref: str, conversation: str | None = None) -> dict[str, Any]:
+	"""Resolve an order number written in chat ("24129", "#24129", "طلب 24129", an invoice name).
+
+	``{"found", "sales_invoice", "order_number", "customer", "customer_name",
+	"posting_date", "state", "pos_profile", "docstatus", "belongs_to_chat_customer"}``;
+	every field but ``found`` is ``None`` when nothing matches.
+	"""
+	_gate()
+	chat_customer = None
+	if conversation:
+		chat_customer = _conversation_or_throw(conversation).customer or None
+	from jarz_pos.services import chat_order_ref
+
+	return chat_order_ref.resolve(ref, chat_customer)
+
+
+@frappe.whitelist(methods=["POST"])
+def attach_receipt_from_chat(
+	message: str, sales_invoice: str, payment_method: str | None = None, amount: float | None = None
+) -> dict[str, Any]:
+	"""File the photo of chat *message* as the transfer proof of *sales_invoice*.
+
+	Same receipt rules and branch scope as uploading from the order card.
+	"""
+	_gate()
+	_guard_message(message)
+	from jarz_pos.services import chat_receipt
+
+	return chat_receipt.attach(str(message or "").strip(), str(sales_invoice or "").strip(), payment_method, amount)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_receipt_targets(conversation: str) -> list[dict[str, Any]]:
+	"""The linked customer's last 10 orders, for picking the one a receipt belongs to."""
+	_gate()
+	conv = _conversation_or_throw(conversation)
+	from jarz_pos.services import chat_receipt
+
+	return chat_receipt.receipt_targets(conv.customer or None)

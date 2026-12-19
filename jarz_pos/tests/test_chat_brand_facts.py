@@ -37,8 +37,10 @@ except ImportError:  # pragma: no cover
 	sys.modules["frappe.utils"] = _utils
 	frappe.utils = _utils
 
+from jarz_pos.Patches.v1_9 import brand_instructions_arabic_flavour_names as bi_ar_patch
 from jarz_pos.Patches.v1_9 import brand_instructions_english_flavour_names as bi_patch
 from jarz_pos.Patches.v1_9 import calories_servings_espresso_facts as facts_patch
+from jarz_pos.Patches.v1_9 import nutrition_weights_dec_2026 as nutrition
 from jarz_pos.Patches.v1_9 import ready_answers_calories_servings as ra_patch
 from jarz_pos.Patches.v1_9 import registry_alignment_nov_2026 as align
 from jarz_pos.Patches.v1_9 import seed_brand_facts as seed
@@ -49,10 +51,18 @@ APP = Path(__file__).resolve().parent.parent
 #: The Brand Fact table as the patches leave it: the v1_9 seed, the 27-28 Nov 2026 facts,
 #: then the 28 Nov 2026 registry alignment.
 AFTER_CALORIES = facts_patch.apply(seed.SEED)
-FACTS = align.apply(AFTER_CALORIES)
+FACTS = nutrition.apply(align.apply(AFTER_CALORIES))
 APPROVED = [f for f in FACTS if f["status"] == "Approved"]
 ALL_TOPICS = [f["topic"] for f in APPROVED]
 CALORIES = d.calorie_allowances(APPROVED)
+#: Mango and Tiramisu only: what the 28 Nov 2026 facts allowed before the 19 Dec 2026 ones.
+CALORIES_TWO = d.calorie_allowances(
+	[
+		f
+		for f in APPROVED
+		if f["topic"] in ("Calories per jar: Mango Cheesecake", "Calories per jar: Tiramisu")
+	]
+)
 THREE = ("Natural ingredients", "No preservatives", "Less sugar")
 
 
@@ -355,7 +365,7 @@ class MergeReadyAnswersTest(unittest.TestCase):
 		by_topic = {r["topic"]: r["answer"] for r in d.DEFAULT_READY_ANSWERS}
 		# 7 layers for the cheesecakes only, never as a claim about whatever the post shows.
 		forwarded = by_topic["Forwarded post or photo"]
-		self.assertIn("Cheesecake عندنا بـ 7 طبقات", forwarded)
+		self.assertIn("التشيز كيك عندنا بـ 7 طبقات", forwarded)
 		self.assertNotIn("ده من الـ Cheesecake", forwarded)
 		# One delivery time wording, counted from confirmation.
 		self.assertIn("من تأكيده", by_topic["Delivery time"])
@@ -521,7 +531,7 @@ class SeedTest(unittest.TestCase):
 		for prefix in (
 			"Allergens",
 			"How many people a jar feeds",
-			"Nutrition beyond the approved calories",
+			"Nutrition beyond calories and net weight",
 			"Layer names for a flavour",
 			"Nut content",
 			"Thawing method",
@@ -533,6 +543,8 @@ class SeedTest(unittest.TestCase):
 			"Calories per jar: Mango Cheesecake",
 			"Calories per jar: Tiramisu",
 			"Espresso in Tiramisu",
+			"Net weight per jar",
+			*[f["topic"] for f in nutrition.NEW_FACTS],
 		):
 			self.assertEqual(rows[topic], "Approved", topic)
 		# The old held topics are renamed in place, never left beside the new rows.
@@ -549,7 +561,7 @@ class SeedTest(unittest.TestCase):
 			self.assertEqual(row["fact_en"], fact["fact_en"], fact["topic"])
 		held = [f["topic"] for f in FACTS if f["status"] in ("On Hold", "Retired")]
 		self.assertEqual(held, d.DEFAULT_NOT_APPROVED)
-		for topic in [f["topic"] for f in facts_patch.NEW_FACTS]:
+		for topic in [f["topic"] for f in facts_patch.NEW_FACTS + nutrition.NEW_FACTS]:
 			self.assertIn(topic, [f["topic"] for f in d.DEFAULT_FACTS])
 
 	def test_claim_topics_exist_in_the_fact_table(self):
@@ -560,7 +572,11 @@ class SeedTest(unittest.TestCase):
 
 	def test_approved_wording_passes_its_own_claims_check(self):
 		for row in APPROVED:
-			self.assertEqual(d.claim_warnings(row["fact_ar"], ALL_TOPICS, CALORIES), [], row["topic"])
+			self.assertEqual(
+				d.claim_warnings(row["fact_ar"], ALL_TOPICS, CALORIES, None, d.weight_allowances(APPROVED)),
+				[],
+				row["topic"],
+			)
 
 	def test_ready_answers_pass_the_claims_check(self):
 		for row in d.DEFAULT_READY_ANSWERS:
@@ -576,11 +592,11 @@ class CalorieClaimsTest(unittest.TestCase):
 
 	FIGURE = "calorie figure not approved"
 
-	def warns(self, text, calories=CALORIES):
+	def warns(self, text, calories=CALORIES_TWO):
 		return d.claim_warnings(text, ALL_TOPICS, calories)
 
 	def test_allowances_come_from_the_approved_rows(self):
-		by = {c["flavour"]: c for c in CALORIES}
+		by = {c["flavour"]: c for c in CALORIES_TWO}
 		self.assertEqual(set(by), {"Mango Cheesecake", "Tiramisu"})
 		for figure in (250, 345, 125, 115):
 			self.assertIn(figure, by["Mango Cheesecake"]["figures"])
@@ -588,7 +604,7 @@ class CalorieClaimsTest(unittest.TestCase):
 			self.assertIn(figure, by["Tiramisu"]["figures"])
 		self.assertIn("مانجا", by["Mango Cheesecake"]["aliases"])
 		self.assertIn("تيراميسو", by["Tiramisu"]["aliases"])
-		json.dumps(CALORIES)  # cached in the draft context as JSON
+		json.dumps(CALORIES_TWO)  # cached in the draft context as JSON
 
 	def test_approved_figures_pass(self):
 		for text in (
@@ -628,16 +644,16 @@ class CalorieClaimsTest(unittest.TestCase):
 	def test_flavour_the_customer_asked_about_counts(self):
 		reply = "الكبير 345 سعر حراري للبرطمان، يعني 3 حصص، كل حصة 115"
 		asked = "المانجا الكبير فيها كام سعر حراري؟ وعايزة اتنين"
-		self.assertEqual(d.claim_warnings(reply, ALL_TOPICS, CALORIES, asked), [])
+		self.assertEqual(d.claim_warnings(reply, ALL_TOPICS, CALORIES_TWO, asked), [])
 		# Without the question it is a bare figure: the team confirms.
-		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES))
+		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES_TWO))
 		# Asked about Blueberry, answered with Mango's figure: still a warning.
 		self.assertIn(
 			d.NUTRITION_WARNING,
-			d.claim_warnings(reply, ALL_TOPICS, CALORIES, "الـ Blueberry فيها كام سعر حراري؟"),
+			d.claim_warnings(reply, ALL_TOPICS, CALORIES_TWO, "الـ Blueberry فيها كام سعر حراري؟"),
 		)
 		# Asked about Mango, answered with a wrong figure: the figure warning.
-		out = d.claim_warnings("الكبير 405 سعر حراري", ALL_TOPICS, CALORIES, asked)
+		out = d.claim_warnings("الكبير 405 سعر حراري", ALL_TOPICS, CALORIES_TWO, asked)
 		self.assertTrue(any(w.startswith(self.FIGURE) for w in out), out)
 
 	def test_built_in_facts_carry_the_figures(self):
@@ -689,11 +705,13 @@ class CalorieClaimsTest(unittest.TestCase):
 		reply = "الكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115"
 		for asked in ("المانجا والفراولة كام سعر حراري؟", "Mango w Pistachio calories?"):
 			self.assertIn(
-				d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES, asked), asked
+				d.NUTRITION_WARNING, d.claim_warnings(reply, ALL_TOPICS, CALORIES_TWO, asked), asked
 			)
 		# The reply names only Mango: a question that also named Strawberry is not borrowed from.
 		self.assertEqual(
-			d.claim_warnings("Mango الكبير 345 سعر حراري", ALL_TOPICS, CALORIES, "المانجا والفراولة كام سعر حراري؟"),
+			d.claim_warnings(
+				"Mango الكبير 345 سعر حراري", ALL_TOPICS, CALORIES_TWO, "المانجا والفراولة كام سعر حراري؟"
+			),
 			[],
 		)
 		# Both approved flavours with their own figures still pass.
@@ -705,11 +723,11 @@ class CalorieClaimsTest(unittest.TestCase):
 		without = [t for t in ALL_TOPICS if t not in ("Servings per jar", "Espresso in Tiramisu")]
 		self.assertIn(
 			"claim not approved (servings): remove it or a team member must confirm",
-			d.claim_warnings("الكبير 3 حصص", without, CALORIES),
+			d.claim_warnings("الكبير 3 حصص", without, CALORIES_TWO),
 		)
 		self.assertIn(
 			"claim not approved (espresso shot): remove it or a team member must confirm",
-			d.claim_warnings("a full shot of espresso in every jar", without, CALORIES),
+			d.claim_warnings("a full shot of espresso in every jar", without, CALORIES_TWO),
 		)
 
 
@@ -913,47 +931,55 @@ class RegistryAlignmentTest(unittest.TestCase):
 
 
 class FlavourNameGuardTest(unittest.TestCase):
-	"""Owner, 28 Nov 2026: flavour names in English script; the Lotus name is blocked."""
+	"""Owner, 19 Dec 2026: an Arabic reply names flavours in Arabic; Lotus stays blocked."""
 
-	def test_arabic_script_flavour_names_warn(self):
+	def test_english_flavour_names_in_an_arabic_reply_warn(self):
 		for text, english in (
-			("المانجا الكبير 345 سعر حراري", "Mango"),
-			("التيراميسو فيه شوت اسبريسو", "Tiramisu"),
-			("بلوبيري وسط", "Blueberry"),
-			("ريد فيلفت كبير", "Red Velvet"),
+			("الـ Mango الكبير 345 سعر حراري", "Mango"),
+			("Tiramisu فيه شوت اسبريسو كامل في كل برطمان", "Tiramisu"),
+			("Blueberry و Chocolate Hazelnut أكتر اتنين الناس بتحبهم", "Blueberry"),
 		):
 			out = d.flavour_name_warnings(text)
 			self.assertTrue(
-				any(w.startswith("flavour name in Arabic script") and english in w for w in out), text
+				any(w.startswith("flavour name in English script") and english in w for w in out), text
 			)
 
-	def test_english_names_pass(self):
+	def test_arabic_names_and_english_replies_pass(self):
 		for text in (
-			"الـ Mango الكبير 345 سعر حراري",
-			"Tiramisu فيه شوت اسبريسو كامل في كل برطمان",
-			"Blueberry و Chocolate Hazelnut أكتر اتنين الناس بتحبهم",
+			"المانجو الكبير 345 سعر حراري",
+			"تيراميسو فيه شوت اسبريسو كامل في كل برطمان",
+			"Blueberry and Chocolate Hazelnut are our favourites",
 			"{{menu}}",
 		):
 			self.assertEqual(d.flavour_name_warnings(text), [], text)
 
-	def test_drafts_get_english_names_swapped_in(self):
+	def test_bundle_names_are_protected(self):
+		text = "عرض Red Velvet Duo حلو"
+		self.assertTrue(d.flavour_name_warnings(text))
+		self.assertEqual(d.flavour_name_warnings(text, ["Red Velvet Duo"]), [])
+		self.assertEqual(d.arabic_flavour_names(text, ["Red Velvet Duo"]), text)
+
+	def test_arabic_replies_get_arabic_names_swapped_in(self):
 		for before, after in (
-			("المانجا الكبير 345 سعر حراري", "الـ Mango الكبير 345 سعر حراري"),
-			("مانجا وسط", "Mango وسط"),
-			("والتيراميسو فيه شوت اسبريسو", "والـ Tiramisu فيه شوت اسبريسو"),
-			("بالبلوبيري", "بالـ Blueberry"),
-			("المولتن كيك والريد فيلفت", "الـ Molten Cake والـ Red Velvet"),
-			("التشيز كيك عندنا بـ 7 طبقات", "الـ Cheesecake عندنا بـ 7 طبقات"),
-			("{{price:MANGO-L}} مانجو", "{{price:MANGO-L}} Mango"),
+			("الـ Mango الكبير 345 سعر حراري", "المانجو الكبير 345 سعر حراري"),
+			("Mango وسط", "مانجو وسط"),
+			("والـ Tiramisu فيه شوت اسبريسو", "والتيراميسو فيه شوت اسبريسو"),
+			("بالـ Blueberry", "بالبلوبيري"),
+			("الـ Molten Cake والـ Red Velvet", "المولتن كيك والريد فيلفت"),
+			("الـ Cheesecake عندنا بـ 7 طبقات", "التشيز كيك عندنا بـ 7 طبقات"),
+			("{{price:MANGO-L}} Mango وسط", "{{price:MANGO-L}} مانجو وسط"),
+			("Chocolate Hazelnut كبير", "شوكولاتة بندق كبير"),
+			(
+				"اطلب من https://orderjarz.com/Mango دلوقتي Pistachio",
+				"اطلب من https://orderjarz.com/Mango دلوقتي بيستاشيو",
+			),
 		):
-			self.assertEqual(d.english_flavour_names(before), after, before)
+			self.assertEqual(d.arabic_flavour_names(before), after, before)
 			self.assertEqual(d.flavour_name_warnings(after), [], after)
 
-	def test_swap_leaves_other_words_and_everyday_ones(self):
-		for text in ("كمان واحد", "فيها فستق", "الـ Mango الكبير", "دلوقتي على بابك", ""):
-			self.assertEqual(d.english_flavour_names(text), text, text)
-		# «فستق» and «فراولة» are everyday words too: they only warn.
-		self.assertTrue(d.flavour_name_warnings("فراولة كبير"))
+	def test_english_replies_are_left_alone(self):
+		for text in ("A Mango jar and a Tiramisu jar", "Blueberry Medium", ""):
+			self.assertEqual(d.arabic_flavour_names(text), text, text)
 
 	def test_lotus_is_flagged_in_both_scripts(self):
 		for text in ("Lotus كبير", "اللوتس حلو", "a Lotus jar"):
@@ -979,8 +1005,21 @@ class BrandInstructionsPatchTest(unittest.TestCase):
 		self.assertIn("sizes are وسط / كبير («صغير» means Medium)", new)
 		self.assertNotIn("لوتس", new)
 		self.assertNotIn("Lotus", new)
-		self.assertEqual(d.flavour_name_warnings(new.replace("«مانجا» or «التيراميسو»", "")), [])
 		self.assertIsNone(bi_patch.updated_instructions(new))
+
+	def test_19_dec_patch_turns_it_back_to_arabic_script(self):
+		english = bi_patch.updated_instructions(OLD_BI)
+		new = bi_ar_patch.updated_instructions(english)
+		self.assertIn("write flavour names in Arabic script", new)
+		self.assertNotIn("English script", new)
+		self.assertNotIn("لوتس", new)
+		self.assertIsNone(bi_ar_patch.updated_instructions(new))
+		self.assertIsNone(bi_ar_patch.updated_instructions("Use judgment."))
+		lines = (APP / "patches.txt").read_text("utf-8").splitlines()
+		self.assertGreater(
+			lines.index("jarz_pos.Patches.v1_9.brand_instructions_arabic_flavour_names"),
+			lines.index("jarz_pos.Patches.v1_9.brand_instructions_english_flavour_names"),
+		)
 
 	def test_other_text_is_left_alone(self):
 		self.assertIsNone(bi_patch.updated_instructions("Use judgment, not a script."))
