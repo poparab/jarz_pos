@@ -58,7 +58,7 @@ class TestReportsAPI(unittest.TestCase):
 			self.fail(f"Unexpected doctype lookup: {doctype}")
 
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch(
 				"jarz_pos.api.reports.frappe.get_all",
 				side_effect=fake_get_all,
@@ -96,7 +96,7 @@ class TestReportsAPI(unittest.TestCase):
 			self.fail(f"Unexpected doctype lookup: {doctype}")
 
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch(
 				"jarz_pos.api.reports.frappe.get_all",
 				side_effect=fake_get_all,
@@ -129,7 +129,7 @@ class TestReportsAPI(unittest.TestCase):
 			self.fail(f"Unexpected doctype lookup: {doctype}")
 
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch(
 				"jarz_pos.api.reports.frappe.get_all",
 				side_effect=fake_get_all,
@@ -181,7 +181,7 @@ class TestReportsAPI(unittest.TestCase):
 
 		db = SimpleNamespace(get_value=lambda *a, **k: 0)
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports.frappe.db", db),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 		):
@@ -228,7 +228,7 @@ class TestReportsAPI(unittest.TestCase):
 			self.fail(f"Unexpected doctype lookup: {doctype}")
 
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports._finished_goods_warehouses", return_value=[]),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 		):
@@ -445,7 +445,7 @@ class TestReportsAPI(unittest.TestCase):
 			self.fail(f"Unexpected doctype lookup: {doctype}")
 
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 		):
 			result = reports.get_final_products_report()
@@ -486,7 +486,7 @@ class TestReportsAPI(unittest.TestCase):
 
 		db = SimpleNamespace(get_value=lambda doctype, name, field: "Stores - Dokki")
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports.frappe.db", db),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 		):
@@ -558,7 +558,7 @@ class TestFinalProductsDaysOfCover(unittest.TestCase):
 
 		sales_mock = MagicMock(return_value=sales)
 		patches = [
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports._finished_goods_warehouses", return_value=list(fg)),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 			patch("jarz_pos.api.reports._jar_sales_by_warehouse", sales_mock),
@@ -691,7 +691,7 @@ class TestFinalProductsDaysOfCover(unittest.TestCase):
 
 		logged = []
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports._finished_goods_warehouses", return_value=[FG]),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 			patch("jarz_pos.api.reports.frappe.db", SimpleNamespace(sql=broken_sql)),
@@ -989,7 +989,7 @@ class TestFinalProductsReservations(unittest.TestCase):
 
 		logged = []
 		with (
-			patch("jarz_pos.api.reports._ensure_jarz_manager"),
+			patch("jarz_pos.api.reports._ensure_materials_report_access"),
 			patch("jarz_pos.api.reports._finished_goods_warehouses", return_value=[FG]),
 			patch("jarz_pos.api.reports.frappe.get_all", side_effect=fake_get_all),
 			patch("jarz_pos.api.reports._jar_sales_by_warehouse", return_value={}),

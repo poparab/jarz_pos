@@ -545,7 +545,9 @@ def get_final_products_report(branch: str | None = None) -> dict[str, Any]:
 	                 "states": ["Recieved", "In Progress"], "orders": [...]}
 	}
 	"""
-	_ensure_jarz_manager()
+	# Line-manager tier, not JARZ Manager only (owner, 2026-12-19): the branch
+	# manager reads branch stock before and after open orders.
+	_ensure_materials_report_access()
 	branch = (branch or "").strip() or None
 	warehouse = branch_warehouse(branch)
 	filters_echo = {"branch": branch, "warehouse": warehouse}
