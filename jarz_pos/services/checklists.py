@@ -198,7 +198,8 @@ def business_day_end(day: datetime.date) -> datetime.datetime:
 def week_start(day: datetime.date) -> datetime.date:
 	"""The Saturday starting the Saturday-Friday week that contains *day*.
 
-	Same rule as ``api.branch_weekly_count.week_start_for``.
+	Not the branch stock count's rule any more: that one runs two periods a
+	week (Sat-Tue, Wed-Fri) since 2026-12-19.
 	"""
 	return day - datetime.timedelta(days=(day.weekday() - 5) % 7)
 

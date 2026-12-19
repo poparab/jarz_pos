@@ -1354,8 +1354,8 @@ def _matrix(env: dict[str, Any]) -> list[Probe]:
 		Probe(
 			"reports.final_products",
 			"jarz_pos.api.reports.get_final_products_report",
-			{"staff": DENY, "line_manager": DENY, "manager": ALLOW},
-			note="_ensure_jarz_manager - the one tile a line manager may not open",
+			{"staff": DENY, "line_manager": ALLOW, "manager": ALLOW},
+			note="line-manager tier since 2026-12-19 (owner): branch stock before/after orders",
 		),
 		# -- the four sets the owner corrected on 2026-08-19 --------------
 		# JARZ Manager was absent from ROLES.MANAGER / STOCK / PURCHASE /

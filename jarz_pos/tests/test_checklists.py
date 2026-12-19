@@ -98,14 +98,14 @@ class TestBusinessDay(unittest.TestCase):
 		self.assertEqual(cl.week_start(D(2026, 12, 6)), SAT)  # Sunday
 		self.assertEqual(cl.week_start(D(2026, 12, 11)), SAT)  # Friday of the next week
 
-	def test_week_start_matches_the_weekly_count_rule_when_importable(self):
-		try:
-			from jarz_pos.api.branch_weekly_count import week_start_for
-		except Exception:
-			self.skipTest("api.branch_weekly_count not importable outside a bench")
+	def test_week_start_is_always_the_saturday_on_or_before(self):
+		# Checklists keep the Saturday-to-Friday week. The branch stock count
+		# moved to two periods a week on 2026-12-19, so the two rules no longer match.
 		for offset in range(14):
 			day = SAT + datetime.timedelta(days=offset)
-			self.assertEqual(cl.week_start(day), week_start_for(day))
+			start = cl.week_start(day)
+			self.assertEqual(start.weekday(), 5)
+			self.assertTrue(0 <= (day - start).days <= 6)
 
 	def test_weekday_codes(self):
 		self.assertEqual(cl.weekday_code(FRI), "Fri")
