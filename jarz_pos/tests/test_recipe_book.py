@@ -411,7 +411,7 @@ class TestControllerRules(unittest.TestCase):
 # ── Seeder ──────────────────────────────────────────────────────────────
 
 NO_ITEM = {
-	"recipe_title": "Carrot Cake",
+	"recipe_title": "Lemon Cake",
 	"version": 1,
 	"stage": "Approved",
 	"approved_on": "2026-11-20",
@@ -433,7 +433,7 @@ class TestSeederNoItem(unittest.TestCase):
 		default_bom.assert_not_called()
 		self.assertIsNone(doc.item_code)
 		self.assertEqual(0, doc.is_active)
-		self.assertEqual(("Approved", "Standard line", "Carrot Cake"), (doc.stage, doc.track, doc.recipe_title))
+		self.assertEqual(("Approved", "Standard line", "Lemon Cake"), (doc.stage, doc.track, doc.recipe_title))
 		self.assertEqual(("2026-11-20", "First write-up", 2.0, "trays"), (doc.approved_on, doc.change_summary, doc.yield_qty, doc.yield_uom))
 		doc.append.assert_any_call(
 			"ingredients",
@@ -467,13 +467,13 @@ class TestSeederNoItem(unittest.TestCase):
 			return seed.run(dry_run=True, **kwargs), mock_frappe
 
 	def test_run_seeds_a_no_item_recipe_without_item_or_bom_checks(self):
-		result, mock_frappe = self._run([NO_ITEM], items="Carrot Cake")
-		self.assertEqual(["Carrot Cake"], result["created"])
+		result, mock_frappe = self._run([NO_ITEM], items="Lemon Cake")
+		self.assertEqual(["Lemon Cake"], result["created"])
 		self.assertEqual([], result["skipped"])
 		mock_frappe.db.exists.assert_not_called()
 		identity = mock_frappe.db.get_value.call_args[0][1]
 		self.assertEqual(
-			{"recipe_title": "Carrot Cake", "version": 1, "item_code": ["is", "not set"]}, identity
+			{"recipe_title": "Lemon Cake", "version": 1, "item_code": ["is", "not set"]}, identity
 		)
 
 	def test_run_updates_an_existing_no_item_recipe(self):
@@ -481,8 +481,8 @@ class TestSeederNoItem(unittest.TestCase):
 
 		with patch.object(seed, "frappe") as mock_frappe, patch.object(seed, "BOOK_RECIPES", [NO_ITEM]):
 			mock_frappe.db.get_value.return_value = "SOP-0099"
-			result = seed.run(dry_run=True, items="Carrot Cake")
-		self.assertEqual(["Carrot Cake"], result["updated"])
+			result = seed.run(dry_run=True, items="Lemon Cake")
+		self.assertEqual(["Lemon Cake"], result["updated"])
 
 	def test_a_no_item_recipe_without_a_title_is_skipped_not_crashed(self):
 		bad = dict(NO_ITEM)
