@@ -673,6 +673,15 @@ class TestOnRealSite(unittest.TestCase):
 		doc.insert(ignore_permissions=True)
 		return doc.name
 
+	@staticmethod
+	def _off_window():
+		"""A 30-minute shift 12 hours away from now that never crosses midnight."""
+		start = now_datetime() + timedelta(hours=12)
+		if start.hour == 23 and start.minute >= 30:
+			start = start.replace(minute=0)
+		end = start + timedelta(minutes=30)
+		return start.strftime("%H:%M:00"), end.strftime("%H:%M:00")
+
 	def _shift_type(self):
 		doc = frappe.get_doc(
 			{
@@ -680,8 +689,10 @@ class TestOnRealSite(unittest.TestCase):
 				"name": "_Test Staff Shift %s" % self.suffix,
 				# Not the current hour: the press must be OFF-window so the roster
 				# gate's branch geofence (not HRMS's shift match) is what answers.
-				"start_time": "03:00:00",
-				"end_time": "03:30:00",
+				# Placed 12 hours from now: a fixed 03:00-03:30 window (plus its
+				# check-out grace) failed every CI run pushed between 03:00 and ~04:30.
+				"start_time": self._off_window()[0],
+				"end_time": self._off_window()[1],
 			}
 		)
 		doc.insert(ignore_permissions=True)
