@@ -998,7 +998,7 @@ class TestSettledFreightCollectionChange(unittest.TestCase):
 		invoice = self._awaiting_invoice("INV-NO-CT", 500.0)
 		module, stub_frappe = self._module(invoice, 500.0, None)
 		module._create_payment_entry = MagicMock(return_value=SimpleNamespace(name="PE-BRANCH-2"))
-		stub_frappe.db.exists = MagicMock(return_value=False)
+		stub_frappe.get_all = MagicMock(return_value=[])
 
 		result = module.change_payment_collection_method(
 			invoice_name="INV-NO-CT", new_method="Cash", pos_profile="Dokki"
@@ -1011,18 +1011,88 @@ class TestSettledFreightCollectionChange(unittest.TestCase):
 		self.assertEqual(args[2], "Cash - Dokki - TC")
 		stub_frappe.db.set_value.assert_not_called()
 
-	def test_a_row_the_lookup_refused_blocks_the_branch_posting(self):
-		# A partner row is born Settled while its rider is still out with the order, and
-		# a row for another courier is somebody else's cash position. Neither may be
+	PARTNER_FEE_ROW = {"name": "CT-PARTNER", "status": "Settled", "amount": 0.0, "is_partner_order": 1}
+
+	def test_another_couriers_row_blocks_the_branch_posting(self):
+		# A row for another courier is somebody else's cash position; it may not be
 		# silently bypassed into "the branch has the money".
-		invoice = self._awaiting_invoice("INV-PARTNER", 640.0)
+		invoice = self._awaiting_invoice("INV-OTHER", 640.0)
 		module, stub_frappe = self._module(invoice, 640.0, None)
 		module._create_payment_entry = MagicMock()
-		stub_frappe.db.exists = MagicMock(return_value=True)
+		stub_frappe.get_all = MagicMock(
+			return_value=[{"name": "CT-X", "status": "Unsettled", "amount": 0.0, "is_partner_order": 0}]
+		)
 
 		with self.assertRaises(Exception) as exc:
 			module.change_payment_collection_method(
-				invoice_name="INV-PARTNER", new_method="Cash", pos_profile="Dokki"
+				invoice_name="INV-OTHER", new_method="Cash", pos_profile="Dokki"
+			)
+
+		self.assertIn("No unsettled courier transaction", str(exc.exception))
+		module._create_payment_entry.assert_not_called()
+
+	def test_delivered_partner_order_books_the_cash_at_the_branch(self):
+		# Production #24118 (ACC-SINV-2026-21138, 2026-12-20): Deliverk order delivered,
+		# InstaPay never arrived, branch held the cash and the action refused.
+		invoice = self._awaiting_invoice("ACC-SINV-2026-21138", 480.0)
+		module, stub_frappe = self._module(invoice, 480.0, None)
+		module._create_payment_entry = MagicMock(return_value=SimpleNamespace(name="PE-PARTNER"))
+		stub_frappe.get_all = MagicMock(return_value=[dict(self.PARTNER_FEE_ROW)])
+
+		result = module.change_payment_collection_method(
+			invoice_name="ACC-SINV-2026-21138", new_method="Cash", pos_profile="Dokki"
+		)
+
+		self.assertTrue(result["success"])
+		self.assertEqual(result["collection_change_mode"], "unpaid_online_cash_at_branch")
+		self.assertIsNone(result["courier_transaction"])
+		args = module._create_payment_entry.call_args.args
+		self.assertEqual(args[1], "Debtors - TC")
+		self.assertEqual(args[2], "Cash - Dokki - TC")
+		self.assertEqual(args[3], 480.0)
+		# The partner's settled fee row is never touched.
+		stub_frappe.db.set_value.assert_not_called()
+		self.assertEqual(invoice.custom_payment_method, "Cash")
+		self.assertEqual(invoice.custom_payment_confirmation_status, "Converted to Cash")
+
+	def test_partner_order_still_out_cannot_switch_to_cash(self):
+		invoice = self._awaiting_invoice("INV-PARTNER-OFD", 480.0)
+		invoice._data["custom_sales_invoice_state"] = "Out for Delivery"
+		module, stub_frappe = self._module(invoice, 480.0, None)
+		module._create_payment_entry = MagicMock()
+		stub_frappe.get_all = MagicMock(return_value=[dict(self.PARTNER_FEE_ROW)])
+
+		with self.assertRaises(Exception) as exc:
+			module.change_payment_collection_method(
+				invoice_name="INV-PARTNER-OFD", new_method="Cash", pos_profile="Dokki"
+			)
+
+		self.assertIn("still out for delivery", str(exc.exception))
+		module._create_payment_entry.assert_not_called()
+
+	def test_partner_order_still_out_can_retarget_online(self):
+		invoice = self._awaiting_invoice("INV-PARTNER-RT", 480.0)
+		invoice._data["custom_sales_invoice_state"] = "Out for Delivery"
+		module, stub_frappe = self._module(invoice, 480.0, None)
+		module._create_payment_entry = MagicMock()
+		stub_frappe.get_all = MagicMock(return_value=[dict(self.PARTNER_FEE_ROW)])
+
+		result = module.change_payment_collection_method(
+			invoice_name="INV-PARTNER-RT", new_method="Mobile Wallet", pos_profile="Dokki"
+		)
+
+		self.assertEqual(result["collection_change_mode"], "unpaid_online_retarget")
+		module._create_payment_entry.assert_not_called()
+
+	def test_a_partner_row_that_carried_customer_money_still_blocks(self):
+		invoice = self._awaiting_invoice("INV-PARTNER-AMT", 480.0)
+		module, stub_frappe = self._module(invoice, 480.0, None)
+		module._create_payment_entry = MagicMock()
+		stub_frappe.get_all = MagicMock(return_value=[dict(self.PARTNER_FEE_ROW, amount=480.0)])
+
+		with self.assertRaises(Exception) as exc:
+			module.change_payment_collection_method(
+				invoice_name="INV-PARTNER-AMT", new_method="Cash", pos_profile="Dokki"
 			)
 
 		self.assertIn("No unsettled courier transaction", str(exc.exception))

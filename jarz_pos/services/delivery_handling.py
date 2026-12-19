@@ -5246,8 +5246,33 @@ def change_payment_collection_method(
 		# partner row, or one belonging to a courier other than the requested party. Its
 		# rider is still out with the order, so booking the cash at the branch (the only
 		# posting available without a usable row) would claim money nobody has handed over.
-		if frappe.db.exists("Courier Transaction", {"reference_invoice": inv.name}):
-			frappe.throw("No unsettled courier transaction was found for this invoice")
+		#
+		# The one exception is a DELIVERED partner order. Its fee row is born Settled at
+		# dispatch and carries no customer amount, and once the order is Delivered the
+		# partner's rider is no longer out with it, so cash the branch now holds is real
+		# money. Production order #24118 (ACC-SINV-2026-21138, 2026-12-20) was stuck
+		# "Awaiting Payment" on InstaPay with the branch holding the cash and no tool to
+		# record it. Switching to another online method moves no money, so it is allowed
+		# in either state.
+		existing_rows = frappe.get_all(
+			"Courier Transaction",
+			filters={"reference_invoice": inv.name},
+			fields=["name", "status", "amount", "is_partner_order"],
+		)
+		if existing_rows:
+			only_partner_fee_rows = unpaid_online and all(
+				int(r.get("is_partner_order") or 0)
+				and str(r.get("status") or "").strip() == "Settled"
+				and abs(_safe_float(r.get("amount"))) <= 0.0001
+				for r in existing_rows
+			)
+			if not only_partner_fee_rows:
+				frappe.throw("No unsettled courier transaction was found for this invoice")
+			if _is_cash_collection_method(new_method) and state != "delivered":
+				frappe.throw(
+					"This delivery-partner order is still out for delivery. Mark it Delivered "
+					"first, then switch it to Cash once the branch has the money."
+				)
 
 	shipping_amount = _collection_change_shipping(source_ct, inv)
 
