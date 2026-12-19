@@ -1,12 +1,19 @@
-"""Branch Weekly Count: every branch counts everything it holds, once a week.
+"""Branch Weekly Count: every branch counts everything it holds, twice a week.
 
 The contract with the Flutter client is ``.scratch/branch-weekly-count/CONTRACT.md``;
 field names and shapes here are part of it.
 
 How it works
 ------------
-* A **week** runs Saturday to Friday (site time, Cairo). One count per branch
-  (POS Profile) per week; the Friday is the due date.
+* **Two count periods a week** (site time, Cairo; owner decision 2026-12-19):
+  Saturday to Tuesday, due Tuesday, and Wednesday to Friday, due Friday. One
+  count per branch (POS Profile) per period. The field ``week_start`` (and the
+  ``week_start`` / ``missed_last_week`` keys the client reads) keeps its name
+  but now holds the *period* start: a Saturday or a Wednesday. Counts made
+  under the old Saturday-to-Friday week keep their Saturday.
+* **Reviewers** (Jarz POS Settings -> Weekly Count Reviewers) see the counts of
+  their branches with the system figures and may *reject* a pending count,
+  never approve it. Approval stays with the approvers.
 * The count is **blind**. The counter gets a sheet of item names and units, no
   quantities, and cannot choose what to count: the submit must carry a qty for
   every sheet item. Only an approver ever sees ``system_qty`` / ``difference``.
@@ -61,8 +68,13 @@ _SETTINGS = "Jarz POS Settings"
 _APPROVER_TABLE = "Jarz Weekly Count Approver"
 _APPROVER_FIELD = "weekly_count_approvers"
 
-#: Week boundary: Python's ``date.weekday()`` is Monday=0 ... Saturday=5, Sunday=6.
+_REVIEWER_FIELD = "weekly_count_reviewers"
+
+#: Period starts: Python's ``date.weekday()`` is Monday=0 ... Saturday=5, Sunday=6.
 _SATURDAY = 5
+_WEDNESDAY = 2
+#: Days from a period's start to its due day: Saturday -> Tuesday, Wednesday -> Friday.
+_PERIOD_DUE_OFFSET = {_SATURDAY: 3, _WEDNESDAY: 2}
 
 #: Section order on the sheet: these first, in this order, then the rest A-Z.
 _SIZE_ORDER = ("large", "medium", "small")
@@ -137,13 +149,23 @@ def _fmt_dt(value: Any) -> str | None:
 
 
 def week_start_for(day: date) -> date:
-	"""The Saturday that starts the Saturday-to-Friday week containing *day*."""
-	return day - timedelta(days=(day.weekday() - _SATURDAY) % 7)
+	"""The start of the count period containing *day*.
+
+	Saturday..Tuesday -> that Saturday; Wednesday..Friday -> that Wednesday.
+	"""
+	saturday = day - timedelta(days=(day.weekday() - _SATURDAY) % 7)
+	wednesday = saturday + timedelta(days=4)
+	return wednesday if day >= wednesday else saturday
 
 
 def _week_bounds(day: date) -> tuple[date, date]:
+	"""(period start, due day) of the count period containing *day*."""
 	start = week_start_for(day)
-	return start, start + timedelta(days=6)
+	return start, start + timedelta(days=_PERIOD_DUE_OFFSET[start.weekday()])
+
+
+def _previous_period_start(start: date) -> date:
+	return week_start_for(start - timedelta(days=1))
 
 
 def _approver_roles() -> set[str]:
@@ -157,10 +179,15 @@ def listed_count_approvers() -> set[str] | None:
 	then falls back to the roles in ``_approver_roles``. Once anyone is listed,
 	the list alone decides, whatever roles other people hold.
 	"""
+	return _listed_users(_APPROVER_FIELD)
+
+
+def _listed_users(parentfield: str) -> set[str] | None:
+	"""Enabled users in one of the Settings user tables; ``None`` when it is empty or unreadable."""
 	try:
 		users = frappe.get_all(
 			_APPROVER_TABLE,
-			filters={"parenttype": _SETTINGS, "parentfield": _APPROVER_FIELD},
+			filters={"parenttype": _SETTINGS, "parentfield": parentfield},
 			pluck="user",
 		)
 		users = [u for u in users or [] if u]
@@ -169,10 +196,28 @@ def listed_count_approvers() -> set[str] | None:
 		return set(frappe.get_all("User", filters={"name": ["in", users], "enabled": 1}, pluck="name") or [])
 	except Exception:
 		try:
-			frappe.log_error(frappe.get_traceback(), "branch_count_approver_list_failed", defer_insert=True)
+			frappe.log_error(frappe.get_traceback(), f"branch_count_{parentfield}_failed", defer_insert=True)
 		except Exception:
 			pass
 		return None
+
+
+def is_count_reviewer(user: str | None = None) -> bool:
+	"""On Jarz POS Settings -> Weekly Count Reviewers and not an approver.
+
+	A reviewer sees every count of their branches, with the system figures,
+	and may reject a pending one; only an approver approves.
+	"""
+	user = user or frappe.session.user
+	if is_count_approver(user):
+		return False
+	return user in (_listed_users(_REVIEWER_FIELD) or ())
+
+
+def count_reviewers() -> set[str]:
+	"""Listed reviewers who are not approvers (the push audience next to the approvers)."""
+	reviewers = _listed_users(_REVIEWER_FIELD) or set()
+	return {u for u in reviewers if not is_count_approver(u)}
 
 
 def is_count_approver(user: str | None = None) -> bool:
@@ -296,20 +341,29 @@ def _latest_counts(profiles: list[str], week_start: date) -> dict[str, dict[str,
 
 
 def _profiles_approved_in_week(profiles: list[str], week_start: date) -> set[str]:
+	"""Branches with an approved count for the period starting *week_start*.
+
+	Matched on the period key OR on ``counted_at`` falling inside the period, so
+	a count made under the old Saturday-to-Friday week (keyed to its Saturday)
+	still covers the half-week it was actually counted in.
+	"""
 	if not profiles:
 		return set()
-	return set(
-		frappe.get_all(
-			DOCTYPE,
-			filters={
-				"pos_profile": ["in", list(profiles)],
-				"week_start": week_start.isoformat(),
-				"status": STATUS.APPROVED,
-			},
-			pluck="pos_profile",
-		)
-		or []
+	_start, due = _week_bounds(week_start)
+	base = {"pos_profile": ["in", list(profiles)], "status": STATUS.APPROVED}
+	keyed = frappe.get_all(DOCTYPE, filters={**base, "week_start": week_start.isoformat()}, pluck="pos_profile")
+	timed = frappe.get_all(
+		DOCTYPE,
+		filters={
+			**base,
+			"counted_at": [
+				"between",
+				[f"{week_start.isoformat()} 00:00:00", f"{due.isoformat()} 23:59:59"],
+			],
+		},
+		pluck="pos_profile",
 	)
+	return set(keyed or []) | set(timed or [])
 
 
 def _counting_live_by(week_start: date) -> bool:
@@ -584,11 +638,12 @@ def get_weekly_count_status() -> dict[str, Any]:
 	week_start, due_date = _week_bounds(today)
 
 	approver = is_count_approver(user)
+	reviewer = not approver and is_count_reviewer(user)
 	rows = _branch_rows(count_scope(user))
 	names = [r["name"] for r in rows]
 	members = _member_profiles(user, names)
 	this_week = _latest_counts(names, week_start)
-	last_week_start = week_start - timedelta(days=7)
+	last_week_start = _previous_period_start(week_start)
 	approved_last_week = _profiles_approved_in_week(names, last_week_start)
 	counting_was_live = _counting_live_by(last_week_start)
 
@@ -614,7 +669,8 @@ def get_weekly_count_status() -> dict[str, Any]:
 		"today": today.isoformat(),
 		"days_left": (due_date - today).days,
 		"is_approver": approver,
-		"pending_approval_count": count_pending_in_scope(user) if approver else 0,
+		"is_reviewer": reviewer,
+		"pending_approval_count": count_pending_in_scope(user) if (approver or reviewer) else 0,
 		"branches": branches,
 	}
 
@@ -636,6 +692,7 @@ def get_weekly_count_sheet(pos_profile: str) -> dict[str, Any]:
 		"week_start": week_start.isoformat(),
 		"due_date": due_date.isoformat(),
 		"is_approver": is_count_approver(user),
+		"is_reviewer": is_count_reviewer(user),
 		"state": _state_of(count),
 		"count": _count_summary(count),
 		"total_items": len(items),
@@ -658,9 +715,9 @@ def _header(row: dict[str, Any], approver: bool) -> dict[str, Any]:
 
 @frappe.whitelist(methods=["GET", "POST"])
 def list_weekly_counts(status: str | None = None, pos_profile: str | None = None, limit: int = 50) -> dict:
-	"""Counts in the caller's branch scope, newest first (a non-approver sees only their own)."""
+	"""Counts in the caller's branch scope, newest first (anyone but an approver or reviewer sees only their own)."""
 	user = frappe.session.user
-	approver = is_count_approver(user)
+	approver = is_count_approver(user) or is_count_reviewer(user)
 	scope = count_scope(user)
 	if pos_profile:
 		scope = [p for p in scope if p == pos_profile]
@@ -701,10 +758,13 @@ def _load_visible_count(name: str, approver: bool, user: str):
 
 @frappe.whitelist(methods=["GET", "POST"])
 def get_weekly_count(name: str) -> dict[str, Any]:
-	"""One count with its lines. Quantities the system holds are shown to approvers only."""
+	"""One count with its lines. Quantities the system holds are shown to approvers and reviewers only."""
 	user = frappe.session.user
-	approver = is_count_approver(user)
-	doc = _load_visible_count(name, approver, user)
+	can_decide = is_count_approver(user)
+	reviewer = not can_decide and is_count_reviewer(user)
+	doc = _load_visible_count(name, can_decide or reviewer, user)
+	# ``approver`` below means "may see the system figures".
+	approver = can_decide or reviewer
 
 	lines = []
 	for row in doc.items or []:
@@ -752,12 +812,14 @@ def get_weekly_count(name: str) -> dict[str, Any]:
 	)
 
 	result = _header({key: doc.get(key) for key in _HEADER_FIELDS + ["approved_at"]}, approver)
-	result["can_approve"] = bool(
-		approver
-		and doc.status == STATUS.PENDING_APPROVAL
+	decidable = bool(
+		doc.status == STATUS.PENDING_APPROVAL
 		and doc.counted_by != user
 		and doc.pos_profile in set(count_scope(user))
 	)
+	result["can_approve"] = can_decide and decidable
+	# A reviewer may send a count back but never post it.
+	result["can_reject"] = (can_decide or reviewer) and decidable
 	result["lines"] = lines
 	result["label_lines"] = label_lines
 	return result
@@ -1047,9 +1109,12 @@ def submit_weekly_count(
 # ── Decide ───────────────────────────────────────────────────────────────────
 
 
-def _load_pending_for_decision(name: str, user: str):
-	"""Row-locked count the caller may decide on, else a refusal."""
-	if not is_count_approver(user):
+def _load_pending_for_decision(name: str, user: str, allow_reviewer: bool = False):
+	"""Row-locked count the caller may decide on, else a refusal.
+
+	``allow_reviewer``: a reviewer may reject (never approve).
+	"""
+	if not (is_count_approver(user) or (allow_reviewer and is_count_reviewer(user))):
 		_refuse("no_access", _("Only a weekly count approver can decide on a count"), frappe.PermissionError)
 	if not name or not frappe.db.exists(DOCTYPE, name):
 		_refuse("not_found", _("Count not found"), frappe.DoesNotExistError)
@@ -1100,15 +1165,16 @@ def approve_weekly_count(name: str) -> dict[str, Any]:
 def reject_weekly_count(name: str, reason: str) -> dict[str, Any]:
 	"""Send a pending count back: the branch stays due and the counter is told to recount."""
 	user = frappe.session.user
-	if not is_count_approver(user):
+	if not (is_count_approver(user) or is_count_reviewer(user)):
 		_refuse("no_access", _("Only a weekly count approver can decide on a count"), frappe.PermissionError)
 	reason = str(reason or "").strip()
 	if not reason:
 		_refuse("reason_required", _("Say why the count is rejected"))
-	doc = _load_pending_for_decision(name, user)
+	doc = _load_pending_for_decision(name, user, allow_reviewer=True)
 
 	doc.status = STATUS.REJECTED
-	doc.rejection_reason = reason
+	# No rejected_by field: name who sent it back in the reason the counter reads.
+	doc.rejection_reason = f"{reason} — {_full_name(user)}"
 	doc.save(ignore_permissions=True)
 	_enqueue_push("notify_branch_count_rejected", doc.name, "branch_count_rejected")
 	frappe.db.commit()

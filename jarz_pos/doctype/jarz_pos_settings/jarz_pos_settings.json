@@ -124,6 +124,7 @@
   "enable_staff_checkin_reminders",
   "weekly_count_section",
   "weekly_count_approvers",
+  "weekly_count_reviewers",
   "shift_close_gates_section",
   "disable_shift_close_gates",
   "owner_alert_recipients",
@@ -926,6 +927,13 @@
    "options": "Jarz Weekly Count Approver"
   },
   {
+   "description": "Who reviews the weekly branch counts without approving them (e.g. the branch manager). A reviewer sees every count of the branches they belong to, with the system figures, and may reject a count waiting for approval; only an approver can approve. Someone on both lists is an approver.",
+   "fieldname": "weekly_count_reviewers",
+   "fieldtype": "Table",
+   "label": "Weekly Count Reviewers",
+   "options": "Jarz Weekly Count Approver"
+  },
+  {
    "fieldname": "shift_close_gates_section",
    "fieldtype": "Section Break",
    "label": "Shift Close Gates"
@@ -1020,7 +1028,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-10 20:00:00.000000",
+ "modified": "2026-12-19 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz POS Settings",

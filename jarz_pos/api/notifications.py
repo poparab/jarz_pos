@@ -3633,6 +3633,24 @@ def send_checklist_notification(
 # Neither raises: a push that cannot be sent must never undo a stock count.
 
 
+def _branch_count_reviewers_for(pos_profile: str, reviewers: set[str]) -> set[str]:
+	"""The Weekly Count Reviewers who are POS Profile Users of *pos_profile* (they may reject it)."""
+	if not reviewers:
+		return set()
+	try:
+		return set(
+			frappe.get_all(
+				"POS Profile User",
+				filters={"parent": pos_profile, "user": ["in", sorted(reviewers)]},
+				pluck="user",
+			)
+			or []
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "branch_count_reviewers_failed", defer_insert=True)
+		return set()
+
+
 def _branch_count_approver_recipients(pos_profile: str, exclude: str | None = None) -> list[str]:
 	"""Enabled approvers who may act on *pos_profile*, minus *exclude*.
 
@@ -3643,12 +3661,12 @@ def _branch_count_approver_recipients(pos_profile: str, exclude: str | None = No
 	usual rule: a global user (Administrator or an ADMIN role) sees every
 	branch, anyone else only the POS Profiles they are a POS Profile User of.
 	"""
-	from jarz_pos.api.branch_weekly_count import listed_count_approvers
+	from jarz_pos.api.branch_weekly_count import count_reviewers, listed_count_approvers
 
 	skip = _safe_str(exclude).strip()
 	listed = listed_count_approvers()
 	if listed is not None:
-		return sorted(u for u in listed if u != skip)
+		return sorted((set(listed) | _branch_count_reviewers_for(pos_profile, count_reviewers())) - {skip})
 
 	roles = set(ROLES.LINE_MANAGER_TIER) | set(ROLES.STOCK) | set(ROLES.ADMIN)
 	holders = _get_users_with_roles(sorted(roles))

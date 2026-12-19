@@ -2,7 +2,7 @@
 
 What they pin down:
 
-* the week is Saturday to Friday, and the due date is the Friday;
+* counts run twice a week: Saturday..Tuesday (due Tuesday) and Wednesday..Friday (due Friday);
 * the count is blind: the sheet and a non-approver's view carry no quantities
   the system holds, and a submit that skips any sheet item is refused;
 * a staff submit waits as Pending Approval, moves no stock, and pushes the
@@ -96,8 +96,10 @@ from jarz_pos.api import approvals
 from jarz_pos.api import branch_weekly_count as bwc
 from jarz_pos.constants import ROLES, STATUS
 
-TUESDAY = datetime(2026, 10, 20, 13, 5, 0)
-FRIDAY = datetime(2026, 10, 23, 9, 0, 0)
+TUESDAY = datetime(2026, 10, 20, 13, 5, 0)  # due day of the Saturday period
+MONDAY = datetime(2026, 10, 19, 13, 5, 0)
+WEDNESDAY = datetime(2026, 10, 21, 9, 0, 0)  # first day of the Wednesday period
+FRIDAY = datetime(2026, 10, 23, 9, 0, 0)  # due day of the Wednesday period
 WEEK_START = "2026-10-17"
 
 SHEET = [
@@ -210,6 +212,7 @@ class _Base(unittest.TestCase):
 
 	user = "staff@jarz.test"
 	approver = False
+	reviewer = False
 	now = TUESDAY
 
 	def setUp(self):
@@ -223,6 +226,7 @@ class _Base(unittest.TestCase):
 		self.patch(bwc, "_now", return_value=self.now)
 		self.patch(bwc.frappe, "session", new=SimpleNamespace(user=self.user), create=True)
 		self.patch(bwc, "is_count_approver", side_effect=lambda user=None: self.approver)
+		self.patch(bwc, "is_count_reviewer", side_effect=lambda user=None: self.reviewer)
 		self.patch(bwc, "listed_count_approvers", return_value=None)
 		self.patch(bwc, "get_allowed_pos_profiles_for_user", return_value=["Dokki"])
 		self.patch(bwc, "_full_name", side_effect=lambda user: f"Name of {user}")
@@ -244,24 +248,36 @@ class _Base(unittest.TestCase):
 
 
 class TestWeekMath(unittest.TestCase):
-	def test_saturday_starts_its_own_week(self):
+	def test_saturday_starts_the_first_period(self):
 		self.assertEqual(bwc.week_start_for(date(2026, 10, 17)), date(2026, 10, 17))
 
-	def test_friday_belongs_to_the_week_that_started_six_days_earlier(self):
-		self.assertEqual(bwc.week_start_for(date(2026, 10, 23)), date(2026, 10, 17))
+	def test_sunday_monday_and_tuesday_belong_to_the_saturday_period(self):
+		for day in (18, 19, 20):
+			self.assertEqual(bwc.week_start_for(date(2026, 10, day)), date(2026, 10, 17), day)
 
-	def test_sunday_is_the_day_after_the_week_started(self):
-		self.assertEqual(bwc.week_start_for(date(2026, 10, 18)), date(2026, 10, 17))
+	def test_wednesday_starts_the_second_period(self):
+		self.assertEqual(bwc.week_start_for(date(2026, 10, 21)), date(2026, 10, 21))
 
-	def test_midweek_and_the_week_before(self):
-		self.assertEqual(bwc.week_start_for(date(2026, 10, 20)), date(2026, 10, 17))
-		self.assertEqual(bwc.week_start_for(date(2026, 10, 16)), date(2026, 10, 10))
+	def test_thursday_and_friday_belong_to_the_wednesday_period(self):
+		self.assertEqual(bwc.week_start_for(date(2026, 10, 22)), date(2026, 10, 21))
+		self.assertEqual(bwc.week_start_for(date(2026, 10, 23)), date(2026, 10, 21))
+
+	def test_the_next_saturday_starts_a_new_period(self):
 		self.assertEqual(bwc.week_start_for(date(2026, 10, 24)), date(2026, 10, 24))
+		self.assertEqual(bwc.week_start_for(date(2026, 10, 16)), date(2026, 10, 14))
 
-	def test_due_date_is_the_friday(self):
-		start, due = bwc._week_bounds(date(2026, 10, 20))
-		self.assertEqual((start, due), (date(2026, 10, 17), date(2026, 10, 23)))
-		self.assertEqual(due.weekday(), 4)
+	def test_due_dates(self):
+		start, due = bwc._week_bounds(date(2026, 10, 19))
+		self.assertEqual((start, due), (date(2026, 10, 17), date(2026, 10, 20)))
+		self.assertEqual(due.weekday(), 1)  # Tuesday
+		start, due = bwc._week_bounds(date(2026, 10, 22))
+		self.assertEqual((start, due), (date(2026, 10, 21), date(2026, 10, 23)))
+		self.assertEqual(due.weekday(), 4)  # Friday
+
+	def test_previous_period(self):
+		self.assertEqual(bwc._previous_period_start(date(2026, 10, 17)), date(2026, 10, 14))
+		self.assertEqual(bwc._previous_period_start(date(2026, 10, 21)), date(2026, 10, 17))
+		self.assertEqual(bwc._previous_period_start(date(2026, 10, 14)), date(2026, 10, 10))
 
 
 class TestStatus(_Base):
@@ -295,7 +311,13 @@ class TestStatus(_Base):
 		result = self._status(now=TUESDAY, counts={})
 		self.assertEqual(
 			(result["week_start"], result["due_date"], result["today"], result["days_left"]),
-			("2026-10-17", "2026-10-23", "2026-10-20", 3),
+			("2026-10-17", "2026-10-20", "2026-10-20", 0),
+		)
+		result = self._status(now=MONDAY, counts={})
+		self.assertEqual((result["due_date"], result["days_left"]), ("2026-10-20", 1))
+		result = self._status(now=WEDNESDAY, counts={})
+		self.assertEqual(
+			(result["week_start"], result["due_date"], result["days_left"]), ("2026-10-21", "2026-10-23", 2)
 		)
 
 	def test_states_and_membership(self):
@@ -310,7 +332,7 @@ class TestStatus(_Base):
 		self.assertEqual(by_name["B"]["count"]["counted_at"], "2026-10-19 09:05:00")
 		self.assertEqual(by_name["D"]["count"]["rejection_reason"], "recount")
 
-	def test_last_day_only_for_due_or_rejected_on_the_friday(self):
+	def test_last_day_only_for_due_or_rejected_on_the_due_day(self):
 		friday = self._status(now=FRIDAY, counts=self._counts())
 		self.assertEqual(
 			{b["pos_profile"]: b["last_day"] for b in friday["branches"]},
@@ -318,7 +340,12 @@ class TestStatus(_Base):
 		)
 		self.assertEqual(friday["days_left"], 0)
 		tuesday = self._status(now=TUESDAY, counts=self._counts())
-		self.assertFalse(any(b["last_day"] for b in tuesday["branches"]))
+		self.assertEqual(
+			{b["pos_profile"]: b["last_day"] for b in tuesday["branches"]},
+			{"A": True, "B": False, "C": False, "D": True},
+		)
+		monday = self._status(now=MONDAY, counts=self._counts())
+		self.assertFalse(any(b["last_day"] for b in monday["branches"]))
 
 	def test_missed_last_week_means_no_approved_count(self):
 		result = self._status(now=TUESDAY, counts={}, approved_last_week=["A", "C"])
@@ -326,6 +353,20 @@ class TestStatus(_Base):
 			{b["pos_profile"]: b["missed_last_week"] for b in result["branches"]},
 			{"A": False, "B": True, "C": False, "D": True},
 		)
+
+	def test_missed_is_judged_on_the_previous_period(self):
+		self._status(now=TUESDAY, counts={})
+		self.assertEqual(bwc._profiles_approved_in_week.call_args.args[1], date(2026, 10, 14))
+		self._status(now=FRIDAY, counts={})
+		self.assertEqual(bwc._profiles_approved_in_week.call_args.args[1], date(2026, 10, 17))
+
+	def test_a_reviewer_gets_the_pending_count_but_is_not_an_approver(self):
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+		result = self._status(now=TUESDAY, counts={})
+		self.assertTrue(result["is_reviewer"])
+		self.assertFalse(result["is_approver"])
+		self.assertEqual(result["pending_approval_count"], 2)
 
 	def test_launch_week_never_shows_missed(self):
 		result = self._status(now=TUESDAY, counts={}, approved_last_week=[], live=False)
@@ -449,7 +490,7 @@ class TestSheet(_Base):
 		self.assertEqual(result["state"], "due")
 		self.assertEqual(result["total_items"], 3)
 		self.assertEqual(result["week_start"], WEEK_START)
-		self.assertEqual(result["due_date"], "2026-10-23")
+		self.assertEqual(result["due_date"], "2026-10-20")
 		for section in result["sections"]:
 			for entry in section["items"]:
 				self.assertEqual(set(entry), {"item_code", "item_name", "stock_uom", "image"})
@@ -793,12 +834,51 @@ class TestDecide(_Base):
 		result = bwc.reject_weekly_count("BWC-2026-00007", "  Large jars look low, recount  ")
 		self.assertEqual(result, {"ok": True, "name": "BWC-2026-00007", "status": STATUS.REJECTED})
 		self.assertEqual(self.doc.status, STATUS.REJECTED)
-		self.assertEqual(self.doc.rejection_reason, "Large jars look low, recount")
+		self.assertEqual(
+			self.doc.rejection_reason, "Large jars look low, recount \u2014 Name of boss@jarz.test"
+		)
 		self.assertTrue(self.doc.saved)
 		self.reconcile.assert_not_called()
 		self.enqueue.assert_called_once_with(
 			"notify_branch_count_rejected", "BWC-2026-00007", "branch_count_rejected"
 		)
+
+	def _as_reviewer(self):
+		type(self).approver = False
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+
+	def test_a_reviewer_can_reject_and_the_reason_names_them(self):
+		self._as_reviewer()
+		result = bwc.reject_weekly_count("BWC-2026-00007", "Count looks low")
+		self.assertEqual(result["status"], STATUS.REJECTED)
+		self.assertEqual(self.doc.status, STATUS.REJECTED)
+		self.assertEqual(self.doc.rejection_reason, "Count looks low \u2014 Name of boss@jarz.test")
+		self.enqueue.assert_called_once_with(
+			"notify_branch_count_rejected", "BWC-2026-00007", "branch_count_rejected"
+		)
+
+	def test_a_reviewer_cannot_approve(self):
+		self._as_reviewer()
+		code, exc = self.refusal(bwc.approve_weekly_count, "BWC-2026-00007")
+		self.assertEqual(code, "no_access")
+		self.assertIsInstance(exc, frappe.PermissionError)
+		self.reconcile.assert_not_called()
+		self.assertEqual(self.doc.status, STATUS.PENDING_APPROVAL)
+
+	def test_a_reviewer_cannot_reject_their_own_count(self):
+		self._as_reviewer()
+		self.doc = _pending_doc(counted_by=self.user)
+		code, exc = self.refusal(bwc.reject_weekly_count, "BWC-2026-00007", "why")
+		self.assertEqual(code, "own_count")
+		self.assertIsInstance(exc, frappe.PermissionError)
+		self.assertEqual(self.doc.status, STATUS.PENDING_APPROVAL)
+
+	def test_a_reviewer_cannot_reject_outside_their_branch(self):
+		self._as_reviewer()
+		self.patch(bwc, "get_allowed_pos_profiles_for_user", return_value=["Nasr city"])
+		code, _exc = self.refusal(bwc.reject_weekly_count, "BWC-2026-00007", "why")
+		self.assertEqual(code, "no_access")
 
 	def test_reject_only_from_pending(self):
 		self.doc = _pending_doc(status=STATUS.APPROVED)
@@ -889,6 +969,52 @@ class TestReads(_Base):
 		self.assertEqual(result["counts"][0]["differences_count"], 1)
 		self.assertEqual(result["counts"][0]["week_start"], WEEK_START)
 
+	def test_a_reviewer_sees_figures_and_may_reject_but_not_approve(self):
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+		self.doc = _pending_doc(counted_by="someone.else@jarz.test")
+		result = bwc.get_weekly_count("BWC-2026-00007")
+		self.assertTrue(result["can_reject"])
+		self.assertFalse(result["can_approve"])
+		self.assertEqual(result["differences_count"], 1)
+		self.assertEqual(result["lines"][0]["system_qty"], 5.0)
+		self.assertEqual(result["lines"][0]["difference"], -2.0)
+
+	def test_a_reviewer_cannot_reject_their_own_count_from_the_sheet(self):
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+		self.doc = _pending_doc(counted_by=self.user)
+		result = bwc.get_weekly_count("BWC-2026-00007")
+		self.assertFalse(result["can_reject"])
+		self.assertFalse(result["can_approve"])
+
+	def test_can_reject_only_while_pending(self):
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+		self.doc = _pending_doc(status=STATUS.APPROVED, counted_by="someone.else@jarz.test")
+		self.assertFalse(bwc.get_weekly_count("BWC-2026-00007")["can_reject"])
+
+	def test_an_approver_can_approve_and_reject(self):
+		type(self).approver = True
+		self.addCleanup(setattr, type(self), "approver", False)
+		self.doc = _pending_doc(counted_by="someone.else@jarz.test")
+		result = bwc.get_weekly_count("BWC-2026-00007")
+		self.assertTrue(result["can_approve"])
+		self.assertTrue(result["can_reject"])
+
+	def test_staff_can_neither_approve_nor_reject(self):
+		result = bwc.get_weekly_count("BWC-2026-00007")
+		self.assertFalse(result["can_approve"])
+		self.assertFalse(result["can_reject"])
+
+	def test_list_for_a_reviewer_covers_the_branch_and_shows_differences(self):
+		type(self).reviewer = True
+		self.addCleanup(setattr, type(self), "reviewer", False)
+		get_all = self.patch(bwc.frappe, "get_all", return_value=[_pending_doc().__dict__])
+		result = bwc.list_weekly_counts()
+		self.assertNotIn("counted_by", get_all.call_args.kwargs["filters"])
+		self.assertEqual(result["counts"][0]["differences_count"], 1)
+
 	def test_list_with_a_branch_outside_the_scope_is_empty(self):
 		get_all = self.patch(bwc.frappe, "get_all", return_value=[])
 		self.assertEqual(bwc.list_weekly_counts(pos_profile="Nasr city"), {"counts": []})
@@ -951,6 +1077,69 @@ class TestApprover(_Base):
 			self.assertIsNone(bwc.listed_count_approvers())
 		with patch.object(bwc.frappe, "get_all", side_effect=RuntimeError("no table"), create=True):
 			self.assertIsNone(bwc.listed_count_approvers())
+
+	def test_someone_on_both_lists_is_an_approver_not_a_reviewer(self):
+		self.stack.close()
+		users = {
+			"weekly_count_approvers": {"kareem@jarz.test", "both@jarz.test"},
+			"weekly_count_reviewers": {"bilal@jarz.test", "both@jarz.test"},
+		}
+		with patch.object(bwc, "_listed_users", side_effect=lambda field: users[field]):
+			self.assertTrue(bwc.is_count_approver("both@jarz.test"))
+			self.assertFalse(bwc.is_count_reviewer("both@jarz.test"))
+			self.assertTrue(bwc.is_count_reviewer("bilal@jarz.test"))
+			self.assertFalse(bwc.is_count_approver("bilal@jarz.test"))
+			self.assertFalse(bwc.is_count_reviewer("kareem@jarz.test"))
+			self.assertEqual(bwc.count_reviewers(), {"bilal@jarz.test"})
+
+	def test_reviewers_are_read_from_the_reviewers_table(self):
+		seen = []
+
+		def get_all(doctype, **kwargs):
+			if doctype == "Jarz Weekly Count Approver":
+				seen.append(kwargs["filters"]["parentfield"])
+				return ["bilal@jarz.test"]
+			return ["bilal@jarz.test"]
+
+		self.stack.close()
+		with patch.object(bwc.frappe, "get_all", side_effect=get_all, create=True):
+			self.assertEqual(bwc._listed_users("weekly_count_reviewers"), {"bilal@jarz.test"})
+		self.assertEqual(seen, ["weekly_count_reviewers"])
+
+	def test_an_empty_reviewer_list_means_no_reviewers(self):
+		self.stack.close()
+		with (
+			patch.object(bwc, "is_count_approver", return_value=False),
+			patch.object(bwc.frappe, "get_all", return_value=[], create=True),
+		):
+			self.assertFalse(bwc.is_count_reviewer("bilal@jarz.test"))
+			self.assertEqual(bwc.count_reviewers(), set())
+
+	def test_approved_in_period_matches_the_key_or_counted_at(self):
+		self.stack.close()
+		calls = []
+
+		def get_all(doctype, **kwargs):
+			calls.append(kwargs["filters"])
+			return ["Dokki"] if "week_start" in kwargs["filters"] else ["Zayed"]
+
+		with patch.object(bwc.frappe, "get_all", side_effect=get_all, create=True):
+			result = bwc._profiles_approved_in_week(["Dokki", "Zayed", "Nasr"], date(2026, 10, 17))
+		self.assertEqual(result, {"Dokki", "Zayed"})
+		self.assertEqual(calls[0]["week_start"], "2026-10-17")
+		self.assertEqual(
+			calls[1]["counted_at"],
+			["between", ["2026-10-17 00:00:00", "2026-10-20 23:59:59"]],
+		)
+		for f in calls:
+			self.assertEqual(f["status"], STATUS.APPROVED)
+
+	def test_approved_in_period_with_no_profiles_asks_nothing(self):
+		self.stack.close()
+		get_all = MagicMock()
+		with patch.object(bwc.frappe, "get_all", get_all, create=True):
+			self.assertEqual(bwc._profiles_approved_in_week([], date(2026, 10, 17)), set())
+		get_all.assert_not_called()
 
 	def test_a_listed_approver_covers_every_enabled_branch(self):
 		self.patch(bwc, "listed_count_approvers", return_value={"kareem@jarz.test"})
@@ -1027,6 +1216,14 @@ class TestApprovalsQueue(unittest.TestCase):
 	def test_absent_for_a_caller_who_cannot_approve(self):
 		with patch.object(bwc, "is_count_approver", return_value=False):
 			self.assertIsNone(approvals._branch_counts_queue())
+
+	def test_present_for_a_reviewer(self):
+		with (
+			patch.object(bwc, "is_count_approver", return_value=False),
+			patch.object(bwc, "is_count_reviewer", return_value=True),
+			patch.object(bwc, "count_pending_in_scope", return_value=1),
+		):
+			self.assertEqual(approvals._branch_counts_queue(), {"count": 1})
 
 	def test_counts_pending_in_the_callers_scope_for_an_approver(self):
 		with (
@@ -1176,6 +1373,39 @@ class TestBranchCountNotifications(unittest.TestCase):
 		):
 			result = notifications._branch_count_approver_recipients("Dokki", "staff@jarz.test")
 		self.assertEqual(result, ["branch.lead@jarz.test", "owner@jarz.test"])
+
+	def test_with_a_list_in_branch_reviewers_are_pushed_too(self):
+		def fake_get_all(doctype, **kwargs):
+			self.assertEqual(doctype, "POS Profile User")
+			self.assertEqual(kwargs["filters"]["parent"], "Dokki")
+			wanted = set(kwargs["filters"]["user"][1])
+			return [u for u in ("bilal@jarz.test",) if u in wanted]  # only Bilal works at Dokki
+
+		with (
+			patch.object(bwc, "listed_count_approvers", return_value={"kareem@jarz.test"}),
+			patch.object(bwc, "count_reviewers", return_value={"bilal@jarz.test", "far@jarz.test"}),
+			patch.object(notifications.frappe, "get_all", side_effect=fake_get_all, create=True),
+		):
+			result = notifications._branch_count_approver_recipients("Dokki", "staff@jarz.test")
+		self.assertEqual(result, ["bilal@jarz.test", "kareem@jarz.test"])
+
+	def test_a_reviewer_of_another_branch_is_not_pushed(self):
+		with (
+			patch.object(bwc, "listed_count_approvers", return_value={"kareem@jarz.test"}),
+			patch.object(bwc, "count_reviewers", return_value={"far@jarz.test"}),
+			patch.object(notifications.frappe, "get_all", return_value=[], create=True),
+		):
+			result = notifications._branch_count_approver_recipients("Dokki", "staff@jarz.test")
+		self.assertEqual(result, ["kareem@jarz.test"])
+
+	def test_the_counter_is_never_pushed_even_as_a_reviewer(self):
+		with (
+			patch.object(bwc, "listed_count_approvers", return_value={"kareem@jarz.test"}),
+			patch.object(bwc, "count_reviewers", return_value={"bilal@jarz.test"}),
+			patch.object(notifications.frappe, "get_all", return_value=["bilal@jarz.test"], create=True),
+		):
+			result = notifications._branch_count_approver_recipients("Dokki", "bilal@jarz.test")
+		self.assertEqual(result, ["kareem@jarz.test"])
 
 	def test_with_a_list_every_listed_approver_is_pushed_for_any_branch(self):
 		roles = MagicMock()

@@ -227,7 +227,8 @@ def _branch_counts_queue() -> dict[str, Any] | None:
 	# Approvers only, and only the branches they can act on: the same predicate
 	# and scope approve_weekly_count enforces, so the badge never leads to a
 	# Review screen whose Approve button answers 403.
-	if not branch_weekly_count.is_count_approver():
+	# Reviewers too: they may reject a pending count (never approve it).
+	if not (branch_weekly_count.is_count_approver() or branch_weekly_count.is_count_reviewer()):
 		return None
 	return {"count": branch_weekly_count.count_pending_in_scope()}
 
