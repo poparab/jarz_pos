@@ -553,15 +553,16 @@ CARROT_CAKE = _recipe(
 	"Mixer with whisk, two 40x60 trays, probe thermometer, grater",
 	(
 		"Approved 2026-11-23. Batter 7674 g fills two 40x60 trays (about 3.8 kg each, 2.5-3 cm deep).\n"
-		"Brown sugar can be 1116 g white sugar + 84 g black molasses.\n"
+		"No brown sugar since 2026-12-19: the 1200 g became 1080 g white sugar + 120 g black molasses "
+		"(1680 g white sugar in all).\n"
 		"Carrots: peeled, finely grated, not squeezed; their juice goes in. Weigh after peeling (buy about 2.1 kg for 1.8 kg).\n"
 		"Toasted walnuts are not in the cake: they go on in the jar, 160 °C for 8-10 minutes.\n"
 		"Store: fridge up to 3 days, or freeze."
 	),
 	[
 		_ing("Eggs", 24, "piece"),
-		_ing("Brown sugar", 1200, note="or 1116 g white sugar + 84 g black molasses"),
-		_ing("White sugar", 600),
+		_ing("White sugar", 1680),
+		_ing("Molasses", 120, note="black molasses"),
 		_ing("Oil", 1200),
 		_ing("Vanilla", 30),
 		_ing("Flour", 1500),
@@ -589,9 +590,9 @@ CARROT_CAKE = _recipe(
 		),
 		_step(
 			"Whisk the eggs and sugars",
-			"Whisk {{item:Eggs|count}} eggs with {{item:Brown sugar|grams}} brown sugar and {{item:White sugar|grams}} white sugar "
+			"Whisk {{item:Eggs|count}} eggs with {{item:White sugar|grams}} white sugar and {{item:Molasses|grams}} black molasses "
 			"for 2 minutes on speed 3.\n"
-			"اخفق {{item:Eggs|count}} بيضة مع {{item:Brown sugar|grams}} سكر بني و {{item:White sugar|grams}} سكر أبيض "
+			"اخفق {{item:Eggs|count}} بيضة مع {{item:White sugar|grams}} سكر أبيض و {{item:Molasses|grams}} عسل أسود "
 			"لمدة دقيقتين على سرعة 3.",
 			2,
 		),
@@ -634,8 +635,12 @@ CARROT_CAKE = _recipe(
 			5,
 		),
 	],
-	approved_on="2026-11-23",
-	change_summary="First approved version: the new carrot cake replacing the old 27-egg recipe.",
+	version=2,
+	approved_on="2026-12-19",
+	change_summary=(
+		"Brown sugar replaced: its 1200 g is now 1080 g white sugar + 120 g black molasses, "
+		"matching BOM-Carrot Cake-002."
+	),
 )
 
 CARROT_JAR = _recipe(
