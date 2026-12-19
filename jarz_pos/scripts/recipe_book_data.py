@@ -552,136 +552,9 @@ COOKIE_V2 = _recipe(
 	),
 )
 
-# ---------------------------------------------------------------- Carrot cake (approved)
-CARROT_CAKE = _recipe(
-	"Carrot Cake", "Approved", STD, 7641, "g", 90,
-	"Mixer with whisk, two 40x60 trays, probe thermometer, grater",
-	(
-		"Approved 2026-11-23. Batter 7641 g fills two 40x60 trays (about 3.8 kg each, about 1.7 cm of raw batter, "
-		"2.5-3 cm once baked).\n"
-		"Baking loses about 12% of the weight: one batch gives about 6.7 kg of cake, about 134 Medium jars at 50 g. "
-		"Weigh the baked trays and record the real weight when you finish the batch.\n"
-		"No brown sugar since 2026-12-19: the 1200 g became 1080 g white sugar + 120 g black molasses "
-		"(1680 g white sugar in all).\n"
-		"Since 2026-12-19: baking soda 6 g (was 24 g, which could taste soapy) and vanilla 15 g (was 30 g).\n"
-		"Carrots: peeled, finely grated, not squeezed; their juice goes in. Weigh after peeling (buy about 2.1 kg for 1.8 kg).\n"
-		"Store: fridge up to 3 days, or freeze."
-	),
-	[
-		_ing("Eggs", 24, "piece"),
-		_ing("White sugar", 1680),
-		_ing("Molasses", 120, note="black molasses"),
-		_ing("Oil", 1200),
-		_ing("Vanilla", 15),
-		_ing("Flour", 1500),
-		_ing("Baking powder", 36),
-		_ing("Baking soda", 6),
-		_ing("Salt", 18),
-		_ing("Cinnamon", 48),
-		_ing("Ginger", 12),
-		_ing("Nutmeg", 6),
-		_ing("Carrots", 1800, note="peeled, finely grated, not squeezed"),
-	],
-	[
-		_step(
-			"Oven and trays",
-			"Heat the oven to 165-170 °C. Prepare two 40x60 trays: about 3.8 kg of batter each, 2.5-3 cm deep.\n"
-			"شغّل الفرن على 165-170 درجة. جهّز صينيتين 40×60: حوالي 3.8 كيلو عجين في كل واحدة، بسمك 2.5-3 سم.",
-			10,
-		),
-		_step(
-			"Peel, weigh and grate the carrots",
-			"Weigh the carrots after peeling: {{item:Carrots|grams}} (buy about 17% more than that). Grate finely. Do not squeeze them.\n"
-			"زن الجزر بعد التقشير: {{item:Carrots|grams}} (اشتري أكتر بحوالي 17%). اسحبه ناعم. ما تعصرهوش.",
-			20,
-			"Per Batch",
-		),
-		_step(
-			"Whisk the eggs and sugars",
-			"Whisk {{item:Eggs|count}} eggs with {{item:White sugar|grams}} white sugar and {{item:Molasses|grams}} black molasses "
-			"for 2 minutes on speed 3.\n"
-			"اخفق {{item:Eggs|count}} بيضة مع {{item:White sugar|grams}} سكر أبيض و {{item:Molasses|grams}} عسل أسود "
-			"لمدة دقيقتين على سرعة 3.",
-			2,
-		),
-		_step(
-			"Add the oil and vanilla",
-			"On speed 1, pour in {{item:Oil|grams}} oil and {{item:Vanilla|grams}} vanilla.\n"
-			"على سرعة 1 ضيف {{item:Oil|grams}} زيت و {{item:Vanilla|grams}} فانيليا.",
-			2,
-			"Per Batch",
-		),
-		_step(
-			"Add the dry mix in 3 parts",
-			"Mix {{item:Flour|grams}} flour, {{item:Baking powder|grams}} baking powder, {{item:Baking soda|grams}} baking soda, "
-			"{{item:Salt|grams}} salt, {{item:Cinnamon|grams}} cinnamon, {{item:Ginger|grams}} ginger and "
-			"{{item:Nutmeg|grams}} nutmeg. Add in 3 parts on speed 1.\n"
-			"اخلط {{item:Flour|grams}} دقيق و {{item:Baking powder|grams}} بيكنج باودر و {{item:Baking soda|grams}} بيكنج صودا "
-			"و {{item:Salt|grams}} ملح و {{item:Cinnamon|grams}} قرفة و {{item:Ginger|grams}} زنجبيل و "
-			"{{item:Nutmeg|grams}} جوزة الطيب. ضيفهم على 3 مرات على سرعة 1.",
-			5,
-			"Per Batch",
-		),
-		_step(
-			"Fold in the carrots by hand",
-			"Fold in the grated carrots with their juice by hand.\n"
-			"اطوي الجزر المبشور بعصيره بإيدك.",
-			5,
-			"Per Batch",
-		),
-		_step(
-			"Bake",
-			"Bake 30-40 minutes. Pull when the centre reaches 95 °C.\n"
-			"اخبز من 30 لـ 40 دقيقة. اطلعه لما قلب الكيكة يوصل 95 درجة.",
-			35,
-			cap=("Centre temperature (°C)", 92, 98),
-		),
-		_step(
-			"Cover while warm and store",
-			"Cover while warm. Fridge up to 3 days, or freeze.\n"
-			"غطيه وهو دافي. في التلاجة لحد 3 أيام أو في الفريزر.",
-			5,
-		),
-	],
-	version=3,
-	approved_on="2026-12-19",
-	change_summary=(
-		"Baking soda 24 g -> 6 g and vanilla 30 g -> 15 g (batter 7641 g); baking loss of 12% now counted, "
-		"so a batch is about 6.7 kg of cake. Matches BOM-Carrot Cake-003."
-	),
-)
-
-CARROT_JAR = _recipe(
-	"Carrot cake jar (Medium)", "Approved", STD, 1, "jar", 5,
-	"Spoon",
-	(
-		"Approved 2026-11-23; no crumbs, walnuts or cinnamon dust since 2026-12-12. Total 129 g per jar.\n"
-		"Large jar: 75 g carrot cake + 124 g Cheesecake Mix = 199 g."
-	),
-	[
-		_ing("Carrot cake", 50),
-		_ing("Cheesecake Mix", 79),
-	],
-	[
-		_step(
-			"Carrot cake layer",
-			"Press {{item:Carrot cake|grams}} carrot cake into the bottom of the jar.\n"
-			"اكبس {{item:Carrot cake|grams}} كيك جزر في قاع البرطمان.",
-			1,
-			"Per Batch",
-		),
-		_step(
-			"Cheesecake Mix layer",
-			"Add {{item:Cheesecake Mix|grams}} Cheesecake Mix.\n"
-			"ضيف {{item:Cheesecake Mix|grams}} تشيز كيك ميكس.",
-			1,
-			"Per Batch",
-		),
-	],
-	version=2,
-	approved_on="2026-12-19",
-	change_summary="No crumbs, walnuts or cinnamon dust (owner, 2026-12-12): 50 g cake + 79 g Cheesecake Mix = 129 g.",
-)
+# Carrot Cake and its jars were here until 2026-12-19. They now have Items and BOMs, so their
+# recipes are BOM SOPs in seed_recipe_sops.py (CARROT_CAKE, CARROT_JAR_SOPS); the old file versions
+# stay on the site as Retired history of those items.
 
 
 BOOK_RECIPES: list[dict] = [
@@ -692,6 +565,4 @@ BOOK_RECIPES: list[dict] = [
 	APPLE_CRUMBS,
 	APPLE_JAR,
 	COOKIE_V2,
-	CARROT_CAKE,
-	CARROT_JAR,
 ]

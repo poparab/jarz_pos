@@ -1192,6 +1192,198 @@ def build_mango_sop(item_code: str) -> dict[str, Any]:
 
 MANGO_SOPS: list[dict[str, Any]] = [build_mango_sop(item_code) for item_code in MANGO_SIZES]
 
+# Carrot Cake, approved 2026-11-23 and given an Item + BOM on 2026-12-12. Versions 1-3 were
+# Recipe Book file recipes (recipe_book_data.py) with their own ingredient list; from v4 every
+# amount is a token on the BOM line, so the recipe page and the Production Board always quote
+# BOM-Carrot Cake-004 or whatever replaces it. Carrots are bought and booked whole (2.1 kg per
+# batch); 1.8 kg is left after peeling, hence the x0.857143 on the peeled weight.
+CARROT_CAKE = {
+	"item_code": "Carrot Cake",
+	"recipe_title": "Carrot Cake",
+	"version": 4,
+	"approved_on": "2026-12-19",
+	"yield_percent": 88,
+	"prep_time_mins": 90,
+	"equipment": "Mixer with whisk, two 40x60 trays, probe thermometer, grater",
+	"change_summary": (
+		"Recipe now read from the BOM (BOM-Carrot Cake-004): white sugar + black molasses instead of "
+		"brown sugar, baking soda 6 g (was 24 g), vanilla 30 g, 12% baking loss."
+	),
+	"notes": (
+		"Final recipe approved 2026-11-23; brown sugar replaced by white sugar + black molasses (90/10) "
+		"and baking soda cut from 24 g to 6 g on 2026-12-19 (24 g could taste soapy).\n"
+		"One batch = 7.656 kg of batter in two 40x60 trays (about 3.8 kg each, about 1.7 cm raw, "
+		"2.5-3 cm baked). Baking loses about 12%: about 6.7 kg of cake, about 134 Medium jars at 50 g.\n"
+		"Store: fridge up to 3 days, or freeze.\n" + BASES_V2_NOTE
+	),
+	"steps": [
+		{
+			"title": "Oven and trays",
+			"instruction": (
+				"Heat the oven to 165-170 °C. Line two 40x60 trays with baking paper: about 3.8 kg of "
+				"batter each.\n"
+				"شغّل الفرن على 165-170 درجة. افرش صينيتين 40×60 بورق زبدة: حوالي 3.8 كيلو عجين في كل واحدة."
+			),
+			"duration_mins": 10,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Peel, weigh and grate the carrots",
+			"instruction": (
+				"Peel {{item:carrots|grams}} of whole carrots: about {{item:carrots|grams|x0.857143}} "
+				"after peeling. Grate finely. Do not squeeze them: the juice keeps the cake moist.\n"
+				"قشّر {{item:carrots|grams}} جزر: هيفضل حوالي {{item:carrots|grams|x0.857143}} بعد "
+				"التقشير. اسحبه ناعم. ما تعصرهوش: العصير هو اللي بيخلي الكيكة طرية."
+			),
+			"duration_mins": 20,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Mix the dry ingredients",
+			"instruction": (
+				"Mix {{item:flour|grams}} flour, {{item:baking powder|grams}} baking powder, "
+				"{{item:baking soda|grams}} baking soda, {{item:Salt|grams}} salt, "
+				"{{item:ground cinnamon|grams}} cinnamon, {{item:ground ginger|grams}} ginger and "
+				"{{item:ground nutmeg|grams}} nutmeg.\n"
+				"اخلط {{item:flour|grams}} دقيق و {{item:baking powder|grams}} بيكنج باودر و "
+				"{{item:baking soda|grams}} بيكنج صودا و {{item:Salt|grams}} ملح و "
+				"{{item:ground cinnamon|grams}} قرفة و {{item:ground ginger|grams}} زنجبيل و "
+				"{{item:ground nutmeg|grams}} جوزة الطيب."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Whisk the eggs, sugar and molasses",
+			"instruction": (
+				"Whisk {{item:eggs|count}} eggs with {{item:sugar|grams}} white sugar and "
+				"{{item:molasses|grams}} black molasses for 2 minutes on speed 3.\n"
+				"اخفق {{item:eggs|count}} بيضة مع {{item:sugar|grams}} سكر أبيض و "
+				"{{item:molasses|grams}} عسل أسود لمدة دقيقتين على سرعة 3."
+			),
+			"duration_mins": 2,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Add the oil and vanilla",
+			"instruction": (
+				"On speed 1, pour in {{item:oil|grams}} oil slowly, then {{item:kamina vanilla|grams}} vanilla.\n"
+				"على سرعة 1 ضيف {{item:oil|grams}} زيت بالراحة، وبعدين {{item:kamina vanilla|grams}} فانيليا."
+			),
+			"duration_mins": 2,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Add the dry mix in 3 parts",
+			"instruction": (
+				"Add the dry mix in 3 parts on speed 1. Stop as soon as no flour shows.\n"
+				"ضيف الخليط الجاف على 3 مرات على سرعة 1. وقّف أول ما الدقيق يختفي."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Fold in the carrots by hand",
+			"instruction": (
+				"Fold in the grated carrots with all their juice, by hand.\n"
+				"اطوي الجزر المبشور بعصيره كله بإيدك."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Bake",
+			"instruction": (
+				"Spread level in the trays. Bake 30-40 minutes and pull when the centre reaches 95 °C. "
+				"Go by the temperature, not the clock.\n"
+				"افرد العجين في الصواني. اخبز من 30 لـ 40 دقيقة واطلعه لما قلب الكيكة يوصل 95 درجة. "
+				"امشي بالحرارة مش بالساعة."
+			),
+			"duration_mins": 35,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+			"capture_type": "Temperature",
+			"capture_label": "Centre temperature (°C)",
+			"capture_min": 92,
+			"capture_max": 98,
+		},
+		{
+			"title": "Cover while warm and store",
+			"instruction": (
+				"Cover while warm. Fridge up to 3 days, or freeze.\n"
+				"غطيه وهو دافي. في التلاجة لحد 3 أيام أو في الفريزر."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+	],
+}
+
+# Carrot cake jars: carrot cake pressed lightly + Cheesecake Mix, nothing on top (no crumbs,
+# walnuts or cinnamon dust since 2026-12-12). Medium v1-v2 were the Recipe Book file card
+# "Carrot cake jar (Medium)"; every figure now comes from the jar BOM.
+CARROT_JAR_STEPS: list[dict[str, Any]] = [
+	{
+		"title": "Carrot cake layer",
+		"instruction": (
+			"Press {{item:Carrot Cake|grams|each}} of carrot cake lightly into the bottom of each jar.\n"
+			"اكبس {{item:Carrot Cake|grams|each}} كيك جزر بخفة في قاع كل برطمان."
+		),
+		"duration_mins": 1,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	},
+	{
+		"title": "Cheesecake Mix layer",
+		"instruction": (
+			"Add {{item:Cheesecake Mix|grams|each}} of Cheesecake Mix.\n"
+			"ضيف {{item:Cheesecake Mix|grams|each}} تشيز كيك ميكس."
+		),
+		"duration_mins": 1,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	},
+	{
+		"title": "Lid and label",
+		"instruction": ("Close each jar and stick on its label.\n" "اقفل كل برطمان و الزق الليبل بتاعه."),
+		"duration_mins": 1,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	},
+]
+
+
+def build_carrot_jar_sop(item_code: str, version: int) -> dict[str, Any]:
+	return {
+		"item_code": item_code,
+		"version": version,
+		"approved_on": "2026-12-19",
+		"yield_percent": 100,
+		"prep_time_mins": 5,
+		"equipment": "Spoon, scale, jars",
+		"change_summary": "Recipe now read from the jar BOM; no crumbs, walnuts or cinnamon dust.",
+		"notes": (
+			"Approved 2026-11-23; no crumbs, walnuts or cinnamon dust since 2026-12-12. Medium = 50 g "
+			"carrot cake + 79 g Cheesecake Mix (129 g); Large = 75 g + 124 g (199 g, not trialled). Every "
+			"figure in the steps comes from the jar BOM."
+		),
+		"steps": [dict(step) for step in CARROT_JAR_STEPS],
+	}
+
+
+CARROT_JAR_SOPS: list[dict[str, Any]] = [
+	build_carrot_jar_sop("Carrot cake Medium", 3),
+	build_carrot_jar_sop("Carrot cake Large", 1),
+]
+
 RECIPES: list[dict[str, Any]] = [
 	CHEESECAKE_MIX,
 	FUDGE_CAKE,
@@ -1204,6 +1396,8 @@ RECIPES: list[dict[str, Any]] = [
 	TIRAMISU_BOWL_SOP,
 	*MOLTEN_SOPS,
 	*MANGO_SOPS,
+	CARROT_CAKE,
+	*CARROT_JAR_SOPS,
 ]
 
 
