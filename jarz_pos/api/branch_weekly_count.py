@@ -372,8 +372,17 @@ def _counting_live_by(week_start: date) -> bool:
 	``missed_last_week`` paints the home banner red. Without this guard every
 	branch would show red in the launch week, for a count nobody could have
 	done because the feature did not exist yet.
+
+	Since the switch to two periods a week (2026-12-19) it also needs a count
+	keyed to a *Wednesday* period on or before *week_start*: before the first
+	Wednesday period has run, the last counts were made under the old weekly
+	rule and cannot be judged against half-weeks nobody was asked to count.
 	"""
-	return bool(frappe.db.exists(DOCTYPE, {"week_start": ["<=", week_start.isoformat()]}))
+	rows = frappe.db.sql(
+		f"SELECT 1 FROM `tab{DOCTYPE}` WHERE week_start <= %s AND WEEKDAY(week_start) = %s LIMIT 1",
+		(week_start.isoformat(), _WEDNESDAY),
+	)
+	return bool(rows)
 
 
 def _state_of(count: dict[str, Any] | None) -> str:

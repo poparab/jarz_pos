@@ -382,6 +382,21 @@ class TestStatus(_Base):
 		self.assertEqual(result["pending_approval_count"], 2)
 
 
+class TestCountingLive(_Base):
+	"""missed_last_week waits for the first Wednesday period after the switch."""
+
+	def test_needs_a_wednesday_keyed_count_on_or_before_the_period(self):
+		sql = self.patch(bwc.frappe.db, "sql", return_value=[(1,)])
+		self.assertTrue(bwc._counting_live_by(date(2026, 12, 23)))
+		query, params = sql.call_args.args
+		self.assertIn("WEEKDAY(week_start) = %s", query)
+		self.assertEqual(params, ("2026-12-23", 2))
+
+	def test_old_saturday_weeks_alone_are_not_live(self):
+		self.patch(bwc.frappe.db, "sql", return_value=[])
+		self.assertFalse(bwc._counting_live_by(date(2026, 12, 16)))
+
+
 class TestSheet(_Base):
 	def _item(self, code, name, group):
 		return {
