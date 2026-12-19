@@ -554,14 +554,17 @@ COOKIE_V2 = _recipe(
 
 # ---------------------------------------------------------------- Carrot cake (approved)
 CARROT_CAKE = _recipe(
-	"Carrot Cake", "Approved", STD, 7674, "g", 90,
+	"Carrot Cake", "Approved", STD, 7641, "g", 90,
 	"Mixer with whisk, two 40x60 trays, probe thermometer, grater",
 	(
-		"Approved 2026-11-23. Batter 7674 g fills two 40x60 trays (about 3.8 kg each, 2.5-3 cm deep).\n"
+		"Approved 2026-11-23. Batter 7641 g fills two 40x60 trays (about 3.8 kg each, about 1.7 cm of raw batter, "
+		"2.5-3 cm once baked).\n"
+		"Baking loses about 12% of the weight: one batch gives about 6.7 kg of cake, about 134 Medium jars at 50 g. "
+		"Weigh the baked trays and record the real weight when you finish the batch.\n"
 		"No brown sugar since 2026-12-19: the 1200 g became 1080 g white sugar + 120 g black molasses "
 		"(1680 g white sugar in all).\n"
+		"Since 2026-12-19: baking soda 6 g (was 24 g, which could taste soapy) and vanilla 15 g (was 30 g).\n"
 		"Carrots: peeled, finely grated, not squeezed; their juice goes in. Weigh after peeling (buy about 2.1 kg for 1.8 kg).\n"
-		"Toasted walnuts are not in the cake: they go on in the jar, 160 °C for 8-10 minutes.\n"
 		"Store: fridge up to 3 days, or freeze."
 	),
 	[
@@ -569,10 +572,10 @@ CARROT_CAKE = _recipe(
 		_ing("White sugar", 1680),
 		_ing("Molasses", 120, note="black molasses"),
 		_ing("Oil", 1200),
-		_ing("Vanilla", 30),
+		_ing("Vanilla", 15),
 		_ing("Flour", 1500),
 		_ing("Baking powder", 36),
-		_ing("Baking soda", 24),
+		_ing("Baking soda", 6),
 		_ing("Salt", 18),
 		_ing("Cinnamon", 48),
 		_ing("Ginger", 12),
@@ -640,11 +643,11 @@ CARROT_CAKE = _recipe(
 			5,
 		),
 	],
-	version=2,
+	version=3,
 	approved_on="2026-12-19",
 	change_summary=(
-		"Brown sugar replaced: its 1200 g is now 1080 g white sugar + 120 g black molasses, "
-		"matching BOM-Carrot Cake-002."
+		"Baking soda 24 g -> 6 g and vanilla 30 g -> 15 g (batter 7641 g); baking loss of 12% now counted, "
+		"so a batch is about 6.7 kg of cake. Matches BOM-Carrot Cake-003."
 	),
 )
 
@@ -652,15 +655,12 @@ CARROT_JAR = _recipe(
 	"Carrot cake jar (Medium)", "Approved", STD, 1, "jar", 5,
 	"Spoon",
 	(
-		"Approved 2026-11-23. Total 149 g per jar. The Large jar (75 / 124 / 18 / 12 g = 229 g) is untrialled.\n"
-		"Walnuts are toasted first: 160 °C for 8-10 minutes."
+		"Approved 2026-11-23; no crumbs, walnuts or cinnamon dust since 2026-12-12. Total 129 g per jar.\n"
+		"Large jar: 75 g carrot cake + 124 g Cheesecake Mix = 199 g."
 	),
 	[
 		_ing("Carrot cake", 50),
 		_ing("Cheesecake Mix", 79),
-		_ing("Biscuit crumbs", 12),
-		_ing("Walnuts", 8, note="toasted, 160 °C for 8-10 minutes"),
-		_ing("Cinnamon", 0.5, note="light dust"),
 	],
 	[
 		_step(
@@ -677,18 +677,10 @@ CARROT_JAR = _recipe(
 			1,
 			"Per Batch",
 		),
-		_step(
-			"Crumbs, walnuts and cinnamon",
-			"Add {{item:Biscuit crumbs|grams}} crumbs, then {{item:Walnuts|grams}} toasted walnuts, and a light dust of "
-			"cinnamon ({{item:Cinnamon|grams}}).\n"
-			"ضيف {{item:Biscuit crumbs|grams}} فتات بسكويت وبعدين {{item:Walnuts|grams}} عين جمل محمص، وبعدين رشة قرفة "
-			"خفيفة ({{item:Cinnamon|grams}}).",
-			1,
-			"Per Batch",
-		),
 	],
-	approved_on="2026-11-23",
-	change_summary="First approved version.",
+	version=2,
+	approved_on="2026-12-19",
+	change_summary="No crumbs, walnuts or cinnamon dust (owner, 2026-12-12): 50 g cake + 79 g Cheesecake Mix = 129 g.",
 )
 
 
