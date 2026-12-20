@@ -216,7 +216,7 @@ class SchemaTest(unittest.TestCase):
 
 class AliasTest(unittest.TestCase):
 	def test_normalise(self):
-		self.assertEqual(a.normalize_alias("  لَبن   ٢ كرتونة  "), "لبن 2 كرتونة")
+		self.assertEqual(a.normalize_alias("  لَبن   ٢ كرتونة  "), "لبن 2 كرتونه")
 		self.assertEqual(a.normalize_alias("Heavy  CREAM"), "heavy cream")
 		self.assertEqual(a.normalize_alias(None), "")
 		self.assertEqual(len(a.normalize_alias("x" * 400)), 140)
@@ -557,6 +557,8 @@ class ConfirmTest(unittest.TestCase):
 		targets = {}
 
 		def target(module, func):
+			if (module, func) not in fn_by_name and (module, func) == ("purchase", "_item_tax_templates_bulk"):
+				return lambda codes, include_default=True: {}  # no item carries its own VAT template
 			targets[(module, func)] = fn_by_name[(module, func)]
 			return fn_by_name[(module, func)]
 
@@ -593,7 +595,10 @@ class ConfirmTest(unittest.TestCase):
 		kw = fn.call_args.kwargs
 		self.assertEqual(kw["idempotency_key"], doc.name)
 		self.assertEqual(kw["supplier"], "SUP-1")
-		self.assertEqual(kw["items"], [{"item_code": "MILK", "qty": 10.0, "uom": "Carton", "rate": 30.0}])
+		# VAT not mentioned and the item has no template of its own: no tax
+		self.assertEqual(
+			kw["items"], [{"item_code": "MILK", "qty": 10.0, "uom": "Carton", "rate": 30.0, "item_tax_template": ""}]
+		)
 		self.assertEqual((kw["is_paid"], kw["payment_option"], kw["bill_no"]), (1, "cash", "123"))
 		self.assertEqual(doc.status, "Confirmed")
 		self.assertEqual((doc.result_doctype, doc.result_name), ("Purchase Invoice", "PINV-1"))
@@ -4989,7 +4994,10 @@ class V5ConfirmUnitsTest(unittest.TestCase):
 			mock.patch.object(a.units, "global_factor", return_value=("Gram", 0.001)),
 		):
 			self.run_confirm(doc, draft, {("purchase", "create_purchase_invoice"): fn})
-		self.assertEqual(fn.call_args.kwargs["items"], [{"item_code": "FLOUR", "qty": 0.5, "uom": "Kg", "rate": 20.0}])
+		self.assertEqual(
+			fn.call_args.kwargs["items"],
+			[{"item_code": "FLOUR", "qty": 0.5, "uom": "Kg", "rate": 20.0, "item_tax_template": ""}],
+		)
 
 	def test_count_checks_the_warehouse_against_the_count_screen_list(self):
 		doc = FakeDoc("inventory_count")
@@ -5896,3 +5904,626 @@ class ProductionDayDuplicateTest(unittest.TestCase):
 		)
 		_got, kw = self.get_all(None)
 		self.assertEqual(len(kw["or_filters"]), 2)
+
+
+# ── purchase fixes 1-5 (20 Dec 2026 review of the production requests) ────────────────────────────
+
+CORN_INFO = {"item_name": "Cornstarch", "stock_uom": "Kg", "uoms": [], "uom_options": []}
+MILKANA_INFO = {
+	"item_name": "milkana cheese",
+	"stock_uom": "Kg",
+	"uoms": ["Box"],
+	"uom_options": [{"uom": "Box", "factor": 4.8}],
+	"rate": 1610.0,
+	"rate_uom": "Box",
+	"rate_factor": 4.8,
+}
+
+
+def vat_line(code="MILK", amount=100, vat="", **extra):
+	return {
+		"source_text": "x",
+		"item_code": code,
+		"qty": 1,
+		"uom": "Litre",
+		"rate": amount,
+		"amount": amount,
+		"confidence": "high",
+		"vat": vat,
+		**extra,
+	}
+
+
+class PurchaseVatPerLineTest(unittest.TestCase):
+	def raw(self, lines, **over):
+		return purchase_raw(lines=lines, **over)
+
+	def test_the_schema_line_carries_vat_and_the_pack_content(self):
+		props = a._ITEM["properties"]["lines"]["items"]["properties"]
+		self.assertEqual(props["vat"]["enum"], ["", "none", "yes"])
+		self.assertEqual(props["per_unit_qty"], {"type": "number"})
+		self.assertEqual(props["per_unit_uom"], {"type": "string"})
+		self.assertEqual(set(props), set(a._ITEM["properties"]["lines"]["items"]["required"]))
+
+	def test_an_old_app_without_line_vat_gets_it_back_from_the_server_draft(self):
+		stored = {
+			"vat": "yes",
+			"discount_on_document": None,
+			"lines": [{"item_code": "dr baker cream", "vat": "none"}, {"item_code": "jelly", "vat": "yes"}],
+		}
+		doc = SimpleNamespace(draft_json=json.dumps(stored))
+		data = {"vat": "yes", "discount_on_document": None, "lines": [{"item_code": "dr baker cream"}, {"item_code": "jelly"}]}
+		a._fill_bill_terms(data, doc)
+		self.assertEqual([ln.get("vat") for ln in data["lines"]], ["none", "yes"])
+
+	def test_line_vat_is_not_restored_when_the_card_swapped_items_or_sent_it(self):
+		stored = {"lines": [{"item_code": "x", "vat": "none"}]}
+		doc = SimpleNamespace(draft_json=json.dumps(stored))
+		swapped = {"vat": "", "discount_on_document": None, "lines": [{"item_code": "y"}]}
+		a._fill_bill_terms(swapped, doc)
+		self.assertNotIn("vat", swapped["lines"][0])
+		sent = {"vat": "", "discount_on_document": None, "lines": [{"item_code": "x", "vat": ""}]}
+		a._fill_bill_terms(sent, doc)
+		self.assertEqual(sent["lines"][0]["vat"], "")
+
+	def test_unflatten_keeps_the_new_line_keys(self):
+		flat = {
+			"kind": "purchase_invoice",
+			"note": "",
+			"answer": "",
+			"say": "",
+			"header": {"vat": "yes", "supplier": "SUP-1"},
+			"lines": [
+				{"source_text": "x", "item_code": "MILK", "qty": 1, "uom": "Litre", "vat": "none", "per_unit_qty": 25, "per_unit_uom": "Kg"}
+			],
+		}
+		ln = a.unflatten(flat)["purchase_invoice"]["lines"][0]
+		self.assertEqual((ln["vat"], ln["per_unit_qty"], ln["per_unit_uom"]), ("none", 25, "Kg"))
+
+	def test_dr_baker_total_counts_vat_on_the_taxed_lines_only(self):
+		# AST-25: three lines at 14%, the cream at 0% -> 12190.05
+		lines = [
+			vat_line(amount=2000.02, vat="yes"),
+			vat_line(amount=8175.0, vat="none"),
+			vat_line(amount=372.81, vat="yes"),
+			vat_line(amount=1149.15),
+		]
+		out = a.postprocess(self.raw(lines, vat="yes", total_on_document=12190.05, is_paid=False), ctx())
+		self.assertFalse([w for w in out["warnings"] if "bill total" in w], out["warnings"])
+		self.assertEqual([ln["vat"] for ln in out["draft"]["lines"]], ["yes", "none", "yes", ""])
+
+	def test_a_wrong_total_still_warns_and_names_the_vat(self):
+		out = a.postprocess(self.raw([vat_line(amount=1000)], vat="yes", total_on_document=1000), ctx())
+		self.assertTrue(any("plus VAT 140" in w and "1140" in w for w in out["warnings"]), out["warnings"])
+
+	def test_am_foods_bill_with_vat_no_longer_warns(self):
+		lines = [vat_line(amount=4700), vat_line(amount=2350), vat_line(amount=3100), vat_line(amount=2950)]
+		out = a.postprocess(self.raw(lines, vat="yes", total_on_document=14934), ctx())
+		self.assertFalse([w for w in out["warnings"] if "bill total" in w], out["warnings"])
+
+	def test_untaxed_bill_keeps_the_plain_message(self):
+		out = a.postprocess(self.raw([vat_line(amount=1000)], vat="none", total_on_document=1500), ctx())
+		self.assertTrue(any(w == "Lines add up to 1000 but the bill total is 1500" for w in out["warnings"]))
+
+
+class PurchaseConfirmFixesTest(unittest.TestCase):
+	INFO = {"stock_uom": "Litre", "whole": False, "options": [{"uom": "Litre", "factor": 1.0}, {"uom": "Carton", "factor": 12.0}]}
+
+	def confirm(self, draft, last=None, dup=None, create=None, own_vat=()):
+		fn = create or mock.Mock(return_value={"success": True, "purchase_invoice": "PINV-9"})
+
+		def target(module, func):
+			if func == "_item_tax_templates_bulk":
+				return lambda codes, include_default=True: {c: "T" for c in own_vat}
+			return fn
+
+		with (
+			mock.patch.object(a, "_target", side_effect=target),
+			mock.patch.object(a, "_last_rates", return_value=last or {}),
+			mock.patch.object(a, "_duplicate_bill", return_value=dup) as dup_check,
+			mock.patch.object(a.units, "item_units", return_value=self.INFO),
+		):
+			res = a._confirm_purchase("AST-1", draft)
+		return fn, res, dup_check
+
+	def line(self, code="MILK", rate=30, **extra):
+		return {"item_code": code, "qty": 2, "uom": "Carton", "rate": rate, **extra}
+
+	def test_mixed_vat_rows_dr_baker(self):
+		draft = {
+			"supplier": "SUP-1",
+			"vat": "yes",
+			"lines": [
+				self.line("A", vat=""),
+				self.line("B", vat="none"),
+				self.line("C", vat="yes"),
+				self.line("D"),
+			],
+		}
+		fn, _res, _d = self.confirm(draft)
+		rows = fn.call_args.kwargs["items"]
+		self.assertEqual([r.get("item_tax_template", "<unset>") for r in rows], ["<unset>", "", "<unset>", "<unset>"])
+
+	def test_a_taxed_line_on_an_untaxed_bill_keeps_the_default_tax(self):
+		draft = {"supplier": "SUP-1", "vat": "none", "lines": [self.line("A", vat="yes"), self.line("B")]}
+		fn, _res, _d = self.confirm(draft)
+		rows = fn.call_args.kwargs["items"]
+		self.assertNotIn("item_tax_template", rows[0])
+		self.assertEqual(rows[1]["item_tax_template"], "")
+
+	def test_far_price_is_refused_until_ticked(self):
+		last = {"MILK": {"rate": 30.0, "uom": "Carton", "factor": 12.0}}  # 2.5 per Litre
+		draft = {"supplier": "SUP-1", "lines": [self.line(rate=3000)]}  # 250 per Litre = 100x
+		with a.lang_mod.use("en"), self.assertRaises(a.DraftInvalid) as cm:
+			self.confirm(draft, last=last)
+		self.assertIn("Line 1", str(cm.exception))
+		self.assertIn("100.0x above the last price 2.5", str(cm.exception))
+		draft["lines"][0]["price_checked"] = True
+		fn, _res, _d = self.confirm(draft, last=last)
+		self.assertEqual(fn.call_args.kwargs["items"][0]["rate"], 3000.0)
+
+	def test_far_price_message_follows_the_request_language(self):
+		last = {"MILK": {"rate": 30.0, "uom": "Carton", "factor": 12.0}}
+		draft = {"supplier": "SUP-1", "lines": [self.line(rate=3000)]}
+		with a.lang_mod.use("ar"), self.assertRaises(a.DraftInvalid) as cm:
+			self.confirm(draft, last=last)
+		self.assertIn("السعر صح", str(cm.exception))
+
+	def test_a_price_within_ten_times_is_not_refused(self):
+		last = {"MILK": {"rate": 30.0, "uom": "Carton", "factor": 12.0}}
+		fn, _res, _d = self.confirm({"supplier": "SUP-1", "lines": [self.line(rate=200)]}, last=last)
+		self.assertTrue(fn.called)
+
+	def test_the_card_flag_is_never_trusted(self):
+		last = {"MILK": {"rate": 30.0, "uom": "Carton", "factor": 12.0}}
+		draft = {"supplier": "SUP-1", "lines": [self.line(rate=3000, price_far=False)]}
+		with self.assertRaises(a.DraftInvalid):
+			self.confirm(draft, last=last)
+
+	def test_duplicate_is_refused_until_allowed(self):
+		dup = {"name": "PINV-7", "posting_date": "2026-12-18", "grand_total": 600.0, "bill_no": "9"}
+		draft = {"supplier": "SUP-1", "posting_date": "2026-12-19", "total_on_document": 600, "lines": [self.line()]}
+		with a.lang_mod.use("en"), self.assertRaises(a.DraftInvalid) as cm:
+			self.confirm(draft, dup=dup)
+		self.assertIn("already entered as PINV-7 (2026-12-18, 600)", str(cm.exception))
+		self.assertIn("Not a duplicate", str(cm.exception))
+		draft["allow_duplicate"] = True
+		fn, _res, check = self.confirm(draft, dup=dup)
+		self.assertTrue(fn.called)
+		check.assert_not_called()
+
+	def test_duplicate_check_gets_the_request_and_the_bill_total(self):
+		draft = {"supplier": "SUP-1", "posting_date": "2026-12-19", "total_on_document": 600, "lines": [self.line()]}
+		_fn, _res, check = self.confirm(draft)
+		check.assert_called_once_with("SUP-1", "2026-12-19", 600.0, "AST-1")
+
+	def test_new_supplier_is_created_inside_the_confirm(self):
+		created = []
+
+		class NewSupplier:
+			name = "Hobooba Family"
+
+			def insert(self, **kw):
+				created.append(kw)
+
+		made = {}
+
+		def get_doc(data):
+			made.update(data)
+			return NewSupplier()
+
+		draft = {"supplier": None, "supplier_new": True, "supplier_text": "Hobooba Family", "lines": [self.line()]}
+		with (
+			mock.patch.object(frappe, "get_all", return_value=[{"name": "Other", "supplier_name": "Other"}], create=True),
+			mock.patch.object(frappe, "get_doc", side_effect=get_doc, create=True),
+			mock.patch.object(frappe, "db", SimpleNamespace(get_single_value=lambda *a, **k: None), create=True),
+		):
+			fn, _res, _d = self.confirm(draft)
+		self.assertEqual(fn.call_args.kwargs["supplier"], "Hobooba Family")
+		self.assertEqual(
+			(made["doctype"], made["supplier_name"], made["supplier_group"], made["supplier_type"]),
+			("Supplier", "Hobooba Family", "All Supplier Groups", "Company"),
+		)
+		self.assertEqual(created, [{"ignore_permissions": True}])
+
+	def test_an_existing_supplier_with_the_same_folded_name_is_reused(self):
+		draft = {"supplier": "", "supplier_new": True, "supplier_text": "أحمد للتوريدات", "lines": [self.line()]}
+		rows = [{"name": "SUP-9", "supplier_name": "احمد للتوريدات"}]
+		with (
+			mock.patch.object(frappe, "get_all", return_value=rows, create=True),
+			mock.patch.object(frappe, "get_doc", side_effect=AssertionError("must not create"), create=True),
+		):
+			fn, _res, _d = self.confirm(draft)
+		self.assertEqual(fn.call_args.kwargs["supplier"], "SUP-9")
+
+	def test_no_supplier_and_no_new_name_still_asks_to_choose(self):
+		for draft in ({"lines": [self.line()]}, {"supplier_new": True, "supplier_text": "  ", "lines": [self.line()]}):
+			with self.assertRaises(a.DraftInvalid) as cm:
+				self.confirm(draft)
+			self.assertIn("Choose the supplier", str(cm.exception))
+
+	def test_new_supplier_is_never_taken_from_the_name_when_a_supplier_is_picked(self):
+		draft = {"supplier": "SUP-1", "supplier_new": True, "supplier_text": "Someone", "lines": [self.line()]}
+		with mock.patch.object(frappe, "get_doc", side_effect=AssertionError("must not create"), create=True):
+			fn, _res, _d = self.confirm(draft)
+		self.assertEqual(fn.call_args.kwargs["supplier"], "SUP-1")
+
+
+class PurchaseDuplicateLookupTest(unittest.TestCase):
+	def lookup(self, rows, **kw):
+		seen = {}
+
+		def get_all(doctype, **q):
+			seen.update(q)
+			return rows
+
+		with mock.patch.object(frappe, "get_all", side_effect=get_all, create=True):
+			got = a._duplicate_bill(kw.get("supplier", "SUP-1"), kw.get("date", "2026-12-19"), kw.get("total", 1000.0), kw.get("request"))
+		return got, seen
+
+	def test_filters_are_the_contract(self):
+		_got, q = self.lookup([])
+		f = q["filters"]
+		self.assertEqual((f["supplier"], f["docstatus"], f["is_return"]), ("SUP-1", 1, 0))
+		self.assertEqual(f["posting_date"], ["between", ["2026-12-16", "2026-12-22"]])
+		self.assertEqual(f["grand_total"], ["between", [995.0, 1005.0]])  # 0.5% of 1000 = 5
+
+	def test_tolerance_is_at_least_one_pound(self):
+		_got, q = self.lookup([], total=100.0)
+		self.assertEqual(q["filters"]["grand_total"], ["between", [99.0, 101.0]])
+
+	def test_the_invoice_this_request_made_is_not_a_duplicate(self):
+		rows = [
+			{"name": "PINV-1", "posting_date": "2026-12-19", "grand_total": 1000, "bill_no": "1", "custom_jarz_idempotency_key": "AST-5"},
+			{"name": "PINV-0", "posting_date": "2026-12-18", "grand_total": 1001, "bill_no": "0", "custom_jarz_idempotency_key": None},
+		]
+		got, _q = self.lookup(rows, request="AST-5")
+		self.assertEqual(got["name"], "PINV-0")
+
+	def test_a_failed_lookup_is_no_duplicate(self):
+		with mock.patch.object(frappe, "get_all", side_effect=RuntimeError("db"), create=True):
+			self.assertIsNone(a._duplicate_bill("SUP-1", "2026-12-19", 1000.0))
+
+	def test_interpret_puts_the_match_in_the_draft_and_warns(self):
+		dup = {"name": "PINV-7", "posting_date": "2026-12-18", "grand_total": 300.0, "bill_no": "9"}
+		out = a.postprocess(purchase_raw(), ctx(find_duplicate=lambda *args: dup))
+		self.assertEqual(out["draft"]["possible_duplicate"], dup)
+		self.assertTrue(any("already entered as PINV-7" in w for w in out["warnings"]))
+		self.assertIs(out["draft"]["allow_duplicate"], False)
+
+	def test_no_match_no_key_value(self):
+		out = a.postprocess(purchase_raw(), ctx(find_duplicate=lambda *args: None))
+		self.assertIsNone(out["draft"]["possible_duplicate"])
+
+
+class PurchasePackSizeTest(unittest.TestCase):
+	def purchase(self, line, items=None):
+		raw = purchase_raw(total_on_document=0, lines=[line])
+		return a.postprocess(raw, ctx(purchase_items=items or {"CORN": dict(CORN_INFO), "FLOUR": dict(FLOUR_INFO)}))
+
+	def test_cornstarch_two_cartons_of_2880_grams(self):
+		out = self.purchase(
+			{"source_text": "حبوبة نشا درة 240 جم", "item_code": "CORN", "qty": 2, "uom": "كرتونة", "per_unit_qty": 2880, "per_unit_uom": "جرام", "rate": 193.79, "amount": 387.58, "confidence": "high"}
+		)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["stock_qty"]), (5.76, "Kg", 5.76))
+		self.assertEqual((ln["entered_qty"], ln["entered_uom"]), (2.0, "كرتونة"))
+		self.assertEqual(ln["rate"], round(193.79 * 2 / 5.76, 4))
+		self.assertNotIn("ask_unit", ln)
+		self.assertEqual(ln["confidence"], "high")
+		self.assertTrue(any("1 كرتونة = 2.88 Kg from the bill" in w for w in out["warnings"]))
+		self.assertIsNone(out["ask_back"])
+
+	def test_flour_two_sacks_of_25_kilos(self):
+		out = self.purchase(
+			{"source_text": "دقيق 25 كجم", "item_code": "FLOUR", "qty": 2, "uom": "شوال", "per_unit_qty": 25, "per_unit_uom": "كيلو", "rate": 546.59, "amount": 1093.17, "confidence": "high"}
+		)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["entered_qty"], ln["entered_uom"]), (50.0, "Kg", 2.0, "شوال"))
+
+	def test_without_the_pack_content_the_unit_is_still_asked(self):
+		out = self.purchase({"source_text": "دقيق", "item_code": "FLOUR", "qty": 2, "uom": "شوال", "confidence": "high"})
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["confidence"]), (0.0, "low"))
+		self.assertTrue(ln["ask_unit"])
+
+	def test_a_pack_content_in_an_unknown_unit_is_not_guessed(self):
+		out = self.purchase(
+			{"source_text": "دقيق", "item_code": "FLOUR", "qty": 2, "uom": "شوال", "per_unit_qty": 25, "per_unit_uom": "كيس", "confidence": "high"}
+		)
+		self.assertEqual(out["draft"]["lines"][0]["qty"], 0.0)
+
+	def test_a_unit_the_item_has_ignores_the_pack_content(self):
+		info = {"FLOUR": {"item_name": "Flour", "stock_uom": "Kg", "uoms": ["Bag"], "uom_options": [{"uom": "Bag", "factor": 25.0}]}}
+		out = self.purchase(
+			{"source_text": "دقيق", "item_code": "FLOUR", "qty": 2, "uom": "Bag", "per_unit_qty": 10, "per_unit_uom": "Kg", "confidence": "high"},
+			items=info,
+		)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["qty"], ln["uom"], ln["conversion_factor"]), (2.0, "Bag", 25.0))
+
+	def test_price_far_flags_a_ten_times_gap_and_keeps_the_three_times_warning(self):
+		items = {"BUTTER": dict(BUTTER_INFO)}  # last 110 per Kg
+		raw = lambda rate: {"source_text": "زبدة", "item_code": "BUTTER", "qty": 4, "uom": "Kg", "rate": rate, "amount": rate * 4, "confidence": "high"}  # noqa: E731
+		mid = self.purchase(raw(400), items)["draft"]["lines"][0]  # 3.6x
+		self.assertFalse(mid["price_far"])
+		self.assertEqual(mid["confidence"], "low")
+		far = self.purchase(raw(1500), items)
+		ln = far["draft"]["lines"][0]
+		self.assertTrue(ln["price_far"])
+		self.assertEqual(ln["price_ratio"], round(1500 / 110, 3))
+		self.assertEqual(ln["confidence"], "low")
+		low = self.purchase(raw(5), items)["draft"]["lines"][0]
+		self.assertTrue(low["price_far"])
+		fine = self.purchase(raw(112), items)["draft"]["lines"][0]
+		self.assertFalse(fine["price_far"])
+
+
+class PurchaseAliasLearningTest(unittest.TestCase):
+	def test_arabic_variants_fold_to_one_key(self):
+		self.assertEqual(a.normalize_alias("أحمد"), a.normalize_alias("احمد"))
+		self.assertEqual(a.normalize_alias("إيمان آمنة"), "ايمان امنه")
+		self.assertEqual(a.normalize_alias("جبنة مؤكدة ئ ى"), "جبنه موكده ي ي")
+
+	def test_numbers_drop_for_production_count_and_transfer_keys_only(self):
+		for kind in ("production", "inventory_count", "stock_transfer"):
+			self.assertEqual(a.normalize_alias("53 تشوكليت هازل نت وسط", kind), "تشوكليت هازل نت وسط")
+		self.assertEqual(a.normalize_alias("زيت 5 لتر", "purchase_invoice"), "زيت 5 لتر")
+		self.assertEqual(a.normalize_alias("زيت 5 لتر"), "زيت 5 لتر")
+		self.assertEqual(a.normalize_alias("mango 500g", "production"), "mango 500g")
+
+	def test_milkana_comes_out_as_three_boxes_from_the_alias(self):
+		# AST-24: the model read "1 عبوة × 8.4 كيلو" as 3 Kg; the same wording was confirmed as 3 Box of this item before
+		wording = "ألترا كريم صناعي - 1 عبوة × 8.4 كيلو"
+		alias = {"source_text": a.normalize_alias(wording), "kind": "purchase_invoice", "supplier": "SUP-1", "item_code": "milkana cheese", "uom": "Box"}
+		line = {"source_text": "الترا كريم صناعي - 1 عبوة × 8.4 كيلو", "item_code": "milkana cheese", "qty": 3, "uom": "Kg", "rate": 1610, "amount": 4830, "confidence": "low"}
+		out = a.postprocess(
+			purchase_raw(total_on_document=0, lines=[line]),
+			ctx(purchase_items={"milkana cheese": dict(MILKANA_INFO)}, aliases=[alias]),
+		)
+		ln = out["draft"]["lines"][0]
+		self.assertEqual((ln["item_code"], ln["qty"], ln["uom"], ln["conversion_factor"]), ("milkana cheese", 3.0, "Box", 4.8))
+		self.assertEqual(ln["rate"], 1610.0)
+		self.assertTrue(any("unit Box from a learned name" in w for w in out["warnings"]))
+
+	def test_a_shortened_wording_still_matches_and_names_the_supplier(self):
+		# staging probe 20 Dec: the model wrote only "الترا كريم صناعي" and no supplier it knew (a distributor's name)
+		alias = {"source_text": a.normalize_alias("ألترا كريم صناعي - 1 عبوة × 8.4 كيلو"), "kind": "purchase_invoice", "supplier": "SUP-1", "item_code": "milkana cheese", "uom": "Box"}
+		line = {"source_text": "الترا كريم صناعي", "item_code": "", "qty": 3, "uom": "", "rate": 1610, "amount": 4830, "confidence": "low"}
+		out = a.postprocess(
+			purchase_raw(supplier="", supplier_text="شركة المستقبل", total_on_document=0, lines=[line]),
+			ctx(purchase_items={"milkana cheese": dict(MILKANA_INFO)}, aliases=[alias]),
+		)
+		d = out["draft"]
+		self.assertEqual((d["lines"][0]["item_code"], d["lines"][0]["uom"]), ("milkana cheese", "Box"))
+		self.assertEqual(d["supplier"], "SUP-1")
+		self.assertTrue(d["supplier_from_alias"])
+
+	def test_a_confirmed_unit_the_model_also_wrote_is_not_flipped_by_the_kilo_in_the_text(self):
+		wording = "ألترا كريم صناعي - 1 عبوة × 8.4 كيلو"
+		alias = {"source_text": a.normalize_alias(wording), "kind": "purchase_invoice", "supplier": "SUP-1", "item_code": "milkana cheese", "uom": "Box"}
+		line = {"source_text": wording, "item_code": "milkana cheese", "qty": 3, "uom": "Box", "rate": 1610, "amount": 4830, "confidence": "low"}
+		out = a.postprocess(
+			purchase_raw(total_on_document=0, lines=[line]),
+			ctx(purchase_items={"milkana cheese": dict(MILKANA_INFO)}, aliases=[alias]),
+		)
+		self.assertEqual(out["draft"]["lines"][0]["uom"], "Box")
+		self.assertFalse(any("you said" in w for w in out["warnings"]))
+
+	def test_wording_overlap_needs_two_words_and_a_word_boundary(self):
+		self.assertTrue(a._wording_overlap("الترا كريم صناعي", "الترا كريم صناعي - 1 عبوه"))
+		self.assertFalse(a._wording_overlap("زيت", "زيت عباد الشمس"))
+		self.assertFalse(a._wording_overlap("الترا كريم", "الترا كريمه صناعي"))
+
+	def test_two_near_aliases_for_different_items_match_nothing(self):
+		aliases = [
+			{"source_text": "كريم صناعي ابيض كبير", "kind": "purchase_invoice", "supplier": None, "item_code": "A", "uom": None},
+			{"source_text": "كريم صناعي ابيض صغير", "kind": "purchase_invoice", "supplier": None, "item_code": "B", "uom": None},
+		]
+		self.assertIsNone(a._alias_for({"aliases": aliases}, "purchase_invoice", "كريم صناعي ابيض"))
+
+	def test_an_empty_item_code_is_filled_from_the_alias(self):
+		alias = {"source_text": "ميلكانا", "kind": "purchase_invoice", "supplier": None, "item_code": "MILK", "uom": None}
+		line = {"source_text": "ميلكانا", "item_code": "", "qty": 2, "uom": "Carton", "rate": 30, "amount": 60, "confidence": "low"}
+		out = a.postprocess(purchase_raw(total_on_document=0, lines=[line]), ctx(aliases=[alias]))
+		self.assertEqual(out["draft"]["lines"][0]["item_code"], "MILK")
+		self.assertTrue(any("matched from a learned name" in w for w in out["warnings"]))
+
+	def test_another_suppliers_alias_is_not_used(self):
+		alias = {"source_text": "ميلكانا", "kind": "purchase_invoice", "supplier": "SUP-2", "item_code": "MILK", "uom": None}
+		line = {"source_text": "ميلكانا", "item_code": "", "qty": 2, "uom": "Carton", "confidence": "low"}
+		out = a.postprocess(purchase_raw(total_on_document=0, lines=[line]), ctx(aliases=[alias]))
+		self.assertIsNone(out["draft"]["lines"][0]["item_code"])
+
+	def test_an_alias_never_overrides_the_item_the_model_matched(self):
+		alias = {"source_text": "لبن", "kind": "purchase_invoice", "supplier": None, "item_code": "SUGAR", "uom": "Kg"}
+		out = a.postprocess(purchase_raw(), ctx(aliases=[alias]))
+		self.assertEqual(out["draft"]["lines"][0]["item_code"], "MILK")
+		self.assertEqual(out["draft"]["lines"][0]["uom"], "Carton")
+
+	def test_production_wording_fills_the_item_without_the_quantity(self):
+		alias = {"source_text": "تشوكليت هازل نت وسط", "kind": "production", "supplier": None, "item_code": "TIRA", "uom": None}
+		raw = {
+			"kind": "production",
+			"production": {"posting_datetime": "", "lines": [{"source_text": "53 تشوكليت هازل نت وسط", "item_code": "", "qty": 53, "uom": "", "confidence": "low"}]},
+			"answer": None,
+		}
+		out = a.postprocess(raw, ctx(aliases=[alias]))
+		self.assertEqual(out["draft"]["lines"][0]["item_code"], "TIRA")
+
+	def test_supplier_alias_fills_the_supplier(self):
+		alias = {"source_text": "شركة المستقبل هوسبيتاليتي", "kind": "supplier", "supplier": "SUP-1", "item_code": None, "uom": None}
+		raw = purchase_raw(supplier="", supplier_text="شركة المستقبل هوسبيتاليتي")
+		out = a.postprocess(raw, ctx(aliases=[alias]))
+		self.assertEqual((out["draft"]["supplier"], out["draft"]["supplier_from_alias"]), ("SUP-1", True))
+		pay = a.postprocess(
+			{"kind": "supplier_payment", "supplier_payment": {"supplier": "", "supplier_text": "شركة المستقبل هوسبيتاليتي", "amount": 100, "payment_option": "cash"}, "answer": None},
+			ctx(aliases=[alias]),
+		)
+		self.assertEqual((pay["draft"]["supplier"], pay["draft"]["supplier_from_alias"]), ("SUP-1", True))
+
+	def test_a_supplier_alias_to_a_gone_supplier_is_ignored(self):
+		alias = {"source_text": "x", "kind": "supplier", "supplier": "SUP-GONE", "item_code": None, "uom": None}
+		out = a.postprocess(purchase_raw(supplier="", supplier_text="x"), ctx(aliases=[alias]))
+		self.assertIsNone(out["draft"]["supplier"])
+		self.assertIs(out["draft"]["supplier_from_alias"], False)
+
+	def test_prompt_shows_the_unit_and_a_supplier_names_block(self):
+		aliases = [
+			{"source_text": "الترا", "kind": "purchase_invoice", "supplier": "SUP-1", "item_code": "milkana cheese", "uom": "Box"},
+			{"source_text": "المستقبل", "kind": "supplier", "supplier": "SUP-1", "item_code": None, "uom": None},
+		]
+		text = a.build_context_text(ctx(aliases=aliases))
+		self.assertIn("الترا -> milkana cheese [Box] (purchase_invoice, SUP-1)", text)
+		self.assertIn("SUPPLIER NAMES", text)
+		self.assertIn("المستقبل -> SUP-1", text)
+		self.assertNotIn("None", text.split("SUPPLIER NAMES")[0].split("ALIASES")[-1])
+
+	def test_prompt_rules_name_the_new_line_fields(self):
+		self.assertIn("`per_unit_qty` / `per_unit_uom`", a.SYSTEM_PROMPT)
+		self.assertIn("give EACH line its own `vat`", a.SYSTEM_PROMPT)
+
+	def learn(self, kind, draft, existing=()):
+		inserted, updated = [], []
+
+		class Doc:
+			def __init__(self, data):
+				self.data = data
+
+			def insert(self, **kw):
+				inserted.append(self.data)
+
+		with (
+			mock.patch.object(frappe, "get_all", return_value=list(existing), create=True),
+			mock.patch.object(frappe, "get_doc", side_effect=Doc, create=True),
+			mock.patch.object(frappe, "db", SimpleNamespace(set_value=lambda *args: updated.append(args)), create=True),
+			mock.patch.object(frappe.utils, "now_datetime", return_value="NOW", create=True),
+		):
+			a.learn_aliases(kind, draft)
+		return inserted, updated
+
+	def test_a_picked_supplier_is_learned_under_the_wording(self):
+		draft = {"supplier": "SUP-1", "supplier_name": "Misr Dairy", "supplier_text": "شركة مصر للألبان", "lines": []}
+		inserted, _u = self.learn("purchase_invoice", draft)
+		self.assertEqual(
+			[(r["kind"], r["source_text"], r["supplier"], r["hits"]) for r in inserted],
+			[("supplier", "شركه مصر للالبان", "SUP-1", 1)],
+		)
+
+	def test_supplier_payment_learns_it_too(self):
+		inserted, _u = self.learn("supplier_payment", {"supplier": "SUP-1", "supplier_name": "Misr Dairy", "supplier_text": "مصر دايري"})
+		self.assertEqual([r["kind"] for r in inserted], ["supplier"])
+
+	def test_the_same_wording_as_the_name_is_not_learned(self):
+		inserted, _u = self.learn("purchase_invoice", {"supplier": "SUP-1", "supplier_name": "Misr Dairy", "supplier_text": "misr  DAIRY", "lines": []})
+		self.assertEqual(inserted, [])
+
+	def test_a_supplier_created_from_the_card_is_not_learned(self):
+		draft = {"supplier": "Hobooba Family", "supplier_new": True, "supplier_text": "حبوبة فاميلي", "lines": []}
+		inserted, updated = self.learn("purchase_invoice", draft)
+		self.assertEqual((inserted, updated), ([], []))
+
+	def test_a_known_supplier_wording_counts_a_hit(self):
+		existing = [{"name": "H1", "supplier": "SUP-1", "hits": 2}]
+		inserted, updated = self.learn("purchase_invoice", {"supplier": "SUP-1", "supplier_name": "Misr Dairy", "supplier_text": "مصر دايري", "lines": []}, existing)
+		self.assertEqual(inserted, [])
+		self.assertEqual(updated[0][2]["hits"], 3)
+
+	def test_lines_are_learned_folded_and_numberless_for_production(self):
+		draft = {"lines": [{"source_text": "53 تشوكليت هازل نت وسط", "item_code": "TIRA", "uom": None}]}
+		inserted, _u = self.learn("production", draft)
+		self.assertEqual(inserted[0]["source_text"], "تشوكليت هازل نت وسط")
+
+
+class AliasPatchTest(unittest.TestCase):
+	def test_plan_rekeys_merges_and_drops(self):
+		from jarz_pos.Patches.v1_9 import assistant_alias_fold as patch
+
+		rows = [
+			{"name": "A", "source_text": "53 تشوكليت هازل نت وسط", "kind": "production", "supplier": None, "hits": 1, "last_used": "2026-12-04 02:37:36"},
+			{"name": "B", "source_text": "38 تشوكليت هازل نت وسط", "kind": "production", "supplier": None, "hits": 2, "last_used": "2026-12-10 02:37:36"},
+			{"name": "C", "source_text": "زيت 5 لتر", "kind": "purchase_invoice", "supplier": None, "hits": 1, "last_used": "2026-12-01 00:00:00"},
+			{"name": "D", "source_text": "كريمة", "kind": "purchase_invoice", "supplier": "S1", "hits": 1, "last_used": "2026-12-01 00:00:00"},
+			{"name": "E", "source_text": "كريمة", "kind": "purchase_invoice", "supplier": "S2", "hits": 1, "last_used": "2026-12-01 00:00:00"},
+			{"name": "F", "source_text": "12", "kind": "production", "supplier": None, "hits": 1, "last_used": "2026-12-01 00:00:00"},
+			{"name": "G", "source_text": "أحمد", "kind": "purchase_invoice", "supplier": None, "hits": 1, "last_used": "2026-12-01 00:00:00"},
+			{"name": "H", "source_text": "احمد", "kind": "purchase_invoice", "supplier": None, "hits": 4, "last_used": "2026-11-01 00:00:00"},
+		]
+		updates, deletes = patch.plan(rows, a.normalize_alias)
+		self.assertEqual(sorted(deletes), ["A", "F", "H"])
+		got = dict(updates)
+		self.assertEqual((got["D"], got["E"]), ({"source_text": "كريمه"}, {"source_text": "كريمه"}))  # one row each
+		self.assertEqual(got["B"], {"source_text": "تشوكليت هازل نت وسط", "hits": 3})
+		self.assertEqual(got["G"], {"hits": 5, "source_text": "احمد"})
+		self.assertNotIn("C", got)  # a purchase key keeps its number
+
+	def test_a_second_run_changes_nothing(self):
+		from jarz_pos.Patches.v1_9 import assistant_alias_fold as patch
+
+		rows = [{"name": "B", "source_text": "تشوكليت هازل نت وسط", "kind": "production", "supplier": None, "hits": 3, "last_used": "x"}]
+		self.assertEqual(patch.plan(rows, a.normalize_alias), ([], []))
+
+	def test_the_doctype_takes_supplier_rows_without_an_item(self):
+		import os
+
+		path = os.path.join(os.path.dirname(__file__), "..", "doctype", "jarz_assistant_alias", "jarz_assistant_alias.json")
+		with open(path, encoding="utf-8") as fh:
+			meta = json.load(fh)
+		fields = {f["fieldname"]: f for f in meta["fields"]}
+		self.assertIn("supplier", fields["kind"]["options"].split("\n"))
+		self.assertFalse(fields["item_code"].get("reqd"))
+
+
+class ExpireStaleDraftsTest(unittest.TestCase):
+	def run_job(self, names=("AST-1", "AST-2"), fail_on=None):
+		sets, queries = [], []
+
+		def get_all(doctype, **q):
+			queries.append((doctype, q))
+			return list(names)
+
+		def set_value(doctype, name, values, **kw):
+			if name == fail_on:
+				raise RuntimeError("locked")
+			sets.append((name, values, kw))
+
+		commit = mock.Mock()
+		now = datetime.datetime(2026, 12, 20, 12, 0)
+		with (
+			mock.patch.object(frappe, "get_all", side_effect=get_all, create=True),
+			mock.patch.object(frappe, "db", SimpleNamespace(set_value=set_value, commit=commit), create=True),
+			mock.patch.object(frappe.utils, "now_datetime", return_value=now, create=True),
+		):
+			done = a.expire_stale_drafts()
+		return done, sets, queries, commit
+
+	def test_only_draft_and_failed_older_than_a_day_are_discarded(self):
+		done, sets, queries, commit = self.run_job()
+		self.assertEqual(done, 2)
+		_doctype, q = queries[0]
+		self.assertEqual(q["filters"]["status"], ["in", ["Draft", "Failed"]])
+		self.assertEqual(q["filters"]["modified"], ["<", datetime.datetime(2026, 12, 19, 12, 0)])
+		self.assertEqual(q["limit_page_length"], 500)
+		self.assertEqual([s[0] for s in sets], ["AST-1", "AST-2"])
+		self.assertEqual(sets[0][1], {"status": "Discarded", "error": "Expired after 24 hours without confirming"})
+		self.assertIs(sets[0][2]["update_modified"], False)
+		commit.assert_called_once()
+
+	def test_one_failure_does_not_stop_the_rest_and_never_raises(self):
+		done, sets, _q, _c = self.run_job(fail_on="AST-1")
+		self.assertEqual((done, [s[0] for s in sets]), (1, ["AST-2"]))
+
+	def test_a_broken_query_never_raises(self):
+		with mock.patch.object(frappe, "get_all", side_effect=RuntimeError("db"), create=True), mock.patch.object(
+			frappe.utils, "now_datetime", return_value=datetime.datetime(2026, 12, 20), create=True
+		):
+			self.assertEqual(a.expire_stale_drafts(), 0)
+
+	def test_the_job_is_on_the_hourly_schedule(self):
+		import os
+
+		path = os.path.join(os.path.dirname(__file__), "..", "hooks.py")
+		with open(path, encoding="utf-8") as fh:
+			text = fh.read()
+		hourly = text.split('"hourly": [')[1].split("],")[0]
+		self.assertIn('"jarz_pos.services.assistant.expire_stale_drafts"', hourly)

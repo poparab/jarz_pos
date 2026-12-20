@@ -116,3 +116,6 @@ jarz_pos.Patches.v1_9.nutrition_weights_dec_2026
 # Brand instructions: the English-script flavour sentence now says Arabic script in Arabic replies (owner,
 # 19 Dec 2026). Only rewritten while it still reads as the 28 Nov patch left it. Re-runnable.
 jarz_pos.Patches.v1_9.brand_instructions_arabic_flavour_names
+# Staff assistant aliases (owner review, 20 Dec 2026): re-key every learned wording with the Arabic letter fold and,
+# for production / count / transfer wording, without the quantity; merge the rows that now collide. Re-runnable.
+jarz_pos.Patches.v1_9.assistant_alias_fold

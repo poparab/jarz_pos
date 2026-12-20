@@ -715,6 +715,9 @@ scheduler_events = {
 		# unanswered for over 12h, at most once per 12h. No-op until the DocType
 		# exists (pre-migrate); never raises. See jarz_pos.services.stock_handover.
 		"jarz_pos.services.stock_handover.remind_stale_handovers",
+		# Staff assistant: a Draft / Failed request nobody confirmed for 24 h becomes Discarded, so an old card
+		# cannot post a stale bill days later. Never raises, 500 per run. See jarz_pos.services.assistant.
+		"jarz_pos.services.assistant.expire_stale_drafts",
 	],
 	"cron": {
 		# Task Board reminders at 09:00 site time (Africa/Cairo): due tomorrow,
