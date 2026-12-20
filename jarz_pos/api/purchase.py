@@ -1414,6 +1414,11 @@ def create_supplier(
 	doc.supplier_group = group
 	if tax_id:
 		doc.tax_id = tax_id.strip()
+	# _ensure_manager_access() above is this endpoint's gate. Supplier create is
+	# granted only to "Purchase Master Manager" by DocPerm, and role profiles
+	# rewrite a user's roles on every save, so a purchasing manager passed the
+	# gate and was then refused by insert() (Reem Kandil, Dec 2026).
+	doc.flags.ignore_permissions = True
 	doc.insert()
 
 	if phone:
@@ -1422,6 +1427,7 @@ def create_supplier(
 			contact.first_name = supplier_name
 			contact.append("phone_nos", {"phone": phone.strip(), "is_primary_phone": 1})
 			contact.append("links", {"link_doctype": "Supplier", "link_name": doc.name})
+			contact.flags.ignore_permissions = True
 			contact.insert()
 		except Exception:
 			# The supplier itself is created and usable; a contact failure must
@@ -1563,6 +1569,33 @@ def pay_purchase_invoice(
 	}
 
 
+def _settle_return_against_source(ret, source) -> None:
+	"""Book a debit note against the invoice it reverses whenever that is right.
+
+	On a return, ERPNext's ``update_outstanding_for_self`` (default 1) keeps the
+	debit-note row on the return itself, but the cash-refund row of an
+	``is_paid`` return is always booked against ``return_against``:
+	``PurchaseInvoice.make_payment_gl_entries`` ignores the flag. So returning a
+	paid-at-purchase invoice left the original showing its full amount
+	outstanding, and Overdue, while the supplier's ledger stood at 0
+	(Milkana-2026-00015 and بدر العطار-2026-00013, Dec 2026).
+
+	Settle against the source when the return refunds cash (both rows then land
+	on the source and cancel out), or when the source still owes at least the
+	returned amount (a credit purchase returned before payment just shrinks what
+	is owed). Only a return of an already-settled credit invoice keeps its own
+	balance, as a supplier credit to allocate later.
+	"""
+	if int(ret.get("is_paid") or 0):
+		ret.update_outstanding_for_self = 0
+		return
+	ret.calculate_taxes_and_totals()
+	owed = float(source.get("outstanding_amount") or 0)
+	returned = abs(float(ret.get("grand_total") or 0))
+	if owed + 0.01 >= returned:
+		ret.update_outstanding_for_self = 0
+
+
 @frappe.whitelist()
 def return_purchase_invoice(
 	purchase_invoice: str,
@@ -1643,6 +1676,7 @@ def return_purchase_invoice(
 		for idx, line in enumerate(ret.items, start=1):
 			line.idx = idx
 
+	_settle_return_against_source(ret, source)
 	ret.flags.ignore_permissions = True
 	ret.insert()
 	ret.submit()
