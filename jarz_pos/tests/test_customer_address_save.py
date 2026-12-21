@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import unittest
 import uuid
+from unittest.mock import patch
 
 import frappe
 from frappe.model.document import bulk_insert
 
 from jarz_pos.api.customer import (
+	get_customer_shipping_addresses,
 	save_customer_shipping_address,
 	update_customer_shipping_address,
 )
@@ -184,6 +186,59 @@ class TestSaveCustomerShippingAddress(unittest.TestCase):
 			frappe.db.get_value("Customer", self.customer.name, "customer_primary_address"),
 			address_name,
 		)
+
+	def test_order_address_book_names_the_orders_own_twin(self):
+		"""Two identical addresses: the book must select the one the order ships to.
+
+		The POS writes the door pin to ``selected_address_name``. Returning the twin
+		saved it where neither the card badge nor the dispatch gate looks (24338).
+		"""
+		names = []
+		for address_type in ("Billing", "Shipping"):
+			names.append(
+				frappe.get_doc(
+					{
+						"doctype": "Address",
+						"address_title": f"{self.customer.name} {address_type}",
+						"address_type": address_type,
+						"address_line1": "24338 Twin Street",
+						"city": self.territory,
+						"country": frappe.db.get_value("Country", {}, "name"),
+						"is_shipping_address": 1 if address_type == "Shipping" else 0,
+						"links": [{"link_doctype": "Customer", "link_name": self.customer.name}],
+					}
+				)
+				.insert(ignore_permissions=True)
+				.name
+			)
+		order_address, twin = names
+		invoice = "_TEST-TWIN-INVOICE"
+		real_exists, real_get_value = frappe.db.exists, frappe.db.get_value
+
+		def fake_exists(doctype, name=None, *args, **kwargs):
+			if doctype == "Sales Invoice" and name == invoice:
+				return name
+			return real_exists(doctype, name, *args, **kwargs)
+
+		def fake_get_value(doctype, filters=None, *args, **kwargs):
+			if doctype == "Sales Invoice" and filters == invoice:
+				return order_address
+			return real_get_value(doctype, filters, *args, **kwargs)
+
+		with (
+			patch.object(frappe.db, "exists", side_effect=fake_exists),
+			patch.object(frappe.db, "get_value", side_effect=fake_get_value),
+		):
+			book = get_customer_shipping_addresses(self.customer.name, invoice=invoice)
+
+		self.assertEqual(book["selected_address_name"], order_address)
+		listed = [row["name"] for row in book["addresses"]]
+		self.assertIn(order_address, listed)
+		self.assertNotIn(twin, listed)
+
+		# Without an order the merged book is unchanged.
+		plain = get_customer_shipping_addresses(self.customer.name)
+		self.assertEqual(plain["selected_address_name"], twin)
 
 	def test_phone_survives_contact_validate(self):
 		"""Contact.set_primary() rebuilds mobile_no from phone_nos — it must find the row."""

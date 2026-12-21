@@ -85,7 +85,12 @@ def _address_sort_key(address_row: dict[str, Any]) -> tuple[int, int, str, str]:
 	)
 
 
-def _dedupe_address_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_address_rows(
+	rows: list[dict[str, Any]],
+	keep_address_name: str | None = None,
+) -> list[dict[str, Any]]:
+	# ``keep_address_name`` wins its duplicate group, in the group's usual position.
+	keep_name = str(keep_address_name or "").strip()
 	deduped: list[dict[str, Any]] = []
 	seen: dict[str, dict[str, Any]] = {}
 
@@ -99,6 +104,14 @@ def _dedupe_address_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 				existing["is_primary_address"] = True
 			if not existing.get("is_shipping_address") and row.get("is_shipping_address"):
 				existing["is_shipping_address"] = True
+			if keep_name and str(row.get("name") or "").strip() == keep_name:
+				kept = dict(row)
+				kept["phone"] = str(row.get("phone") or "").strip() or existing.get("phone")
+				kept["is_primary_address"] = existing.get("is_primary_address")
+				kept["is_shipping_address"] = existing.get("is_shipping_address")
+				# In place: ``deduped`` and ``seen`` share this dict.
+				existing.clear()
+				existing.update(kept)
 			continue
 
 		deduped.append(row)
@@ -160,11 +173,17 @@ def get_linked_customer_addresses(customer: str) -> list[dict[str, Any]]:
 	return [_normalize_address_row(row) for row in rows]
 
 
-def get_customer_shipping_addresses(customer: str) -> list[dict[str, Any]]:
+def get_customer_shipping_addresses(
+	customer: str,
+	keep_address_name: str | None = None,
+) -> list[dict[str, Any]]:
 	# Return a stable, deduped address book for the customer.
 	# Shipping addresses stay first, but legacy linked addresses are still visible
 	# so previously saved customer addresses do not disappear from the picker.
-	return _dedupe_address_rows(get_linked_customer_addresses(customer))
+	# ``keep_address_name`` names the record that must survive its duplicate group.
+	return _dedupe_address_rows(
+		get_linked_customer_addresses(customer), keep_address_name=keep_address_name
+	)
 
 
 def _resolve_candidate_by_name_or_signature(

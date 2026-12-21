@@ -235,9 +235,20 @@ def _build_customer_shipping_address_book(customer: str, invoice: str | None = N
 			or ""
 		).strip()
 
-	addresses = _get_customer_shipping_addresses(customer)
+	# An order's book must name the order's OWN Address record, never an identical
+	# twin: the client writes the door pin to ``selected_address_name``, while the
+	# card badge and the dispatch gate read the invoice's address. Handing back the
+	# twin saved the pin where the order never looks (order 24338, 2026-12-21).
+	addresses = _get_customer_shipping_addresses(customer, keep_address_name=preferred_address_name)
 	branch_options = _build_customer_branch_options(customer_doc, get_linked_customer_addresses(customer))
-	selected_address = resolve_customer_shipping_address(
+	selected_address = next(
+		(
+			row
+			for row in addresses
+			if preferred_address_name and str(row.get("name") or "").strip() == preferred_address_name
+		),
+		None,
+	) or resolve_customer_shipping_address(
 		customer,
 		preferred_address_name=preferred_address_name or customer_doc.customer_primary_address,
 	)

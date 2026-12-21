@@ -163,6 +163,28 @@ class TestCustomerAddressUtils(unittest.TestCase):
 		self.assertTrue(result[0]["is_shipping_address"])
 		self.assertEqual(result[0]["phone"], "0100")
 
+	def test_dedupe_keeps_the_named_address_in_the_twins_position(self):
+		"""An order's own address survives its duplicate group (order 24338)."""
+		utils = self._load_utils_module()
+		base = {"address_line1": "12 Road", "address_line2": "", "city": "Giza"}
+		rows = [
+			{**base, "name": "ADDR-SHIP", "is_primary_address": 1, "is_shipping_address": 1, "mobile_no": "0100"},
+			{**base, "name": "ADDR-ORDER", "is_primary_address": 0, "is_shipping_address": 0, "mobile_no": ""},
+			{"name": "ADDR-ELSE", "address_line1": "8 Nile St", "city": "Cairo", "is_shipping_address": 0},
+		]
+
+		default = utils._dedupe_address_rows(rows)
+		self.assertEqual([row["name"] for row in default], ["ADDR-SHIP", "ADDR-ELSE"])
+
+		kept = utils._dedupe_address_rows(rows, keep_address_name="ADDR-ORDER")
+		self.assertEqual([row["name"] for row in kept], ["ADDR-ORDER", "ADDR-ELSE"])
+		self.assertEqual(kept[0]["phone"], "0100")
+		self.assertTrue(kept[0]["is_primary_address"])
+		self.assertTrue(kept[0]["is_shipping_address"])
+
+		unknown = utils._dedupe_address_rows(rows, keep_address_name="ADDR-FOREIGN")
+		self.assertEqual([row["name"] for row in unknown], ["ADDR-SHIP", "ADDR-ELSE"])
+
 	def test_resolve_customer_shipping_address_ignores_billing_preference_when_shipping_exists(self):
 		utils = self._load_utils_module()
 
