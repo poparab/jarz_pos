@@ -413,8 +413,9 @@ def submit_transfer(
 
 	Transfers touching no branch keep posting immediately, unchanged.
 
-	``check_duplicates=1`` on a branch direct post first looks for a pending handover or a recent Stock
-	Entry on the same route with overlapping items; if any, nothing is posted or claimed and the reply is
+	``check_duplicates=1`` on any branch transfer, direct or the normal pending-handover path (factory to
+	branch included), first looks for a pending handover or a recent Stock Entry on the same route with
+	overlapping items; if any, nothing is posted, claimed or created and the reply is
 	``{"ok": False, "needs_confirmation": True, "possible_duplicates": [...]}``. The client re-sends with
 	``check_duplicates=0`` to go ahead anyway. Old clients never send it.
 
@@ -467,7 +468,9 @@ def submit_transfer(
 		if shortage:
 			frappe.throw(shortage)
 
-	if branch and direct and cint(check_duplicates):
+	# Both paths: a direct post and a pending handover (the normal path, which
+	# is where factory sends and two staff sending the same jars collide).
+	if branch and cint(check_duplicates):
 		dups = handover_service.find_possible_duplicates(
 			source_warehouse, target_warehouse, [ln["item_code"] for ln in cleaned]
 		)

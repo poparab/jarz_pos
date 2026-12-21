@@ -55,19 +55,24 @@ from jarz_pos.services import factory_fulfilment as _factory_fulfilment
 # permitted", and a second role set would drift from the first one silently.
 from jarz_pos.api.transfer import _ensure_transfer_access
 from jarz_pos.services import production_round_planning as round_plan
+from jarz_pos.services import demand_rates as _demand
 from jarz_pos.services import replenishment_planning as plan
 
 # THE definition of "this warehouse's stock is not sellable" (WIP / Rejected),
 # injected into the pure selector rather than copied into it.
 from jarz_pos.services.production_planning import is_non_sellable_warehouse
 
-#: The owner's standing answer to "how much cover should a branch hold": a
-#: 14-day delivery cycle plus a 7-day backup week — the same stock level the
-#: production round (``get_production_round``) makes for.
-DEFAULT_COVER_DAYS = 21
-#: Eight weeks: the same sales history the production round reads, so the two
-#: screens agree on what a branch sells.
-DEFAULT_SALES_DAYS = 56
+#: Days of cover a branch is *needed* to hold (``suggested_qty`` / ``short_by``
+#: and the receiver guard of the shop-to-shop moves).  Was 21 until 2026-12-21:
+#: the chain makes ~163 jars a day against ~174 sold, so a 21-day target read
+#: "short by ~2,700" forever and meant nothing; 7 days is a number production
+#: can actually reach.  It never caps what a branch is sent: the factory is
+#: always emptied.
+DEFAULT_COVER_DAYS = 7
+#: The rate window, in completed days (was 56).  The rate itself comes from
+#: ``services/demand_rates`` (in-stock days, cafes split out); this is the
+#: window it is read over.
+DEFAULT_SALES_DAYS = 28
 
 MIN_COVER_DAYS, MAX_COVER_DAYS = 1, 90
 MIN_SALES_DAYS, MAX_SALES_DAYS = 1, 365
@@ -383,9 +388,10 @@ def get_branch_replenishment(
 	    company: optional; defaults to the global default company.
 	    source_warehouse: the factory store; defaults to the company's
 	        ``default_fg_warehouse``.
-	    cover_days: days of cover each branch should hold (default 21: the
-	        14-day delivery cycle plus a 7-day backup).
-	    sales_days: how many completed days of sales set the rate (default 56).
+	    cover_days: days of cover each branch should hold (default 7).
+	    sales_days: how many completed days of sales set the rate (default 28).
+	        The rate is sales / in-stock days (see ``services/demand_rates``),
+	        retail plus cafe, and ``sells_per_day`` carries that planning rate.
 
 	Returns the payload documented in ``services.replenishment_planning.build_plan``.
 	When the factory store cannot be resolved the payload is well-formed and
@@ -453,7 +459,11 @@ def get_branch_replenishment(
 
 	# The two batched reads that carry the payload.
 	stock = _resolve_stock([source] + branch_warehouses, item_codes)
-	sold = _resolve_sales(branch_warehouses, item_codes, sales_days)
+	rates = _demand.get_demand_rates(
+		branch_warehouses, item_codes, window_days=sales_days
+	)
+	# The old plain rate is only the fallback for when the demand read failed.
+	sold = {} if rates else _resolve_sales(branch_warehouses, item_codes, sales_days)
 
 	source_available = {code: stock.get((source, code), 0.0) for code in item_codes}
 	# Jars a ship-from-factory B2B order has booked but not yet taken are on the
@@ -475,6 +485,7 @@ def get_branch_replenishment(
 		sold=sold,
 		pending_moves=pending_moves,
 		reserved=reserved,
+		rates=rates or None,
 	)
 
 

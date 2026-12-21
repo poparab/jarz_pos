@@ -979,18 +979,50 @@ class TestEndpoint(unittest.TestCase):
 			"_resolve_reserved": lambda warehouses, codes: {},
 			"_generated_on": lambda: "2026-09-10 09:00:00",
 		}
+		demand = overrides.pop("_demand_rates", lambda *a, **k: {})
 		patches.update(overrides)
 
 		with mock.patch.multiple(api, **{k: mock.Mock(side_effect=v) for k, v in patches.items()}):
-			return api.get_branch_replenishment()
+			with mock.patch.object(api._demand, "get_demand_rates", side_effect=demand):
+				return api.get_branch_replenishment()
+
+	def test_demand_rates_drive_sells_per_day_and_add_fields(self):
+		rates = {
+			("Nasr city - J", "CHOC-L"): {
+				"retail_rate": 6.0, "cafe_rate": 2.0, "cafe_buffer": 12,
+				"plain_rate": 7.0, "in_stock_days": 20, "planning_rate": 8.0,
+			},
+			("Dokki - J", "CHOC-L"): {
+				"retail_rate": 3.0, "cafe_rate": 0.0, "cafe_buffer": 0,
+				"plain_rate": 3.0, "in_stock_days": 28, "planning_rate": 3.0,
+			},
+		}
+		payload = self._call(_demand_rates=lambda *a, **k: rates)
+		rows = {b["warehouse"]: b["items"][0] for b in payload["branches"]}
+		nasr = rows["Nasr city - J"]
+		self.assertEqual(8.0, nasr["sells_per_day"])
+		self.assertEqual(
+			(6.0, 2.0, 12.0, 20),
+			(nasr["retail_rate"], nasr["cafe_rate"], nasr["cafe_buffer"], nasr["in_stock_days"]),
+		)
+		# Old fields are all still there for the old app.
+		for field in ("on_hand", "shelf_qty", "days_of_cover", "suggested_qty", "send_now", "short_by"):
+			self.assertIn(field, nasr)
+		# The whole pile still goes out.
+		self.assertEqual(100.0, payload["summary"]["total_send_now"])
+
+	def test_a_failed_demand_read_falls_back_to_the_old_plain_rate(self):
+		payload = self._call()  # demand read returns {} -> sold / sales_days
+		nasr = next(b for b in payload["branches"] if b["warehouse"] == "Nasr city - J")["items"][0]
+		self.assertAlmostEqual(300.0 / 28, nasr["sells_per_day"], places=3)
+		self.assertNotIn("retail_rate", nasr)
 
 	def test_the_endpoint_composes_the_same_plan(self):
 		payload = self._call()
 		self.assertEqual("Finished Goods - J", payload["source"]["warehouse"])
-		# 14-day cycle + 7-day backup, 8 weeks of sales: the production round's
-		# stock level, so the two screens agree.
-		self.assertEqual(21, payload["cover_days"])
-		self.assertEqual(56, payload["sales_days"])
+		# 7 days of cover over a 28-day rate window (2026-12-21; was 21 / 56).
+		self.assertEqual(7, payload["cover_days"])
+		self.assertEqual(28, payload["sales_days"])
 		self.assertEqual(
 			["Dokki - J", "Nasr city - J"],
 			sorted(branch["warehouse"] for branch in payload["branches"]),
@@ -1252,3 +1284,104 @@ class TestProductionRoundEndpoint(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class TestNegativeBinLevelling(unittest.TestCase):
+	"""2026-12-21: ``level_stock`` floored a negative Bin to 0 *before* adding what
+	was incoming, so Bin -10 with 15 coming read as 15 jars instead of 5."""
+
+	def test_negative_bin_with_incoming_levels_on_the_net(self):
+		row = {"shelf_qty": -10, "reserved_qty": 0, "outgoing_qty": 0, "incoming_qty": 15}
+		self.assertEqual(5.0, plan.level_stock(row))
+
+	def test_only_the_final_figure_is_floored(self):
+		self.assertEqual(0.0, plan.level_stock({"shelf_qty": -10, "incoming_qty": 4}))
+		self.assertEqual(0.0, plan.level_stock({"shelf_qty": 3, "reserved_qty": 5}))
+		self.assertEqual(
+			7.0, plan.level_stock({"shelf_qty": 10, "reserved_qty": 2, "outgoing_qty": 4, "incoming_qty": 3})
+		)
+
+	def test_what_a_branch_can_give_away_is_still_floored_per_term(self):
+		row = {"shelf_qty": -10, "reserved_qty": 0, "outgoing_qty": 0, "incoming_qty": 15}
+		self.assertEqual(0.0, plan.physical_free(row))
+
+
+class TestCafeBufferIsHeldOnTheShelf(unittest.TestCase):
+	ITEMS = [{"item_code": "MANGO-M", "item_name": "Mango Medium", "stock_uom": "Nos", "item_group": "Medium"}]
+	BRANCHES = [
+		{"warehouse": "Nasr city - J", "branch": "Nasr city"},
+		{"warehouse": "Dokki - J", "branch": "Dokki"},
+	]
+
+	def _plan(self, rates, on_hand, factory):
+		return plan.build_plan(
+			generated_on="", company="J", source_warehouse="Finished Goods - J", cover_days=7,
+			sales_days=28, items=self.ITEMS, branches=self.BRANCHES,
+			source_available={"MANGO-M": factory}, on_hand=on_hand, sold={}, rates=rates,
+		)
+
+	def _send(self, payload):
+		return {b["warehouse"]: sum(r["send_now"] for r in b["items"]) for b in payload["branches"]}
+
+	def _rate(self, planning, buffer=0):
+		return {"retail_rate": planning, "cafe_rate": 0.0, "cafe_buffer": buffer,
+				"plain_rate": planning, "in_stock_days": 28, "planning_rate": planning}
+
+	def test_the_buffer_is_taken_off_the_stock_the_levelling_sees(self):
+		on_hand = {("Nasr city - J", "MANGO-M"): 10, ("Dokki - J", "MANGO-M"): 10}
+		rates = {("Nasr city - J", "MANGO-M"): self._rate(2.0, 8), ("Dokki - J", "MANGO-M"): self._rate(2.0)}
+		out = self._send(self._plan(rates, on_hand, 10))
+		# Same stock and rate, but Nasr must keep 8 for a cafe: its levelling
+		# stock is 2 against Dokki's 10, so it is raised first (8 jars to
+		# even them, then one each).  Without the buffer it would be 5 / 5.
+		self.assertEqual({"Dokki - J": 1, "Nasr city - J": 9}, out)
+
+	def test_the_factory_is_still_emptied(self):
+		on_hand = {("Nasr city - J", "MANGO-M"): 100, ("Dokki - J", "MANGO-M"): 100}
+		rates = {("Nasr city - J", "MANGO-M"): self._rate(1.0, 30), ("Dokki - J", "MANGO-M"): self._rate(1.0)}
+		payload = self._plan(rates, on_hand, 37)
+		self.assertEqual(37, sum(self._send(payload).values()))
+		self.assertEqual(0.0, payload["summary"]["left_in_factory"])
+
+	def test_the_buffer_is_added_to_what_a_branch_needs(self):
+		on_hand = {("Nasr city - J", "MANGO-M"): 0, ("Dokki - J", "MANGO-M"): 0}
+		rates = {("Nasr city - J", "MANGO-M"): self._rate(2.0, 10), ("Dokki - J", "MANGO-M"): self._rate(2.0)}
+		payload = self._plan(rates, on_hand, 0)
+		rows = {b["warehouse"]: b["items"][0] for b in payload["branches"]}
+		self.assertEqual(24, rows["Nasr city - J"]["suggested_qty"])  # 2*7 + 10
+		self.assertEqual(14, rows["Dokki - J"]["suggested_qty"])
+
+	def test_a_giver_never_gives_away_its_buffer(self):
+		on_hand = {("Nasr city - J", "MANGO-M"): 30, ("Dokki - J", "MANGO-M"): 0}
+		rates = {("Nasr city - J", "MANGO-M"): self._rate(1.0, 25), ("Dokki - J", "MANGO-M"): self._rate(1.0)}
+		payload = self._plan(rates, on_hand, 0)
+		given = sum(m["qty"] for m in payload["branch_moves"] if m["from_warehouse"] == "Nasr city - J")
+		self.assertLessEqual(given, 5)
+
+
+class TestTargetIsSevenDays(unittest.TestCase):
+	def test_default_cover_and_window(self):
+		from jarz_pos.api import replenishment as api
+
+		self.assertEqual(7, api.DEFAULT_COVER_DAYS)
+		self.assertEqual(28, api.DEFAULT_SALES_DAYS)
+
+	def test_suggested_qty_follows_the_target(self):
+		self.assertEqual(14, plan.suggested_qty(rate=2.0, cover_days=7, on_hand=0))
+		self.assertEqual(0, plan.suggested_qty(rate=2.0, cover_days=7, on_hand=14))
+
+	def test_receiver_guard_uses_the_row_target(self):
+		# A shop on 8 days of cover is above the 7-day target: not topped up
+		# from another shop.  One on 3 days is.
+		def build(cover_days_stock):
+			items = [{"item_code": "X-L", "item_name": "X", "stock_uom": "Nos", "item_group": "Large"}]
+			branches = [{"warehouse": "A - J", "branch": "A"}, {"warehouse": "B - J", "branch": "B"}]
+			return plan.build_plan(
+				generated_on="", company="J", source_warehouse="F - J", cover_days=7, sales_days=10,
+				items=items, branches=branches, source_available={"X-L": 0},
+				on_hand={("A - J", "X-L"): 200, ("B - J", "X-L"): cover_days_stock * 2},
+				sold={("A - J", "X-L"): 20, ("B - J", "X-L"): 20},
+			)
+
+		self.assertEqual([], build(8)["branch_moves"])
+		self.assertTrue(build(3)["branch_moves"])

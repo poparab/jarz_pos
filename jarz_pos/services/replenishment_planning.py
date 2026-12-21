@@ -230,7 +230,8 @@ def planning_rates(rates: Mapping[str, Any]) -> dict[str, float]:
 	The real rate where a branch sells the jar; :data:`NO_HISTORY_RATE_SHARE` of
 	the average seller where it does not; and 1 for every branch when the jar
 	has under :data:`MIN_HISTORY_RATE` of sales across all of them (level by
-	count).  Only the plan uses these: the screen still shows the real rate.
+	count).  Only the plan uses these: the screen shows ``sells_per_day`` (itself
+	the demand planning rate, retail + cafe, when ``services/demand_rates`` is on).
 	"""
 	clean = {str(k): max(0.0, to_float(v, 0.0)) for k, v in (rates or {}).items()}
 	if not clean:
@@ -254,9 +255,9 @@ def fill_to_equal_cover(
 
 	**The factory is always emptied** (owner, 2026-12-01): a jar left in the
 	factory store is a jar no customer can buy, so the whole pile goes out even
-	when that takes a branch past its cover target.  The 21-day target still
-	decides what a branch *needs* (``suggested_qty`` / ``short_by``); it no
-	longer caps what it is sent.
+	when that takes a branch past its cover target.  The cover target still
+	decides what a branch *needs* (``suggested_qty`` / ``short_by``, now 7 days
+	of cover); it never caps what it is sent.
 
 	**Lowest cover first, one jar at a time.**  Each jar goes to the branch with
 	the fewest days of cover at that moment (stock / sales rate).  That is
@@ -266,9 +267,16 @@ def fill_to_equal_cover(
 	share as one that started empty (2026-11-30: Lotus Large went 30 / 4 / 2,
 	leaving Nasr City on 8 days and 6th of October on 17).
 
-	A branch that does not sell the jar receives none of it while another
-	branch does.  When **no** branch sells it (a new flavour), the jar counts
-	are levelled instead, so a new jar still reaches every shop.
+	The ``rate`` here is already the *planning* rate (:func:`planning_rates`): a
+	branch that does not sell the jar is given a floor of
+	:data:`NO_HISTORY_RATE_SHARE` of the average selling branch, so it still
+	receives jars, just later than the shops that really sell it.  When the
+	whole chain sells the jar under :data:`MIN_HISTORY_RATE`, every branch is
+	planned at 1 and the jars are levelled by count.  Only a caller that passes a
+	raw ``rate`` of 0 for every branch gets the by-count fallback from here, and
+	a branch with a raw 0 beside a branch with a positive rate gets nothing.
+	``stock`` may be negative (a branch below its cafe buffer): it is simply the
+	lowest cover and is served first.
 	"""
 	keys = sorted(str(k) for k in (entries or {}))
 	out = {key: 0 for key in keys}
@@ -415,8 +423,16 @@ def build_branch_item_row(
 	reserved: Any = 0,
 	incoming: Any = 0,
 	outgoing: Any = 0,
+	demand: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
 	"""One jar, at one branch: what is there, what sells, what it needs.
+
+	``demand`` is this branch x jar's entry from ``services/demand_rates`` (in-stock
+	rate split into retail and cafe, plus the cafe buffer).  When given,
+	``sells_per_day`` *is* its ``planning_rate`` (retail + cafe) and the extra
+	figures travel beside it; the buffer is jars held back on the shelf for a
+	cafe order, so it is added to what the branch needs.  Without it the row is
+	the old ``qty_sold / sales_days`` one.
 
 	``send_now`` / ``short_by`` / ``available_at_source`` are filled in later by
 	:func:`apply_allocation`, because what this branch receives is not knowable
@@ -441,16 +457,25 @@ def build_branch_item_row(
 	incoming_value = max(0.0, to_float(incoming, 0.0))
 	outgoing_value = max(0.0, to_float(outgoing, 0.0))
 	on_hand_value = shelf_value - reserved_value
-	rate = sells_per_day(qty_sold=qty_sold, sales_days=sales_days)
+	if demand:
+		rate = round(max(0.0, to_float(demand.get("planning_rate"), 0.0)), RATE_PRECISION)
+		buffer_value = max(0.0, to_float(demand.get("cafe_buffer"), 0.0))
+	else:
+		rate = sells_per_day(qty_sold=qty_sold, sales_days=sales_days)
+		buffer_value = 0.0
 	# Same rule as :func:`suggested_qty`, against the free stock: jars already
 	# sold are owed on top of the cover target.  The negative floor applies to
 	# the Bin (a counting error), not to the reservation: a branch holding 3
-	# with 5 sold really is 2 jars short.
-	deficit = to_float(rate, 0.0) * to_float(cover_days, 0.0) - (
-		countable(shelf_value) - reserved_value + incoming_value - outgoing_value
+	# with 5 sold really is 2 jars short.  (Unlike :func:`level_stock`, the
+	# Bin is floored first here: ``suggested_qty`` is the production signal
+	# and keeps its established contract.)
+	deficit = (
+		to_float(rate, 0.0) * to_float(cover_days, 0.0)
+		+ buffer_value
+		- (countable(shelf_value) - reserved_value + incoming_value - outgoing_value)
 	)
 	suggested = 0 if deficit <= QTY_EPSILON else int(math.ceil(deficit - QTY_EPSILON))
-	return {
+	row = {
 		"item_code": str(item.get("item_code") or ""),
 		"item_name": str(item.get("item_name") or item.get("item_code") or ""),
 		"stock_uom": str(item.get("stock_uom") or ""),
@@ -477,16 +502,46 @@ def build_branch_item_row(
 		"move_out": [],
 		"cover_after_days": None,
 	}
+	if demand:
+		# Additive: older clients ignore these, ``sells_per_day`` stays the
+		# figure the screen shows.
+		row["retail_rate"] = round(to_float(demand.get("retail_rate"), 0.0), RATE_PRECISION)
+		row["cafe_rate"] = round(to_float(demand.get("cafe_rate"), 0.0), RATE_PRECISION)
+		row["cafe_buffer"] = buffer_value
+		row["in_stock_days"] = int(to_float(demand.get("in_stock_days"), 0.0))
+	return row
+
+
+def cafe_buffer(row: Mapping[str, Any]) -> float:
+	"""Jars the branch keeps on the shelf for a typical cafe order (0 if none)."""
+	return max(0.0, to_float(row.get("cafe_buffer"), 0.0))
 
 
 def level_stock(row: Mapping[str, Any]) -> float:
 	"""What the branch will hold once what is already coming arrives.
 
-	Free shelf (negative Bin floored, sold-not-dispatched jars taken off) plus
-	pending handovers in, less pending handovers out.  This is the figure
-	every branch is evened out on.
+	``Bin - reserved - outgoing + incoming``, floored at 0 **once, on the final
+	figure**.  Flooring the Bin first (as :func:`physical_free` does, because a
+	branch cannot give away jars it does not have) hid a negative Bin from the
+	levelling: Bin -10 with 15 coming holds 5 jars, not 15.  This is the figure
+	every branch is evened out on, before the cafe buffer is held back.
 	"""
-	return physical_free(row) + max(0.0, to_float(row.get("incoming_qty"), 0.0))
+	return max(
+		0.0,
+		to_float(row.get("shelf_qty"), 0.0)
+		- max(0.0, to_float(row.get("reserved_qty"), 0.0))
+		- max(0.0, to_float(row.get("outgoing_qty"), 0.0))
+		+ max(0.0, to_float(row.get("incoming_qty"), 0.0)),
+	)
+
+
+def levelling_stock(row: Mapping[str, Any]) -> float:
+	"""The stock a branch is levelled on: :func:`level_stock` less its cafe buffer.
+
+	May be negative: a shop holding less than its cafe buffer is "below zero" and
+	is served first, so that it survives a cafe pull.
+	"""
+	return level_stock(row) - cafe_buffer(row)
 
 
 def physical_free(row: Mapping[str, Any]) -> float:
@@ -539,7 +594,7 @@ def apply_allocation(
 		present = {warehouse: rows[code] for warehouse, rows in rows_by_warehouse.items() if code in rows}
 		rates = planning_rates({warehouse: row["sells_per_day"] for warehouse, row in present.items()})
 		entries = {
-			warehouse: {"stock": level_stock(row), "rate": rates[warehouse]} for warehouse, row in present.items()
+			warehouse: {"stock": levelling_stock(row), "rate": rates[warehouse]} for warehouse, row in present.items()
 		}
 		granted = fill_to_equal_cover(entries, available)
 		for warehouse, rows in rows_by_warehouse.items():
@@ -564,7 +619,7 @@ def plan_branch_moves(
 	the factory's load (``level_stock + send_now``) is compared on **days of
 	cover**, and jars move from the shops above the common level to the shops
 	below it until all are equal.  This replaces "a branch gives only what it
-	holds above its own 21-day target", which never moved a jar when every
+	holds above its own cover target", which never moved a jar when every
 	shop was low (2026-11-30: Dokki on 13.8 days of Chocolate Hazelnut Large,
 	Nasr City on 4.1, and no move suggested).
 
@@ -590,7 +645,7 @@ def plan_branch_moves(
 		real_rate: dict[str, float] = {}
 		for warehouse, row in present.items():
 			row["spare_qty"] = 0
-			after[warehouse] = level_stock(row) + int(row.get("send_now") or 0)
+			after[warehouse] = levelling_stock(row) + int(row.get("send_now") or 0)
 			real_rate[warehouse] = max(0.0, to_float(row.get("sells_per_day"), 0.0))
 		rate = planning_rates(real_rate)
 		# A shop that neither sells the jar nor holds any takes no part in
@@ -608,7 +663,10 @@ def plan_branch_moves(
 			for warehouse in levelled:
 				row = present[warehouse]
 				surplus = after[warehouse] - rate[warehouse] * level
-				give = min(int(math.floor(surplus + QTY_EPSILON)), whole_jars(physical_free(row)))
+				give = min(
+					int(math.floor(surplus + QTY_EPSILON)),
+					whole_jars(physical_free(row) - cafe_buffer(row)),
+				)
 				if give > 0:
 					capacity[warehouse] = give
 					row["spare_qty"] = give
@@ -660,7 +718,10 @@ def plan_branch_moves(
 					moves.append(line)
 
 		for warehouse, row in present.items():
-			row["cover_after_days"] = days_of_cover(on_hand=after[warehouse], rate=real_rate[warehouse])
+			# Real jars on the shelf, buffer included.
+			row["cover_after_days"] = days_of_cover(
+				on_hand=after[warehouse] + cafe_buffer(row), rate=real_rate[warehouse]
+			)
 	return moves
 
 
@@ -717,12 +778,15 @@ def build_plan(
 	notice: str | None = None,
 	pending_moves: Mapping[tuple[str, str, str], Any] | None = None,
 	reserved: Mapping[tuple[str, str], Any] | None = None,
+	rates: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
 	"""The whole endpoint payload, from plain data.  No database, no frappe.
 
 	``on_hand`` and ``sold`` are keyed ``(warehouse, item_code)`` — the two
 	batched reads in ``api/replenishment.py`` produce exactly that shape.
-	``pending_moves`` is every pending handover into a branch, from the factory
+	``rates`` is ``services.demand_rates`` output keyed the same way; a branch x
+	jar found in it is planned on its ``planning_rate`` (a missing one on the old
+	``sold / sales_days`` rate).  ``pending_moves`` is every pending handover into a branch, from the factory
 	or from another branch (see :func:`split_pending`).
 
 	Every ``send_now`` line is directly the shape
@@ -755,6 +819,7 @@ def build_plan(
 				reserved=(reserved or {}).get((warehouse, str(item["item_code"]))),
 				incoming=branch_in.get((warehouse, str(item["item_code"]))),
 				outgoing=branch_out.get((warehouse, str(item["item_code"]))),
+				demand=(rates or {}).get((warehouse, str(item["item_code"]))),
 			)
 			for item in catalogue
 		}

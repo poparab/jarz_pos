@@ -75,6 +75,67 @@ class TestSubmitTransferCheck(unittest.TestCase):
 		self.assertEqual(out["stock_entry"], "MAT-1")
 
 
+class TestPendingPathCheck(unittest.TestCase):
+	"""2026-12-21: ``check_duplicates=1`` is honoured on the normal (pending handover)
+	path too, factory sends included, with the same reply shape as the direct path."""
+
+	def setUp(self):
+		self.finder = MagicMock(return_value=[])
+		self.create = MagicMock(return_value="HND-NEW")
+		self.claim = MagicMock(return_value=object())
+		for p in (
+			patch.object(transfer_api, "_", lambda m: m),
+			patch.object(transfer_api, "cint", lambda v: int(float(v or 0))),
+			patch.object(transfer_api, "_ensure_transfer_access"),
+			patch.object(transfer_api, "can_post_direct", return_value=False),
+			patch.object(svc, "touches_branch", return_value=True),
+			patch.object(svc, "factory_send_shortage", return_value=None),
+			patch.object(svc, "find_possible_duplicates", self.finder),
+			patch.object(svc, "create_manager_handover", self.create),
+			patch.object(transfer_api, "_claim_transfer", self.claim),
+			patch.object(transfer_api, "_record_transfer_claim"),
+			patch.object(transfer_api.frappe, "db", MagicMock()),
+			patch.object(transfer_api.frappe, "session", SimpleNamespace(user="m@x.com")),
+		):
+			p.start()
+			self.addCleanup(p.stop)
+		self.lines = [{"item_code": "JAR-M", "qty": 15}]
+
+	def _go(self, source="Finished Goods - J", **kw):
+		return transfer_api.submit_transfer(source, "Dokki - J", self.lines, **kw)
+
+	def test_absent_flag_is_unchanged_for_old_clients(self):
+		self.finder.return_value = [DUP]
+		out = self._go()
+		self.assertEqual(out, {"ok": True, "stock_entry": None, "handover": "HND-NEW", "pending": True})
+		self.finder.assert_not_called()
+
+	def test_factory_send_with_overlap_needs_confirmation_and_creates_nothing(self):
+		self.finder.return_value = [DUP]
+		out = self._go(check_duplicates=1)
+		self.assertEqual(out, {"ok": False, "needs_confirmation": True, "possible_duplicates": [DUP]})
+		self.create.assert_not_called()
+		self.claim.assert_not_called()
+
+	def test_branch_to_branch_pending_send_is_checked_too(self):
+		self.finder.return_value = [DUP]
+		out = self._go(source="Nasr - J", check_duplicates=1)
+		self.assertFalse(out["ok"])
+		self.assertEqual(("Nasr - J", "Dokki - J", ["JAR-M"]), self.finder.call_args.args)
+		self.create.assert_not_called()
+
+	def test_no_overlap_creates_the_handover(self):
+		out = self._go(check_duplicates=1)
+		self.assertEqual("HND-NEW", out["handover"])
+		self.create.assert_called_once()
+
+	def test_resend_with_zero_goes_ahead(self):
+		self.finder.return_value = [DUP]
+		out = self._go(check_duplicates=0)
+		self.assertTrue(out["ok"])
+		self.create.assert_called_once()
+
+
 class TestRespondCheck(unittest.TestCase):
 	def setUp(self):
 		self.doc = MagicMock()
