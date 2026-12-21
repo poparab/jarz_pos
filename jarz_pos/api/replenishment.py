@@ -1337,7 +1337,14 @@ def get_production_round(
 	branch_warehouses = [entry["warehouse"] for entry in branches]
 
 	stock = _resolve_stock(([source] if source else []) + branch_warehouses, item_codes)
-	weekly = _resolve_weekly_sales(branch_warehouses, item_codes, sales_from, sales_to, notices)
+	# Per-branch planning rates (in-stock days, cafes split, one-offs out); the
+	# weekly series is only read when that read fails.
+	rates = _demand.get_demand_rates(branch_warehouses, item_codes)
+	if rates:
+		weekly = {}
+	else:
+		notices.append("Demand rates could not be read; using the 8-week sales average.")
+		weekly = _resolve_weekly_sales(branch_warehouses, item_codes, sales_from, sales_to, notices)
 	factory_stock = {code: stock.get((source, code), 0.0) for code in item_codes} if source else {}
 	# Booked ship-from-factory orders hold part of that shelf already; the round
 	# must make enough to cover them AND the branches.
@@ -1382,6 +1389,7 @@ def get_production_round(
 		items=items,
 		branches=branches,
 		weekly_sales=weekly,
+		demand_rates=rates,
 		branch_stock=stock,
 		factory_stock=factory_stock,
 		boms=boms,

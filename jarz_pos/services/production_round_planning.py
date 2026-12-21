@@ -207,6 +207,24 @@ def par_level(*, avg: Any, sd: Any, cycle_days: Any, backup_days: Any) -> int:
 	return int(math.ceil(target - QTY_EPSILON))
 
 
+def rate_par_level(*, rate: Any, buffer: Any, cycle_days: Any, backup_days: Any) -> int:
+	"""Par from a per-day planning rate (``services/demand_rates``).
+
+	``ceil(max(rate * (cycle + backup), 3) + cafe_buffer)``.  The weekly-series
+	variability term is dropped on this path: the rate already excludes one-off
+	orders and splits cafes out, and the cafe buffer (a typical single cafe
+	order) is what covers their lumpiness, so keeping 1.28 * sd on top would
+	count the same swings twice.  A jar with no rate and no buffer has par 0.
+	"""
+	rate = max(0.0, to_float(rate, 0.0))
+	buffer = max(0.0, to_float(buffer, 0.0))
+	if rate <= QTY_EPSILON and buffer <= QTY_EPSILON:
+		return 0
+	cover = to_float(cycle_days, 0.0) + to_float(backup_days, 0.0)
+	target = max(rate * cover, float(MIN_PAR)) + buffer
+	return int(math.ceil(target - QTY_EPSILON))
+
+
 def fill_qty(*, par: Any, on_hand: Any) -> int:
 	"""Whole jars to bring the shelf up to ``par``; negative stock floored."""
 	deficit = to_float(par, 0.0) - countable(on_hand)
@@ -596,8 +614,14 @@ def build_item_row(
 	cycle_days: int,
 	backup_days: int,
 	sales_weeks: int,
+	demand_rates: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-	"""One jar across every branch: par, fill, batches, status."""
+	"""One jar across every branch: par, fill, batches, status.
+
+	With ``demand_rates`` a branch whose (warehouse, jar) has an entry uses its
+	``planning_rate`` and ``cafe_buffer``; any other branch falls back to the
+	weekly-series mean and sd.
+	"""
 	code = str(item.get("item_code") or "")
 	name = str(item.get("item_name") or code)
 	size = str(item.get("item_group") or "")
@@ -609,10 +633,20 @@ def build_item_row(
 	any_below = False
 	for branch in branches:
 		warehouse = str(branch.get("warehouse") or "")
-		series = weekly_series(weekly_sales.get((warehouse, code)), sales_weeks)
-		avg, sd = mean_and_sd(series)
 		on_hand = to_float(branch_stock.get((warehouse, code)), 0.0)
-		par = par_level(avg=avg, sd=sd, cycle_days=cycle_days, backup_days=backup_days)
+		rates = (demand_rates or {}).get((warehouse, code))
+		if rates:
+			avg = to_float(rates.get("planning_rate"), 0.0) * 7.0
+			par = rate_par_level(
+				rate=rates.get("planning_rate"),
+				buffer=rates.get("cafe_buffer"),
+				cycle_days=cycle_days,
+				backup_days=backup_days,
+			)
+		else:
+			series = weekly_series(weekly_sales.get((warehouse, code)), sales_weeks)
+			avg, sd = mean_and_sd(series)
+			par = par_level(avg=avg, sd=sd, cycle_days=cycle_days, backup_days=backup_days)
 		fill = fill_qty(par=par, on_hand=on_hand)
 		below = is_below_backup(on_hand=on_hand, avg=avg, backup_days=backup_days)
 		total_avg += avg
@@ -702,8 +736,12 @@ def build_production_round(
 	alternatives: Mapping[str, Sequence[str]],
 	item_meta: Mapping[str, Mapping[str, Any]],
 	notices: Sequence[str] | None = None,
+	demand_rates: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
 	"""The whole ``get_production_round`` payload, from plain data.
+
+	``demand_rates`` (``services/demand_rates.get_demand_rates``) replaces the
+	weekly series per branch x jar when given and non-empty.
 
 	``weekly_sales`` is ``{(warehouse, item_code): {week_index: qty}}`` and
 	``branch_stock`` is ``{(warehouse, item_code): raw qty}``.  ``branches``

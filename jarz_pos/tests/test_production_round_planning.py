@@ -419,6 +419,69 @@ class TestMaterialRows(unittest.TestCase):
 		self.assertEqual(0.0, rows["EGG"]["missing"])
 
 
+class TestRatePar(unittest.TestCase):
+	def test_par_is_rate_times_cover_plus_cafe_buffer(self):
+		# 3/day x (14 + 7) = 63, + a 24-jar cafe order on the shelf.
+		self.assertEqual(87, rp.rate_par_level(rate=3, buffer=24, cycle_days=14, backup_days=7))
+
+	def test_slow_jar_gets_the_minimum_par(self):
+		self.assertEqual(3, rp.rate_par_level(rate=0.05, buffer=0, cycle_days=14, backup_days=7))
+
+	def test_no_rate_no_buffer_is_zero(self):
+		self.assertEqual(0, rp.rate_par_level(rate=0, buffer=0, cycle_days=14, backup_days=7))
+
+	def test_rounds_up(self):
+		self.assertEqual(22, rp.rate_par_level(rate=1.01, buffer=0, cycle_days=14, backup_days=7))
+
+
+class TestBuildWithDemandRates(unittest.TestCase):
+	NASR, DOKKI = "Nasr city - J", "Dokki - J"
+	ITEM = {"item_code": "TIRA-M", "item_name": "Tiramisu Medium", "item_group": "Medium"}
+
+	def _row(self, **kw):
+		params = dict(
+			branches=[{"warehouse": self.NASR, "branch": "Nasr"}, {"warehouse": self.DOKKI, "branch": "Dokki"}],
+			weekly_sales={(self.NASR, "TIRA-M"): {i: 7 for i in range(8)}, (self.DOKKI, "TIRA-M"): {i: 7 for i in range(8)}},
+			branch_stock={},
+			factory_on_hand=0,
+			batch_sizes={"Medium": 120},
+			cycle_days=14,
+			backup_days=7,
+			sales_weeks=8,
+		)
+		params.update(kw)
+		return rp.build_item_row(self.ITEM, **params)
+
+	def test_rates_replace_the_weekly_series(self):
+		rates = {(self.NASR, "TIRA-M"): {"planning_rate": 4.0, "cafe_buffer": 10},
+		         (self.DOKKI, "TIRA-M"): {"planning_rate": 2.0, "cafe_buffer": 0}}
+		row = self._row(demand_rates=rates)
+		nasr, dokki = row["branches"]
+		self.assertEqual(94, nasr["par"])  # 4 x 21 + 10
+		self.assertEqual(42, dokki["par"])
+		self.assertEqual(28.0, nasr["weekly_sales"])
+		self.assertEqual(136, row["total_fill"])
+		# Old path would give 21 x 1/day = 21 each.
+		self.assertEqual(42, self._row()["total_fill"])
+
+	def test_branch_missing_from_rates_falls_back(self):
+		rates = {(self.NASR, "TIRA-M"): {"planning_rate": 4.0, "cafe_buffer": 0}}
+		row = self._row(demand_rates=rates)
+		self.assertEqual(84, row["branches"][0]["par"])
+		self.assertEqual(21, row["branches"][1]["par"])
+
+	def test_empty_rates_is_the_old_path(self):
+		self.assertEqual(self._row(demand_rates={})["total_fill"], self._row()["total_fill"])
+
+	def test_factory_netting_and_quarter_batches_still_apply(self):
+		rates = {(self.NASR, "TIRA-M"): {"planning_rate": 4.0, "cafe_buffer": 0},
+		         (self.DOKKI, "TIRA-M"): {"planning_rate": 4.0, "cafe_buffer": 0}}
+		row = self._row(demand_rates=rates, factory_on_hand=60)
+		self.assertEqual(168, row["total_fill"])
+		self.assertEqual(108, row["net_need"])
+		self.assertEqual((1.0, 120), (row["batches"], row["jars"]))
+
+
 class TestBuildProductionRound(unittest.TestCase):
 	NASR, DOKKI = "Nasr city - J", "Dokki - J"
 	ITEMS = [

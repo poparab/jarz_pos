@@ -78,6 +78,7 @@ def _build_suggestion(
 	context: dict[str, Any],
 	on_hand: float,
 	capacity: dict[str, Any] | None,
+	demand_rate: float | None = None,
 ) -> dict[str, Any]:
 	season_multiplier = context["season"]["multiplier"]
 	thresholds = context["thresholds"]
@@ -86,9 +87,14 @@ def _build_suggestion(
 	# jarz_days_of_stock: that stored field bakes in whatever season was active
 	# when the weekly job last ran, and writes 999 for anything that never sold.
 	velocity_60d = float(row.get("velocity_60d") or 0)
+	# Jars plan from ``services/demand_rates`` (28 days, in-stock days, one-off
+	# orders out) summed over the branches; the stored 60-day average lags a
+	# growing business and counts stock-out days as zero.  Everything else, and a
+	# jar the rates did not cover, keeps the stored velocity.
+	velocity = velocity_60d if demand_rate is None else float(demand_rate)
 	cover = planning.days_of_cover(
 		on_hand=on_hand,
-		velocity=velocity_60d,
+		velocity=velocity,
 		season_multiplier=season_multiplier,
 	)
 	status = planning.status_for_days_of_cover(cover, **thresholds)
@@ -101,7 +107,7 @@ def _build_suggestion(
 	bom_qty = float(row.get("bom_qty") or 1)
 	batches = planning.suggested_batches(
 		target_days=target_days,
-		velocity=velocity_60d,
+		velocity=velocity,
 		season_multiplier=season_multiplier,
 		on_hand=on_hand,
 		bom_yield=bom_qty,
@@ -121,7 +127,8 @@ def _build_suggestion(
 		"velocity_trend": row.get("velocity_trend"),
 		"velocity_updated_on": row.get("velocity_updated_on"),
 		"season_multiplier": season_multiplier,
-		"effective_velocity": velocity_60d * season_multiplier,
+		"effective_velocity": velocity * season_multiplier,
+		"velocity_source": "velocity_60d" if demand_rate is None else "demand_rates",
 		"target_days": target_days,
 		"target_days_source": target_source,
 		"days_of_cover": cover,
@@ -135,6 +142,42 @@ def _build_suggestion(
 		"can_make_now_batches": (capacity or {}).get("can_make_now_batches"),
 		"limiting_component": (capacity or {}).get("limiting_component"),
 	}
+
+
+def _jar_demand(rows: list[dict[str, Any]], company: str) -> tuple[dict[str, float], list[str]]:
+	"""``({jar item_code: company-wide planning rate}, branch warehouses)``.
+
+	Sums ``demand_rates`` ``planning_rate`` over the selling branch warehouses.
+	Fails soft to ``({}, [])``: the board then keeps ``velocity_60d``.
+	"""
+	try:
+		from jarz_pos.api import replenishment as repl
+		from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS
+		from jarz_pos.services import demand_rates
+
+		jars = [r["item_code"] for r in rows if r.get("item_group") in FINISHED_GOODS_GROUPS]
+		if not jars:
+			return {}, []
+		warehouse_rows = repl._resolve_warehouse_rows(company)
+		source = repl._resolve_source_warehouse(None, warehouse_rows, company)
+		branches = repl.plan.select_selling_warehouses(
+			warehouse_rows,
+			source_warehouse=source,
+			also_excluded=repl.is_non_sellable_warehouse,
+			branch_labels=repl._resolve_branch_labels(),
+		)
+		warehouses = [b["warehouse"] for b in branches]
+		rates = demand_rates.get_demand_rates(warehouses, jars)
+		if not rates:
+			return {}, warehouses
+		totals: dict[str, float] = {code: 0.0 for code in jars}
+		for (_warehouse, code), entry in rates.items():
+			if code in totals:
+				totals[code] += float(entry.get("planning_rate") or 0)
+		return totals, warehouses
+	except Exception:
+		frappe.log_error(title="JARZ Production Board - demand rates failed", message=frappe.get_traceback())
+		return {}, []
 
 
 def _summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -203,6 +246,7 @@ def get_production_suggestions(
 	rows = planning.exclude_phantom_rows(planning._resolve_producible_rows(company, search))
 	on_hand_map = planning._resolve_on_hand_map([r["item_code"] for r in rows])
 	capacity_map = planning.build_capacity_map(rows, company) if want_capacity else {}
+	jar_rates, branch_warehouses = _jar_demand(rows, company)
 
 	items = [
 		_build_suggestion(
@@ -210,6 +254,7 @@ def get_production_suggestions(
 			context=context,
 			on_hand=on_hand_map.get(row["item_code"], 0.0),
 			capacity=capacity_map.get(row["item_code"]),
+			demand_rate=jar_rates.get(row["item_code"]),
 		)
 		for row in rows
 	]
@@ -232,6 +277,7 @@ def get_production_suggestions(
 		"capacity_included": want_capacity,
 		"items": items,
 		"summary": _summarize(items),
+		"size_mix_14d": _size_mix(rows, branch_warehouses),
 	}
 
 	try:
@@ -244,6 +290,15 @@ def get_production_suggestions(
 	# as confirmed demand per item. Added on the way OUT, never cached: a booking
 	# must show on the next read, not after the cache expires (feature factory-desk).
 	return _factory_desk.with_b2b_demand(_apply_status_filter(payload, status))
+
+
+def _size_mix(rows: list[dict[str, Any]], branch_warehouses: list[str]) -> list[dict[str, Any]]:
+	"""Sold vs made by jar size, last 14 completed days (additive field)."""
+	from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS
+	from jarz_pos.services import size_mix
+
+	size_of = {r["item_code"]: r["item_group"] for r in rows if r.get("item_group") in FINISHED_GOODS_GROUPS}
+	return size_mix.load_size_mix(branch_warehouses, size_of) if branch_warehouses else []
 
 
 def _apply_status_filter(payload: dict[str, Any], status: str | None) -> dict[str, Any]:

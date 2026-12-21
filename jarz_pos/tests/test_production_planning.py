@@ -8,6 +8,34 @@ of the API layer.
 import unittest
 
 
+class TestBoardUsesDemandRate(unittest.TestCase):
+	CONTEXT = {
+		"season": {"multiplier": 1.0},
+		"thresholds": {"critical_days": 3, "watch_days": 7, "overstock_days": 30},
+		"default_target_days": 14,
+	}
+	ROW = {"item_code": "TIRA-M", "item_name": "Tiramisu Medium", "item_group": "Medium",
+	       "velocity_60d": 10.0, "bom_qty": 120}
+
+	def _suggest(self, **kw):
+		from jarz_pos.api import production as api
+
+		return api._build_suggestion(dict(self.ROW), context=self.CONTEXT, on_hand=0.0, capacity=None, **kw)
+
+	def test_jar_rate_replaces_velocity_60d(self):
+		old = self._suggest()
+		new = self._suggest(demand_rate=20.0)
+		self.assertEqual("velocity_60d", old["velocity_source"])
+		self.assertEqual("demand_rates", new["velocity_source"])
+		self.assertEqual(10.0, new["velocity_60d"])  # the stored field stays visible
+		self.assertEqual(20.0, new["effective_velocity"])
+		self.assertEqual(2, old["suggested_batches"])  # ceil(140 / 120)
+		self.assertEqual(3, new["suggested_batches"])  # ceil(280 / 120)
+
+	def test_zero_rate_is_a_real_answer(self):
+		self.assertEqual(0, self._suggest(demand_rate=0.0)["suggested_batches"])
+
+
 class TestSuggestedBatches(unittest.TestCase):
 	def _call(self, **kwargs):
 		from jarz_pos.services.production_planning import suggested_batches
