@@ -221,8 +221,8 @@ def evaluate_pin_write(
 	know better than the pin a customer's phone sent. It never replaces a
 	``courier_*`` or ``manual_override`` pin, and only when the coordinates
 	actually change (re-saving the same point must not relabel its source).
-	Only whitelisted POS endpoints pass it; backfills, the short-link job and the
-	Woo lane never do. The stored source stays ``pos_link`` and the rank written
+	Only whitelisted POS endpoints pass it, directly or through the short-link job
+	they queue; backfills and the Woo lane never do. The stored source stays ``pos_link`` and the rank written
 	is the incoming one, so the ladder is not otherwise touched.
 	"""
 	name = str(address_name or "").strip()
@@ -656,9 +656,10 @@ def resolve_address_from_link(
 ) -> dict[str, Any]:
 	"""Parse a Maps link and, if it yields coordinates, pin the Address.
 
-	``staff_correction`` is forwarded to :func:`set_address_pin`; the short-link
-	job it may queue never receives it (a background redirect fetch is not an
-	explicit staff edit).
+	``staff_correction`` is forwarded to :func:`set_address_pin`, including through
+	the short-link job this may queue: staff pasting a short link made the same
+	explicit edit as staff pasting a long one, only the redirect fetch is deferred.
+	Dropping it there refused the pin with nobody left to tell.
 
 	A short link (``maps.app.goo.gl/...``) carries no coordinates until it is
 	expanded over HTTP, so it is queued for a background worker and reported as
@@ -675,7 +676,9 @@ def resolve_address_from_link(
 	parsed = geo.parse_maps_link(link)
 	if not parsed:
 		if geo.is_short_maps_link(link):
-			enqueued = enqueue_short_link_resolution(name, link, source=source)
+			enqueued = enqueue_short_link_resolution(
+				name, link, source=source, staff_correction=staff_correction
+			)
 			return {
 				"success": True,
 				"accepted": False,
@@ -723,7 +726,13 @@ def resolve_address_from_link(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def enqueue_short_link_resolution(address_name: str, url: str, *, source: str = geo.SOURCE_POS_LINK) -> bool:
+def enqueue_short_link_resolution(
+	address_name: str,
+	url: str,
+	*,
+	source: str = geo.SOURCE_POS_LINK,
+	staff_correction: bool = False,
+) -> bool:
 	"""Queue the HTTP redirect resolve. Returns whether it was queued.
 
 	Never resolved inline. ``expand_short_link`` blocks on the network, and a
@@ -738,6 +747,7 @@ def enqueue_short_link_resolution(address_name: str, url: str, *, source: str = 
 			address_name=str(address_name or "").strip(),
 			url=str(url or "").strip(),
 			source=source,
+			staff_correction=bool(staff_correction),
 		)
 		return True
 	except Exception:
@@ -745,12 +755,20 @@ def enqueue_short_link_resolution(address_name: str, url: str, *, source: str = 
 		return False
 
 
-def resolve_short_link_job(address_name: str, url: str, source: str = geo.SOURCE_POS_LINK) -> dict[str, Any]:
+def resolve_short_link_job(
+	address_name: str,
+	url: str,
+	source: str = geo.SOURCE_POS_LINK,
+	staff_correction: bool = False,
+) -> dict[str, Any]:
 	"""Background worker: expand a short link, then pin the Address.
 
 	Runs in a queue, so the HTTP round-trip is fine here. Never raises — a
 	shortener being down must not fill the Error Log with tracebacks from a
 	retryable job.
+
+	``staff_correction`` is True only when an explicit staff edit queued the job;
+	the default keeps backfills on the plain ladder.
 	"""
 	name = str(address_name or "").strip()
 	link = str(url or "").strip()
@@ -785,6 +803,7 @@ def resolve_short_link_job(address_name: str, url: str, source: str = geo.SOURCE
 			longitude=longitude,
 			source=source,
 			accuracy_m=geo.accuracy_for_precision(precision),
+			staff_correction=staff_correction,
 		)
 	except Exception as exc:
 		frappe.log_error(frappe.get_traceback(), f"geo_resolution: short link pin failed for {name}")

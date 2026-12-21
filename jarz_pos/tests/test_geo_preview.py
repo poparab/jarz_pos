@@ -526,7 +526,17 @@ class TestSwappedBarePair(_ReferenceTestBase):
 					self.service.resolve_address_from_link("ADDR-1", "30.0444, 31.2357", staff_correction=asked)
 				self.assertIs(write.call_args.kwargs["staff_correction"], asked)
 
-	def test_the_background_pin_job_never_passes_staff_correction(self):
+	def test_a_short_link_carries_staff_correction_into_the_queued_job(self):
+		for asked in (True, False):
+			with self.subTest(asked=asked):
+				with patch.object(self.service.frappe, "enqueue", MagicMock(), create=True) as enqueue:
+					result = self.service.resolve_address_from_link(
+						"ADDR-1", "https://maps.app.goo.gl/aBcDeF123", staff_correction=asked
+					)
+				self.assertEqual(result["reason"], "short_link_pending")
+				self.assertIs(enqueue.call_args.kwargs["staff_correction"], asked)
+
+	def test_the_background_pin_job_corrects_only_when_staff_queued_it(self):
 		with (
 			patch.object(
 				self.service.geo,
@@ -539,7 +549,11 @@ class TestSwappedBarePair(_ReferenceTestBase):
 			patch.object(self.service.frappe, "db", MagicMock()),
 		):
 			self.service.resolve_short_link_job("ADDR-1", "https://maps.app.goo.gl/aBcDeF123")
-		self.assertNotIn("staff_correction", write.call_args.kwargs)
+			self.assertIs(write.call_args.kwargs["staff_correction"], False)
+			self.service.resolve_short_link_job(
+				"ADDR-1", "https://maps.app.goo.gl/aBcDeF123", staff_correction=True
+			)
+			self.assertIs(write.call_args.kwargs["staff_correction"], True)
 
 	def test_swap_decision_never_raises(self):
 		with patch.object(self.service, "territory_reference_points", side_effect=RuntimeError("db down")):
