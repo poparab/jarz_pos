@@ -39,6 +39,13 @@ import frappe
 # so neither can be - or needs to be - gated on a build number.
 GATED_PLATFORM = "android"
 
+# iOS is gated by its OWN fields (minimum_ios_build / latest_ios_build /
+# ios_download_url, and mobile_*_ios_* on Jarz POS Settings) and only once the
+# iOS minimum is > 0. Empty / 0 = never block iOS, so this is inert until
+# someone fills the values in. Nothing in the Android CI publish path
+# (publish_android_release) ever reads or writes them.
+IOS_PLATFORM = "ios"
+
 DEFAULT_DOWNLOAD_PATH = "/pos/download/"
 
 # Headers the app stamps on every request.
@@ -148,6 +155,42 @@ def _download_url() -> str:
 	return base + DEFAULT_DOWNLOAD_PATH
 
 
+def _pos_ios_values() -> dict[str, Any]:
+	"""iOS floor for the POS app, from Jarz POS Settings. Fails open to 0 / ''."""
+	return {
+		"minimum": _settings_int("mobile_minimum_ios_build"),
+		"latest": _settings_int("mobile_latest_ios_build"),
+		"url": _settings_str("mobile_ios_download_url"),
+	}
+
+
+def _app_ios_values(app: str) -> dict[str, Any]:
+	"""iOS floor for Staff / Studio / Courier, from their release row.
+
+	Read in its own query, apart from :func:`_app_row`, so a site that has not
+	migrated the new columns yet still gates Android exactly as before: the
+	failed read here only costs the (empty) iOS values.
+	"""
+	empty = {"minimum": 0, "latest": 0, "url": ""}
+	if app not in KNOWN_APPS:
+		return empty
+	try:
+		row = frappe.db.get_value(
+			APP_RELEASE_DOCTYPE,
+			app,
+			["minimum_ios_build", "latest_ios_build", "ios_download_url"],
+			as_dict=True,
+		)
+	except Exception:
+		return empty
+	row = row or {}
+	return {
+		"minimum": _as_build_number(row.get("minimum_ios_build")) or 0,
+		"latest": _as_build_number(row.get("latest_ios_build")) or 0,
+		"url": str(row.get("ios_download_url") or "").strip(),
+	}
+
+
 def _normalize_platform(platform: Any) -> str:
 	return str(platform or "").strip().lower()
 
@@ -193,10 +236,46 @@ def _app_download_url(app: str, row: dict[str, Any] | None) -> str:
 	return f"{base}/{app}/download/"
 
 
+def _ios_requirement(
+	app: str, current_build: int | None, ios: dict[str, Any], message: str
+) -> dict[str, Any]:
+	"""Same response shape as Android, driven by the iOS values.
+
+	``gated`` is only true once an iOS floor or latest build has been set; until
+	then an iOS client sees the ungated answer. ``download_url`` carries the App
+	Store / TestFlight link (empty when none is configured - there is no
+	sensible iOS default page, and the Android APK page would be wrong).
+	"""
+	minimum_build = ios["minimum"]
+	latest_build = ios["latest"]
+	gated = bool(minimum_build or latest_build)
+	update_required = bool(minimum_build and current_build and current_build < minimum_build)
+	update_available = bool(latest_build and current_build and current_build < latest_build)
+	return {
+		"ok": True,
+		"app": app,
+		"platform": IOS_PLATFORM,
+		"gated": gated,
+		"current_build": current_build,
+		"minimum_build": minimum_build,
+		"latest_build": latest_build,
+		"update_required": update_required,
+		"update_available": update_available,
+		"download_url": ios["url"],
+		"message": message,
+	}
+
+
 def _resolve_app_requirement(app: str, platform: Any, build_number: Any) -> dict[str, Any]:
 	normalized_platform = _normalize_platform(platform)
 	current_build = _as_build_number(build_number)
 	row = _app_row(app)
+
+	if normalized_platform == IOS_PLATFORM and app in KNOWN_APPS:
+		ios = _app_ios_values(app)
+		return _ios_requirement(
+			app, current_build, ios, str((row or {}).get("force_update_message") or "").strip()
+		)
 
 	minimum_build = _as_build_number((row or {}).get("minimum_android_build")) or 0
 	latest_build = _as_build_number((row or {}).get("latest_android_build")) or 0
@@ -233,6 +312,11 @@ def resolve_requirement(platform: Any, build_number: Any, app: Any = None) -> di
 
 	normalized_platform = _normalize_platform(platform)
 	current_build = _as_build_number(build_number)
+
+	if normalized_platform == IOS_PLATFORM:
+		return _ios_requirement(
+			POS_APP, current_build, _pos_ios_values(), _settings_str("mobile_force_update_message")
+		)
 
 	minimum_build = _settings_int("mobile_minimum_android_build")
 	latest_build = _settings_int("mobile_latest_android_build")
@@ -321,6 +405,7 @@ def _refuse_stale_build(
 	minimum_build: int,
 	app: str | None = None,
 	row: dict[str, Any] | None = None,
+	download_url_override: str | None = None,
 ) -> None:
 	"""Answer 426 with everything the client needs to self-heal.
 
@@ -340,6 +425,9 @@ def _refuse_stale_build(
 			or f"This app version ({build_number}) is out of date. Install build {minimum_build} or newer to continue."
 		)
 		download_url = _download_url()
+	if download_url_override is not None:
+		# iOS: the App Store / TestFlight link (may be empty), never the APK page.
+		download_url = download_url_override
 	frappe.local.response["http_status_code"] = UPGRADE_REQUIRED_STATUS
 	frappe.local.response["update_required"] = True
 	frappe.local.response["minimum_build"] = minimum_build
@@ -363,6 +451,7 @@ def before_request() -> None:
 	"""
 	app = None
 	app_row = None
+	url_override: str | None = None
 	try:
 		request = getattr(frappe.local, "request", None)
 		if request is None:
@@ -373,6 +462,7 @@ def before_request() -> None:
 			return
 
 		declared_app = _normalize_app(headers.get(APP_HEADER))
+		request_platform = _normalize_platform(headers.get(PLATFORM_HEADER))
 		if declared_app and declared_app != POS_APP:
 			# Staff / Studio / Courier: judged against their own row only, never
 			# against the POS floor.
@@ -381,12 +471,20 @@ def before_request() -> None:
 			build_number = _as_build_number(headers.get(APP_BUILD_HEADER))
 			if build_number is None:
 				return
-			if _normalize_platform(headers.get(PLATFORM_HEADER)) != GATED_PLATFORM:
+			if request_platform == IOS_PLATFORM:
+				ios = _app_ios_values(declared_app)
+				minimum_build = ios["minimum"]
+				if not minimum_build or build_number >= minimum_build:
+					return
+				app_row = _app_row(declared_app)
+				url_override = ios["url"]
+			elif request_platform != GATED_PLATFORM:
 				return
-			app_row = _app_row(declared_app)
-			minimum_build = _as_build_number((app_row or {}).get("minimum_android_build")) or 0
-			if not minimum_build or build_number >= minimum_build:
-				return
+			else:
+				app_row = _app_row(declared_app)
+				minimum_build = _as_build_number((app_row or {}).get("minimum_android_build")) or 0
+				if not minimum_build or build_number >= minimum_build:
+					return
 			if _requested_method() in _GATE_EXEMPT_METHODS:
 				return
 			app = declared_app
@@ -397,12 +495,18 @@ def before_request() -> None:
 				# Either way there is nothing to compare and nobody to tell.
 				return
 
-			if _normalize_platform(headers.get(PLATFORM_HEADER)) != GATED_PLATFORM:
+			if request_platform == IOS_PLATFORM:
+				ios = _pos_ios_values()
+				minimum_build = ios["minimum"]
+				if not minimum_build or build_number >= minimum_build:
+					return
+				url_override = ios["url"]
+			elif request_platform != GATED_PLATFORM:
 				return
-
-			minimum_build = _settings_int("mobile_minimum_android_build")
-			if not minimum_build or build_number >= minimum_build:
-				return
+			else:
+				minimum_build = _settings_int("mobile_minimum_android_build")
+				if not minimum_build or build_number >= minimum_build:
+					return
 
 			if _requested_method() in _GATE_EXEMPT_METHODS:
 				return
@@ -410,7 +514,7 @@ def before_request() -> None:
 		# Any failure deciding => let the request through.
 		return
 
-	_refuse_stale_build(build_number, minimum_build, app, app_row)
+	_refuse_stale_build(build_number, minimum_build, app, app_row, url_override)
 
 
 class ReleasePublishRefused(Exception):

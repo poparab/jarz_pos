@@ -113,6 +113,10 @@
   "mobile_force_update_message",
   "mobile_fast_update_roles",
   "mobile_fast_force_restart",
+  "mobile_ios_section",
+  "mobile_minimum_ios_build",
+  "mobile_latest_ios_build",
+  "mobile_ios_download_url",
   "roster_section",
   "roster_enforce_checkin",
   "roster_default_standard_hours",
@@ -856,6 +860,31 @@
    "fieldtype": "Check",
    "label": "Force restart on fast channel",
    "description": "Fast-channel devices must restart as soon as a patch is downloaded."
+  },
+  {
+   "fieldname": "mobile_ios_section",
+   "fieldtype": "Section Break",
+   "label": "Mobile App Releases - iOS"
+  },
+  {
+   "fieldname": "mobile_minimum_ios_build",
+   "fieldtype": "Int",
+   "label": "Minimum iOS Build",
+   "non_negative": 1,
+   "description": "iOS builds below this number are blocked with the update screen. 0 or empty = iOS is never blocked. Never touched by the Android CI publish path."
+  },
+  {
+   "fieldname": "mobile_latest_ios_build",
+   "fieldtype": "Int",
+   "label": "Latest iOS Build",
+   "non_negative": 1,
+   "description": "Newest iOS build. Devices below it see a dismissible 'update available' nudge. 0 hides the nudge."
+  },
+  {
+   "fieldname": "mobile_ios_download_url",
+   "fieldtype": "Data",
+   "label": "App Store / TestFlight link",
+   "description": "Where the update button sends iOS users."
   },
   {
    "fieldname": "roster_section",

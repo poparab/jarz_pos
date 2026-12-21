@@ -615,3 +615,105 @@ class TestNotificationPayloadContract(unittest.TestCase):
 			notification=message_kwargs["webpush"].notification,
 			fcm_options=message_kwargs["webpush"].fcm_options,
 		)
+
+	def _apns_messaging(self):
+		ns = lambda **kwargs: SimpleNamespace(**kwargs)  # noqa: E731
+		return SimpleNamespace(
+			Message=Mock(side_effect=lambda **kwargs: SimpleNamespace(token=kwargs["token"], kwargs=kwargs)),
+			AndroidConfig=Mock(side_effect=ns),
+			AndroidNotification=Mock(side_effect=ns),
+			Notification=Mock(side_effect=ns),
+			APNSConfig=Mock(side_effect=ns),
+			APNSPayload=Mock(side_effect=lambda aps, **custom: SimpleNamespace(aps=aps, custom=custom)),
+			Aps=Mock(side_effect=ns),
+			ApsAlert=Mock(side_effect=ns),
+			send=Mock(return_value="message-id"),
+		)
+
+	def _send(self, fake_messaging, tokens, data_payload, platforms=None):
+		from jarz_pos.api import notifications
+
+		with (
+			patch.object(notifications, "_initialize_firebase_app", return_value=True),
+			patch.object(notifications, "messaging", fake_messaging, create=True),
+			patch.object(notifications.frappe, "logger", return_value=SimpleNamespace(info=Mock())),
+			patch.object(notifications.frappe, "log_error"),
+		):
+			return notifications._send_fcm_notifications(tokens, data_payload, platforms)
+
+	def test_apns_alert_added_for_new_invoice_with_named_sound_and_data(self):
+		from jarz_pos.api import notifications
+
+		fake = self._apns_messaging()
+		data_payload = {
+			"type": "new_invoice",
+			"invoice_id": "SINV-0003",
+			"title": "New Order: Walk-in",
+			"body": "Nasr City | Total: 100.00 | Latte x 1",
+		}
+		result = self._send(fake, ["ios-token"], data_payload, {"ios-token": "ios"})
+
+		self.assertTrue(result["ok"])
+		kwargs = fake.Message.call_args.kwargs
+		apns = kwargs["apns"]
+		self.assertEqual(apns.headers["apns-priority"], "10")
+		self.assertEqual(apns.payload.aps.alert.title, "New Order: Walk-in")
+		self.assertEqual(apns.payload.aps.alert.body, "Nasr City | Total: 100.00 | Latte x 1")
+		self.assertEqual(apns.payload.aps.sound, notifications.APNS_ORDER_ALERT_SOUND)
+		self.assertEqual(apns.payload.aps.sound, "order_alert.caf")
+		self.assertTrue(apns.payload.aps.mutable_content)
+		self.assertFalse(hasattr(apns.payload.aps, "badge"))
+		self.assertEqual(apns.payload.custom, kwargs["data"])
+
+	def test_apns_default_sound_for_other_types(self):
+		fake = self._apns_messaging()
+		self._send(fake, ["t"], {"type": "shift_started", "invoice_id": ""}, {"t": "ios"})
+		apns = fake.Message.call_args.kwargs["apns"]
+		self.assertEqual(apns.payload.aps.sound, "default")
+
+	def test_apns_silent_type_uses_content_available_and_priority_5(self):
+		from jarz_pos.api import notifications
+
+		fake = self._apns_messaging()
+		with patch.object(notifications, "APNS_SILENT_TYPES", frozenset({"refresh"})):
+			self._send(fake, ["t"], {"type": "refresh"}, {"t": "ios"})
+		apns = fake.Message.call_args.kwargs["apns"]
+		self.assertEqual(apns.headers["apns-priority"], "5")
+		self.assertTrue(apns.payload.aps.content_available)
+		self.assertFalse(hasattr(apns.payload.aps, "alert"))
+
+	def test_android_message_has_no_apns_and_data_and_android_unchanged(self):
+		fake = self._apns_messaging()
+		data_payload = {"type": "new_invoice", "invoice_id": "SINV-0003", "title": "T", "body": "B"}
+		self._send(fake, ["a-token"], data_payload, {"a-token": "android"})
+		kwargs = fake.Message.call_args.kwargs
+		self.assertNotIn("apns", kwargs)
+		self.assertNotIn("notification", kwargs)
+		self.assertEqual(kwargs["android"].priority, "high")
+		self.assertFalse(hasattr(kwargs["android"], "notification"))
+		self.assertEqual({k: v for k, v in kwargs["data"].items() if k != "history_key"}, data_payload)
+
+	def test_web_and_unknown_platform_tokens_get_no_apns(self):
+		# Only native iOS app tokens get the APNs block; web (incl. iPhone web
+		# push) and legacy rows without a platform keep today's exact message.
+		for platform in ("web", "", None):
+			fake = self._apns_messaging()
+			platforms = {"w": platform} if platform is not None else None
+			self._send(fake, ["w"], {"type": "shift_started"}, platforms)
+			self.assertNotIn("apns", fake.Message.call_args.kwargs, platform)
+
+	def test_apns_missing_from_sdk_leaves_message_untouched(self):
+		fake = self._apns_messaging()
+		del fake.APNSConfig
+		result = self._send(fake, ["t"], {"type": "shift_started"})
+		self.assertTrue(result["ok"])
+		self.assertNotIn("apns", fake.Message.call_args.kwargs)
+
+	def test_apns_builder_failure_never_breaks_the_send(self):
+		from jarz_pos.api import notifications
+
+		fake = self._apns_messaging()
+		with patch.object(notifications, "_build_apns_config", side_effect=RuntimeError("boom")):
+			result = self._send(fake, ["t"], {"type": "shift_started"})
+		self.assertTrue(result["ok"])
+		self.assertNotIn("apns", fake.Message.call_args.kwargs)

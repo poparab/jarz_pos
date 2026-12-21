@@ -616,3 +616,138 @@ class TestPublishPerApp(AppReleaseTestCase):
 		module.publish_android_release(10, app="staff")
 		self.assertTrue(module.resolve_requirement("android", 9, "staff")["update_required"])
 		self.assertFalse(module.resolve_requirement("android", 10, "staff")["update_required"])
+
+
+class TestIosGate(AppReleaseTestCase):
+	"""iOS has its own floor; 0/empty means iOS is never blocked."""
+
+	STORE = "https://apps.apple.com/app/id123"
+
+	def _staff_row(self, **extra):
+		row = {
+			"minimum_android_build": 10,
+			"latest_android_build": 10,
+			"first_gated_build": 5,
+			"apk_download_url": "",
+			"force_update_message": "",
+		}
+		row.update(extra)
+		return {"staff": row}
+
+	@staticmethod
+	def _app_request(module, app="staff", build="1", platform="ios"):
+		headers = _Headers()
+		headers[module.APP_HEADER] = app
+		headers[module.APP_BUILD_HEADER] = build
+		headers[module.PLATFORM_HEADER] = platform
+		module.frappe.local.request = SimpleNamespace(headers=headers, path="/api/method/x.y")
+		module.frappe.local.form_dict = {}
+		module.frappe.local.response = {}
+
+	# --- POS (Jarz POS Settings) ---------------------------------------------
+	def test_pos_ios_not_gated_when_minimum_is_zero_or_empty(self):
+		for settings in ({}, {"mobile_minimum_ios_build": 0}, {"mobile_minimum_ios_build": None}):
+			with self.subTest(settings=settings):
+				# Android floor is high: it must not leak onto iOS.
+				module = self._load_module(settings={"mobile_minimum_android_build": 1200, **settings})
+				result = module.get_app_requirement(platform="ios", build_number="1")
+				self.assertFalse(result["update_required"])
+				self.assertFalse(result["gated"])
+				self._request(module, build="1", platform="ios")
+				module.before_request()
+				self.assertEqual(module.frappe.local.response, {})
+
+	def test_pos_ios_below_floor_is_gated_and_gets_ios_link(self):
+		module = self._load_module(
+			settings={
+				"mobile_minimum_android_build": 1200,
+				"mobile_apk_download_url": "https://cdn/pos.apk",
+				"mobile_minimum_ios_build": 50,
+				"mobile_ios_download_url": self.STORE,
+			}
+		)
+		result = module.get_app_requirement(platform="ios", build_number="49")
+		self.assertTrue(result["update_required"])
+		self.assertTrue(result["gated"])
+		self.assertEqual(result["minimum_build"], 50)
+		self.assertEqual(result["download_url"], self.STORE)
+
+		self._request(module, build="49", platform="ios")
+		with self.assertRaises(module.AppUpgradeRequired) as caught:
+			module.before_request()
+		self.assertEqual(caught.exception.http_status_code, 426)
+		self.assertEqual(module.frappe.local.response["download_url"], self.STORE)
+		self.assertEqual(module.frappe.local.response["minimum_build"], 50)
+
+		self._request(module, build="50", platform="ios")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	def test_pos_android_unchanged_when_ios_fields_set(self):
+		module = self._load_module(
+			settings={
+				"mobile_minimum_android_build": 1200,
+				"mobile_minimum_ios_build": 50,
+				"mobile_ios_download_url": self.STORE,
+			}
+		)
+		result = module.get_app_requirement(platform="android", build_number="1100")
+		self.assertTrue(result["update_required"])
+		self.assertEqual(result["minimum_build"], 1200)
+		self.assertEqual(result["download_url"], "https://erp.example.com/pos/download/")
+		self.assertFalse(module.get_app_requirement(platform="android", build_number="1200")["update_required"])
+
+	# --- Staff / Studio / Courier (Jarz Mobile App Release) ---------------------
+	def test_app_ios_not_gated_when_minimum_is_zero_or_empty(self):
+		for extra in ({}, {"minimum_ios_build": 0}, {"minimum_ios_build": None}):
+			with self.subTest(extra=extra):
+				module = self._load_module(app_rows=self._staff_row(**extra))
+				result = module.get_app_requirement(platform="ios", build_number="1", app="staff")
+				self.assertFalse(result["update_required"])
+				self._app_request(module)
+				module.before_request()
+				self.assertEqual(module.frappe.local.response, {})
+
+	def test_app_ios_below_floor_is_gated_and_gets_ios_link(self):
+		module = self._load_module(
+			app_rows=self._staff_row(minimum_ios_build=20, ios_download_url=self.STORE)
+		)
+		result = module.get_app_requirement(platform="ios", build_number="19", app="staff")
+		self.assertTrue(result["update_required"])
+		self.assertEqual(result["minimum_build"], 20)
+		self.assertEqual(result["download_url"], self.STORE)
+		self.assertEqual(result["app"], "staff")
+
+		self._app_request(module, build="19")
+		with self.assertRaises(module.AppUpgradeRequired):
+			module.before_request()
+		response = module.frappe.local.response
+		self.assertEqual(response["download_url"], self.STORE)
+		self.assertEqual(response["app"], "staff")
+
+		self._app_request(module, build="20")
+		module.before_request()
+		self.assertEqual(module.frappe.local.response, {})
+
+	def test_app_android_unchanged_when_ios_fields_set(self):
+		module = self._load_module(
+			app_rows=self._staff_row(minimum_ios_build=20, ios_download_url=self.STORE)
+		)
+		result = module.get_app_requirement(platform="android", build_number="9", app="staff")
+		self.assertTrue(result["update_required"])
+		self.assertEqual(result["minimum_build"], 10)
+		self.assertEqual(result["download_url"], "https://erp.example.com/staff/download/")
+
+	def test_android_publish_never_touches_ios_fields(self):
+		module = self._load_module(
+			settings={"mobile_minimum_ios_build": 50},
+			app_rows=self._staff_row(minimum_ios_build=20, ios_download_url=self.STORE),
+		)
+		module.publish_android_release(12, app="staff")
+		row = module.frappe.app_rows["staff"]
+		self.assertEqual(row["minimum_ios_build"], 20)
+		self.assertEqual(row["ios_download_url"], self.STORE)
+		self.assertNotIn("latest_ios_build", row)
+
+		module.publish_android_release(900)
+		self.assertEqual(module.frappe.db.get_single_value("Jarz POS Settings", "mobile_minimum_ios_build"), 50)

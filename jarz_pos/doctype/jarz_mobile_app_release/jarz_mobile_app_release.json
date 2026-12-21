@@ -11,7 +11,11 @@
   "latest_android_build",
   "first_gated_build",
   "apk_download_url",
-  "force_update_message"
+  "force_update_message",
+  "ios_section",
+  "minimum_ios_build",
+  "latest_ios_build",
+  "ios_download_url"
  ],
  "fields": [
   {
@@ -50,6 +54,28 @@
    "fieldname": "apk_download_url",
    "fieldtype": "Data",
    "label": "APK Download URL"
+  },
+  {
+   "fieldname": "ios_section",
+   "fieldtype": "Section Break",
+   "label": "iOS"
+  },
+  {
+   "description": "iOS builds below this are refused (HTTP 426). 0 or empty = iOS is never blocked.",
+   "fieldname": "minimum_ios_build",
+   "fieldtype": "Int",
+   "label": "Minimum iOS Build"
+  },
+  {
+   "fieldname": "latest_ios_build",
+   "fieldtype": "Int",
+   "label": "Latest iOS Build"
+  },
+  {
+   "description": "Sent to iOS clients as download_url when they are blocked or nudged.",
+   "fieldname": "ios_download_url",
+   "fieldtype": "Data",
+   "label": "App Store / TestFlight link"
   },
   {
    "fieldname": "force_update_message",

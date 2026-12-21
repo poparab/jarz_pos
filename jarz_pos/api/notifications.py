@@ -377,6 +377,16 @@ DEFAULT_WALK_IN_CUSTOMER = "Walk-in"
 DEFAULT_NEW_ORDER_TITLE = "New Order"
 DEFAULT_ITEM_LABEL = "Item"
 ANDROID_ORDER_ALERT_SOUND = "jarz_order_alert_notification"
+# iOS (APNs) sounds. "order_alert.caf" is a named sound that the iOS app will
+# bundle later; until the file ships, iOS falls back to the default sound, so
+# naming it here is harmless. Everything else uses the system default.
+APNS_ORDER_ALERT_SOUND = "order_alert.caf"
+APNS_DEFAULT_SOUND = "default"
+# Message types that must reach the app WITHOUT showing anything (a refresh
+# nudge). They go out as content-available / apns-priority 5, no alert. None
+# exist today - every push the backend sends carries visible text - so this is
+# empty; add a type here when a data-only refresh push is introduced.
+APNS_SILENT_TYPES: frozenset[str] = frozenset()
 WEBPUSH_NOTIFICATION_ICON = "/pos/icons/Icon-192.png"
 WEBPUSH_NOTIFICATION_BADGE = "/pos/icons/Icon-192.png"
 INVOICE_STATUS_NOTIFICATION_TITLES = {
@@ -1578,6 +1588,44 @@ def _resolve_notification_content(data_payload: dict[str, str]) -> tuple[str, st
 	return title or fallback_title, body or fallback_body
 
 
+def _build_apns_config(data_payload: dict[str, str], title: str, body: str) -> Any | None:
+	"""APNs config so an iPhone shows the push while the app is closed.
+
+	iOS does not display data-only messages for a closed app, so the visible
+	alert is spelled out here with the same title/body the Android notification
+	shows. Returns None when the SDK lacks the APNS classes (old firebase-admin,
+	test doubles), which leaves the message exactly as it was.
+
+	Android never sees this: the sender leaves it off messages built for
+	Android tokens, and FCM ignores it for Android devices anyway.
+	"""
+	apns_config_cls = getattr(messaging, "APNSConfig", None)
+	apns_payload_cls = getattr(messaging, "APNSPayload", None)
+	aps_cls = getattr(messaging, "Aps", None)
+	aps_alert_cls = getattr(messaging, "ApsAlert", None)
+	if not (apns_config_cls and apns_payload_cls and aps_cls and aps_alert_cls):
+		return None
+
+	# The existing data rides along as custom keys. "aps" is reserved by APNs.
+	custom = {key: value for key, value in data_payload.items() if key != "aps"}
+
+	if data_payload.get("type", "") in APNS_SILENT_TYPES:
+		aps = aps_cls(content_available=True)
+		headers = {"apns-priority": "5", "apns-push-type": "background"}
+	else:
+		sound = (
+			APNS_ORDER_ALERT_SOUND if data_payload.get("type") == "new_invoice" else APNS_DEFAULT_SOUND
+		)
+		aps = aps_cls(
+			alert=aps_alert_cls(title=title, body=body),
+			sound=sound,
+			mutable_content=True,
+		)
+		headers = {"apns-priority": "10", "apns-push-type": "alert"}
+
+	return apns_config_cls(headers=headers, payload=apns_payload_cls(aps=aps, **custom))
+
+
 def _get_webpush_link() -> str:
 	get_url = getattr(frappe.utils, "get_url", None)
 	if callable(get_url):
@@ -2491,6 +2539,10 @@ def _is_android_target(platform: str | None) -> bool:
 	return (platform or "").strip().lower() == "android"
 
 
+def _is_ios_target(platform: str | None) -> bool:
+	return (platform or "").strip().lower() == "ios"
+
+
 def _send_fcm_notifications(
 	tokens: Sequence[str],
 	data_payload: dict[str, Any],
@@ -2605,6 +2657,11 @@ def _send_fcm_notifications_impl(
 		)
 
 		webpush_config = _build_webpush_config(data, title, body)
+		try:
+			apns_config = _build_apns_config(data, title, body)
+		except Exception:
+			# The iOS block must never be able to break the Android send.
+			apns_config = None
 
 		# Which types must reach onMessageReceived on Android.
 		#
@@ -2648,6 +2705,11 @@ def _send_fcm_notifications_impl(
 				message_kwargs["notification"] = notification
 			if webpush_config is not None and not android_target:
 				message_kwargs["webpush"] = webpush_config
+			# iOS: explicit APNs alert, only for tokens registered by the native
+			# iOS app (platform "ios"). Android, web and unknown-platform tokens
+			# never get it, so their messages stay byte-identical to before.
+			if apns_config is not None and _is_ios_target(platforms.get(token) if platforms else None):
+				message_kwargs["apns"] = apns_config
 			message = messaging.Message(**message_kwargs)
 			messages.append(message)
 
