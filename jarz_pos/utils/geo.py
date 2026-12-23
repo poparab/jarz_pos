@@ -578,6 +578,76 @@ def parse_maps_link(url: object) -> tuple[float, float, str] | None:
 	return None
 
 
+#: A *short* Plus Code (``49PP+848``) as Google writes it into a shared place's
+#: address. It drops the first four characters, so it only names a point once
+#: a nearby reference is assumed.
+_SHORT_PLUS_CODE_RE = re.compile(
+	r"(?<![0-9A-Za-z+])([23456789CFGHJMPQRVWX]{4}\+[23456789CFGHJMPQRVWX]{2,3})(?![0-9A-Za-z+])"
+)
+
+#: Plus Code prefix of the 1-degree cell holding Cairo (30..31 N, 31..32 E).
+_CAIRO_OLC_PREFIX = "8G2H"
+
+#: How far from Greater Cairo a recovered short code may land. Short codes
+#: repeat every degree (~96 km here), so this stays well under half of that.
+SHORT_PLUS_CODE_MAX_M = 35_000.0
+
+#: Places outside that radius. A short code whose address names one of these is
+#: relative to THAT city and would decode to a wrong, plausible Cairo point.
+_OUTSIDE_CAIRO_RE = re.compile(
+	r"alexandria|الإسكندرية|الاسكندرية|new capital|administrative capital|العاصمة ال[إا]دارية"
+	r"|10th of ramadan|العاشر من رمضان|suez governorate|محافظة السويس|ismailia|الإسماعيلية|الاسماعيلية"
+	r"|port said|بورسعيد|matrou?h|مطروح|north coast|الساحل الشمالي|sokhna|السخنة|red sea|البحر الأحمر"
+	r"|hurghada|الغردقة|sinai|سيناء|sharm|شرم الشيخ|fayo?um|الفيوم|beni suef|بني سويف|minya|المنيا"
+	r"|as[sy]+[iu]+t|أسيوط|sohag|سوهاج|qena|قنا|luxor|الأقصر|aswan|أسوان|sharqia|الشرقية"
+	r"|dakahlia|الدقهلية|damietta|دمياط|gharbia|الغربية|monufia|menofia|المنوفية|beheira|البحيرة"
+	r"|kafr el[- ]sheikh|كفر الشيخ|new valley|الوادي الجديد",
+	re.IGNORECASE,
+)
+
+
+def _parse_short_plus_code_place(url: object) -> tuple[float, float, str] | None:
+	"""The point of a shared Google place whose address holds a short Plus Code.
+
+	Path only, and only on a Maps place URL: there a space is ``+`` and the
+	code's own separator is ``%2B``, which is what keeps a postcode next to a
+	house number from reading as a code.
+	"""
+	try:
+		parts = urlparse(str(url or "").strip())
+		host = (parts.hostname or "").lower()
+	except Exception:
+		return None
+	if host not in MAPS_LINK_HOSTS or "/maps/place/" not in (parts.path or ""):
+		return None
+	place = unquote(parts.path.split("/maps/place/", 1)[1].split("/", 1)[0].replace("+", " "))
+	if _OUTSIDE_CAIRO_RE.search(place):
+		return None
+	match = _SHORT_PLUS_CODE_RE.search(place)
+	if not match:
+		return None
+	point = decode_plus_code(_CAIRO_OLC_PREFIX + match.group(1))
+	if not point:
+		return None
+	# The nearest repeat of the code to Cairo may sit in the next cell over.
+	lat, lng = (
+		value - 1 if value - centre > 0.5 else value
+		for value, centre in zip(point, GREATER_CAIRO, strict=True)
+	)
+	if haversine_m(lat, lng, *GREATER_CAIRO) > SHORT_PLUS_CODE_MAX_M:
+		return None
+	return _coords(lat, lng, PRECISION_PLUS_CODE)
+
+
+def parse_delivery_link(url: object) -> tuple[float, float, str] | None:
+	""":func:`parse_maps_link`, plus short Plus Codes read relative to Cairo.
+
+	For delivery addresses only, which are all around Greater Cairo. Leads can
+	be anywhere in Egypt and must keep calling :func:`parse_maps_link`.
+	"""
+	return parse_maps_link(url) or _parse_short_plus_code_place(url)
+
+
 def _signed(value: float, hemisphere: str | None) -> float:
 	"""Apply an ``S``/``W`` hemisphere letter as a negative sign."""
 	return -abs(value) if (hemisphere or "").upper() in ("S", "W") else value
@@ -751,6 +821,7 @@ def is_placeholder_point(lat: object, lng: object) -> bool:
 		return round(float(lat), 4) == GREATER_CAIRO[0] and round(float(lng), 4) == GREATER_CAIRO[1]
 	except (TypeError, ValueError):
 		return False
+
 
 #: A swapped reading must land this close to a delivery reference...
 SWAP_NEAR_M = 40_000.0

@@ -208,7 +208,7 @@ def dry_run_address_pin(
 		swap_info: dict[str, Any] | None = None
 		link = str(link or url or "").strip()
 		if link:
-			parsed = _geo.parse_maps_link(link)
+			parsed = _geo.parse_delivery_link(link)
 			if not parsed:
 				return {
 					"success": True,

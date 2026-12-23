@@ -673,7 +673,7 @@ def resolve_address_from_link(
 	if not link:
 		return {"success": False, "error": _("A maps link is required")}
 
-	parsed = geo.parse_maps_link(link)
+	parsed = geo.parse_delivery_link(link)
 	if not parsed:
 		if geo.is_short_maps_link(link):
 			enqueued = enqueue_short_link_resolution(
@@ -779,7 +779,7 @@ def resolve_short_link_job(
 	if not expanded:
 		return {"success": True, "accepted": False, "reason": "short_link_unresolved"}
 
-	parsed = geo.parse_maps_link(expanded)
+	parsed = geo.parse_delivery_link(expanded)
 	if not parsed:
 		return {
 			"success": True,
@@ -1003,7 +1003,7 @@ def preview_link(link: object = None, *, request_id: object = None, user: str = 
 	if not text:
 		return {**_preview_failed("missing_link"), "error": _("A maps link is required")}
 
-	parsed = geo.parse_maps_link(text)
+	parsed = geo.parse_delivery_link(text)
 	if parsed:
 		return _preview_resolved(text, parsed)
 
@@ -1062,7 +1062,7 @@ def preview_short_link_job(request_id: str, url: str, user: str = "") -> dict[st
 	if not expanded:
 		result = _preview_unresolved(link, "short_link_unresolved", short_link=True)
 	else:
-		parsed = geo.parse_maps_link(expanded)
+		parsed = geo.parse_delivery_link(expanded)
 		if parsed:
 			result = _preview_resolved(link, parsed, short_link=True)
 		else:
