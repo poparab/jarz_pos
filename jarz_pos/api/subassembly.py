@@ -55,15 +55,15 @@ from frappe import _
 # The single source of truth for "which item groups are a sellable jar".  A base
 # is defined as the complement of this, so re-declaring the tuple here would
 # make a base silently appear on both screens the day somebody adds a group.
-from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS
+from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS, PLAN_GROUPS
 from jarz_pos.constants import DEFAULT_UOM, ROLES
 from jarz_pos.services import production_planning as planning
 from jarz_pos.services import subassembly_planning as bases
 
 #: Finished, sellable groups that are never a "base" sub-assembly. Jars plus the
-#: B2B Tiramisu Bowl ("Bowl"), which is not part of the morning jar mix plan
-#: (so it is deliberately NOT in FINISHED_GOODS_GROUPS) but must stay off Bases.
-NON_BASE_FINISHED_GROUPS = FINISHED_GOODS_GROUPS + ("Bowl",)
+#: B2B Tiramisu Bowl ("Bowl"), which is on the Plan tab but is not a jar size (so it is deliberately
+#: NOT in FINISHED_GOODS_GROUPS) and must stay off Bases.
+NON_BASE_FINISHED_GROUPS = PLAN_GROUPS
 
 PLAN_DOCTYPE = "Jarz Production Plan"
 PLAN_LINE_DOCTYPE = "Jarz Production Plan Line"

@@ -31,6 +31,11 @@ PLAN_DOCTYPE = "Jarz Production Plan"
 # Small (147 ml), Medium (212 ml), Large (330 ml).
 FINISHED_GOODS_GROUPS = ("Small", "Medium", "Large")
 
+# What the Plan tab lists: the jars plus the B2B Tiramisu Bowl (owner, 2026-12-23).
+# Kept apart from FINISHED_GOODS_GROUPS, which also drives jar demand, the size mix
+# and branch replenishment, none of which should see a bowl.
+PLAN_GROUPS = (*FINISHED_GOODS_GROUPS, "Bowl")
+
 # Mix ingredients that a jar may also use for something else entirely, so their
 # presence as a direct BOM line says nothing about whether the mix was migrated.
 # Powder sugar is the live case: Tiramisu sweetens its espresso with it.
@@ -110,7 +115,7 @@ def get_plan_template(company: str | None = None, plan_date: str | None = None) 
 
 	items = []
 	for row in rows:
-		if row.get("item_group") not in FINISHED_GOODS_GROUPS:
+		if row.get("item_group") not in PLAN_GROUPS:
 			continue
 		per_unit = flt(row.get("mix_qty_per_unit") or 0)
 		items.append(
@@ -456,7 +461,7 @@ def check_bom_readiness(company: str | None = None) -> dict[str, Any]:
 	ready = 0
 
 	for row in rows:
-		if row.get("item_group") not in FINISHED_GOODS_GROUPS:
+		if row.get("item_group") not in PLAN_GROUPS:
 			continue
 
 		uses_sub_assembly = flt(row.get("mix_qty_per_unit") or 0) > planning.QTY_EPSILON

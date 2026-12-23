@@ -275,6 +275,51 @@ class TestBowlIsNotABase(unittest.TestCase):
 
 		self.assertNotIn("Bowl", FINISHED_GOODS_GROUPS)
 
+	def test_plan_template_lists_the_bowl_but_not_a_base(self):
+		from jarz_pos.api import daily_plan
+
+		def row(code, group):
+			return {"item_code": code, "item_group": group, "default_bom": f"BOM-{code}", "mix_qty_per_unit": 1.0982}
+
+		with (
+			patch.object(daily_plan, "_ensure_view_access"),
+			patch.object(daily_plan, "_resolve_company", return_value="JARZ"),
+			patch.object(daily_plan, "_find_open_plan", return_value=None),
+			patch.object(daily_plan._factory_desk, "annotate_b2b_demand"),
+			patch.object(daily_plan.planning, "_resolve_mix_item", return_value="Cheesecake Mix"),
+			patch.object(daily_plan.planning, "_resolve_mix_batch_qty", return_value=(9.52, "Kg", "BOM-MIX")),
+			patch.object(daily_plan.planning, "_resolve_run_quality", return_value={}),
+			patch.object(
+				daily_plan.planning,
+				"_resolve_planable_rows",
+				return_value=[
+					row("Tiramisu Bowl", "Bowl"),
+					row("Tiramisu Medium", "Medium"),
+					row("Butter Biscuit", "Sub Assemblies"),
+				],
+			),
+		):
+			out = daily_plan.get_plan_template(plan_date="2026-12-23")
+		self.assertEqual(["Tiramisu Bowl", "Tiramisu Medium"], [i["item_code"] for i in out["items"]])
+		self.assertTrue(out["items"][0]["uses_mix"])
+
+	def test_bowls_stay_out_of_the_jar_totals(self):
+		from jarz_pos.doctype.jarz_production_plan.jarz_production_plan import JarzProductionPlan
+
+		plan = SimpleNamespace(
+			lines=[
+				SimpleNamespace(item_code="Tiramisu Bowl", item_group="Bowl", planned_qty=3, actual_qty=2),
+				SimpleNamespace(item_code="Tiramisu Medium", item_group="Medium", planned_qty=50, actual_qty=40),
+				SimpleNamespace(item_code="Pistachio Medium", item_group="Medium", planned_qty=10, actual_qty=None),
+			],
+			actual_batches_run=2,
+			planned_batches=2,
+			status="Closed",
+		)
+		JarzProductionPlan._compute_actuals(plan)
+		self.assertEqual((60, 40, 20.0), (plan.total_planned_units, plan.total_actual_units, plan.realised_units_per_batch))
+		self.assertEqual(-1, plan.lines[0].variance_qty)
+
 
 class TestBowlAnalytics(unittest.TestCase):
 	def test_a_bowl_line_is_typed_bowl_not_bundle(self):

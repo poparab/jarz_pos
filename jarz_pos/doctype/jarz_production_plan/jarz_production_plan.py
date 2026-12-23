@@ -228,8 +228,13 @@ class JarzProductionPlan(Document):
 			variance = computed.get("variance_qty")
 			row.variance_qty = cint(variance) if variance is not None else 0
 
-		self.total_planned_units = cint(summary["planned_total"])
-		self.total_actual_units = cint(summary["actual_total"])
+		# A bowl is planned and mixed like any line, but it is not a jar: it stays
+		# out of the jar totals and out of the jars-per-batch yield below.
+		bowls = {row.item_code for row in self.lines or [] if row.item_group == "Bowl"}
+		jar_lines = [r for r in summary["lines"] if r["item_code"] not in bowls]
+		actual_jars = sum(flt(r["actual_qty"]) for r in jar_lines)
+		self.total_planned_units = cint(sum(flt(r["planned_qty"]) for r in jar_lines))
+		self.total_actual_units = cint(actual_jars)
 
 		# Default the batches actually run to the plan, so a day that went
 		# exactly as planned needs no extra data entry.
@@ -238,7 +243,7 @@ class JarzProductionPlan(Document):
 
 		realised = planning.realised_yield(
 			actual_mix_batches=flt(self.actual_batches_run),
-			actual_units=summary["actual_total"],
+			actual_units=actual_jars,
 		)
 		self.realised_units_per_batch = flt(realised or 0, 1)
 
