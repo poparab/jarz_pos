@@ -510,6 +510,7 @@ class TestInvoicePinSchema(unittest.TestCase):
 			"custom_delivery_pin_longitude": "Float",
 			"custom_delivery_pin_source": "Small Text",
 			"custom_delivery_pin_flag": "Small Text",
+			"custom_delivery_pin_superseded": "Small Text",
 		}
 		for fieldname, fieldtype in expected.items():
 			with self.subTest(field=fieldname):
@@ -579,6 +580,102 @@ class TestInvoicePinSchema(unittest.TestCase):
 		sweep = "jarz_pos.utils.cleanup.remove_colliding_custom_fields_for_fixtures"
 		self.assertIn(seeder, before)
 		self.assertGreater(before.index(seeder), before.index(sweep))
+
+
+class TestSupersededPin(unittest.TestCase):
+	"""Order 24534: moved to a new Address, its card kept showing the old door."""
+
+	SNAP = f"{SNAP_LAT:.6f},{SNAP_LNG:.6f}"
+
+	def _moved(self, value=None, **kwargs):
+		return {**_invoice(**kwargs), "custom_delivery_pin_superseded": self.SNAP if value is None else value}
+
+	def test_old_pin_is_not_shown_for_a_pinless_new_address(self):
+		out = address_pins.invoice_pin_override(
+			self._moved(flag="area_mismatch"), address_pins.empty_pin_fields()
+		)
+		self.assertFalse(out["has_location_pin"])
+		self.assertIsNone(out["address_latitude"])
+		self.assertEqual((out["location_link"], out["pin_source"], out["pin_flag"]), ("", "", ""))
+		self.assertEqual(set(out), PIN_KEYS)
+
+	def test_the_new_address_pin_is_shown(self):
+		out = address_pins.invoice_pin_override(self._moved(), _address(FAR_LAT, FAR_LNG))
+		self.assertEqual((out["address_latitude"], out["address_longitude"]), (FAR_LAT, FAR_LNG))
+
+	def test_a_later_customer_pin_still_wins(self):
+		out = address_pins.invoice_pin_override(
+			self._moved(lat=FAR_LAT, lng=FAR_LNG), address_pins.empty_pin_fields()
+		)
+		self.assertEqual(out["address_latitude"], FAR_LAT)
+
+	def test_unreadable_values_change_nothing(self):
+		for value in ("", "x", "1", "30.05", ";;", "0,0", "nan,nan"):
+			with self.subTest(value=value):
+				out = address_pins.invoice_pin_override(self._moved(value), address_pins.empty_pin_fields())
+				self.assertEqual(out["address_latitude"], SNAP_LAT)
+
+	def test_move_lists_snapshot_and_old_address_once(self):
+		move = address_pins.superseded_pins_after_move
+		self.assertEqual(move("", [(SNAP_LAT, SNAP_LNG), (SNAP_LAT, SNAP_LNG)], (0, 0)), self.SNAP)
+		self.assertEqual(move("", [(0, 0), (FAR_LAT, FAR_LNG)], None), f"{FAR_LAT:.6f},{FAR_LNG:.6f}")
+		self.assertEqual(move(None, [(None, None), None], None), "")
+
+	def test_moving_back_makes_the_first_pin_good_again(self):
+		move = address_pins.superseded_pins_after_move
+		self.assertEqual(
+			move(self.SNAP, [(SNAP_LAT, SNAP_LNG), (FAR_LAT, FAR_LNG)], (SNAP_LAT, SNAP_LNG)),
+			f"{FAR_LAT:.6f},{FAR_LNG:.6f}",
+		)
+
+
+class TestLinkingAnotherAddress(unittest.TestCase):
+	"""``link_shipping_address_to_invoice`` records what the order leaves behind."""
+
+	def _link(self, new_address, *, has_field=True, lookup_error=None):
+		from jarz_pos.utils import customer_address_utils as utils
+
+		class _Doc(dict):
+			__getattr__ = dict.get
+
+			def set(self, key, value):
+				self[key] = value
+
+			def __setattr__(self, key, value):
+				self[key] = value
+
+		doc = _Doc(_invoice(), shipping_address_name="OLD", customer_address="OLD")
+		doc["flags"] = MagicMock()
+		doc["save"] = MagicMock()
+		pins = {"OLD": (SNAP_LAT, SNAP_LNG), "NEW": (0.0, 0.0)}
+		fake = MagicMock()
+		fake.get_doc.return_value = doc
+		fake.get_meta.return_value.has_field.return_value = has_field
+		fake.db.get_value.side_effect = lookup_error or (lambda _dt, name, _fields: pins[name])
+		with patch.object(utils, "frappe", fake):
+			utils.link_shipping_address_to_invoice("ACC-SINV-1", new_address)
+		return doc
+
+	def test_new_address_supersedes_the_old_pin(self):
+		doc = self._link("NEW")
+		self.assertEqual(doc["shipping_address_name"], "NEW")
+		self.assertEqual(doc["custom_delivery_pin_superseded"], f"{SNAP_LAT:.6f},{SNAP_LNG:.6f}")
+		out = address_pins.invoice_pin_override(doc, address_pins.empty_pin_fields())
+		self.assertFalse(out["has_location_pin"])
+		doc["save"].assert_called_once()
+
+	def test_same_address_supersedes_nothing(self):
+		doc = self._link("OLD")
+		self.assertNotIn("custom_delivery_pin_superseded", doc)
+		doc["save"].assert_not_called()
+
+	def test_unmigrated_site_or_failed_lookup_still_moves_the_order(self):
+		for kwargs in ({"has_field": False}, {"lookup_error": RuntimeError("no column")}):
+			with self.subTest(**kwargs):
+				doc = self._link("NEW", **kwargs)
+				self.assertEqual(doc["shipping_address_name"], "NEW")
+				self.assertNotIn("custom_delivery_pin_superseded", doc)
+				doc["save"].assert_called_once()
 
 
 class TestNewerPosLinkBeatsTheSnapshot(unittest.TestCase):
@@ -704,7 +801,9 @@ class TestNewerPosLinkBeatsTheSnapshot(unittest.TestCase):
 	def test_staff_correction_after_the_removal_still_shows(self):
 		"""The customer removed the pin; staff then pasted one in the POS app."""
 		addr = self._addr(FAR_LAT, FAR_LNG, "pos_link", 20, updated=self.CREATED + timedelta(minutes=30))
-		out = address_pins.invoice_pin_override(self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr)
+		out = address_pins.invoice_pin_override(
+			self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr
+		)
 		self.assertTrue(out["has_location_pin"])
 		self.assertEqual(out["address_latitude"], FAR_LAT)
 		self.assertEqual(out["geo_source"], "pos_link")
@@ -721,12 +820,16 @@ class TestNewerPosLinkBeatsTheSnapshot(unittest.TestCase):
 
 	def test_pos_link_older_than_the_removal_stays_hidden(self):
 		addr = self._addr(FAR_LAT, FAR_LNG, "pos_link", 20, updated=self.CREATED - timedelta(minutes=30))
-		out = address_pins.invoice_pin_override(self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr)
+		out = address_pins.invoice_pin_override(
+			self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr
+		)
 		self.assertFalse(out["has_location_pin"])
 
 	def test_staff_verified_pin_survives_the_removal(self):
 		addr = self._addr(FAR_LAT, FAR_LNG, "manual_override", 50)
-		out = address_pins.invoice_pin_override(self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr)
+		out = address_pins.invoice_pin_override(
+			self._inv(lat=None, lng=None, source="", flag="pin_removed"), addr
+		)
 		self.assertTrue(out["has_location_pin"])
 		self.assertEqual(out["geo_source"], "manual_override")
 		self.assertEqual(out["pin_flag"], "")

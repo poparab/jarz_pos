@@ -752,6 +752,7 @@ INVOICE_DELIVERY_PIN_FIELDS = (
 	),
 	("custom_delivery_pin_source", "Pin Source", "Small Text", "custom_delivery_pin_longitude", {}),
 	("custom_delivery_pin_flag", "Pin Flag", "Small Text", "custom_delivery_pin_source", {}),
+	("custom_delivery_pin_superseded", "Superseded Pins", "Small Text", "custom_delivery_pin_flag", {}),
 )
 
 

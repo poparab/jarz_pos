@@ -181,9 +181,7 @@ def get_customer_shipping_addresses(
 	# Shipping addresses stay first, but legacy linked addresses are still visible
 	# so previously saved customer addresses do not disappear from the picker.
 	# ``keep_address_name`` names the record that must survive its duplicate group.
-	return _dedupe_address_rows(
-		get_linked_customer_addresses(customer), keep_address_name=keep_address_name
-	)
+	return _dedupe_address_rows(get_linked_customer_addresses(customer), keep_address_name=keep_address_name)
 
 
 def _resolve_candidate_by_name_or_signature(
@@ -355,6 +353,46 @@ def set_customer_primary_shipping_address(customer: str, address_name: str) -> N
 	)
 
 
+def _supersede_old_delivery_pin(invoice_doc, address_name: str) -> None:
+	"""Note the pins *invoice_doc* leaves behind as it moves to *address_name*.
+
+	Without this the order card keeps showing the old address's pin as this
+	order's location. Best-effort: a pin is never worth refusing the change.
+	"""
+	from jarz_pos.utils import address_pins
+
+	old_address = str(
+		getattr(invoice_doc, "shipping_address_name", None)
+		or getattr(invoice_doc, "customer_address", None)
+		or ""
+	).strip()
+	if not old_address or old_address == address_name:
+		return
+	try:
+		if not frappe.get_meta("Sales Invoice").has_field(address_pins.SUPERSEDED_COLUMN):
+			return
+
+		def _address_pin(name: str):
+			return frappe.db.get_value("Address", name, ["custom_latitude", "custom_longitude"])
+
+		value = address_pins.superseded_pins_after_move(
+			invoice_doc.get(address_pins.SUPERSEDED_COLUMN),
+			[
+				(
+					invoice_doc.get("custom_delivery_pin_latitude"),
+					invoice_doc.get("custom_delivery_pin_longitude"),
+				),
+				_address_pin(old_address),
+			],
+			_address_pin(address_name),
+		)
+		invoice_doc.set(address_pins.SUPERSEDED_COLUMN, value)
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(), f"old delivery pin not superseded for {invoice_doc.get('name')}"
+		)
+
+
 def link_shipping_address_to_invoice(invoice_name: str, address_name: str) -> None:
 	invoice_name = str(invoice_name or "").strip()
 	address_name = str(address_name or "").strip()
@@ -363,6 +401,7 @@ def link_shipping_address_to_invoice(invoice_name: str, address_name: str) -> No
 
 	invoice_doc = frappe.get_doc("Sales Invoice", invoice_name)
 	changed = False
+	_supersede_old_delivery_pin(invoice_doc, address_name)
 	if getattr(invoice_doc, "shipping_address_name", None) != address_name:
 		invoice_doc.shipping_address_name = address_name
 		changed = True

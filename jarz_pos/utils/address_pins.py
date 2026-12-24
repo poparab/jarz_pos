@@ -79,7 +79,17 @@ INVOICE_PIN_COLUMNS = (
 	"custom_delivery_pin_longitude",
 	"custom_delivery_pin_source",
 	"custom_delivery_pin_flag",
+	"custom_delivery_pin_superseded",
 )
+
+#: Pins this order no longer goes to: ``"lat,lng;lat,lng"``, written when staff
+#: move the order to another Address (:func:`superseded_pins_after_move`). The
+#: snapshot itself is left alone because the Woo sync owns it and would only
+#: write the store's old pin back.
+SUPERSEDED_COLUMN = "custom_delivery_pin_superseded"
+
+#: Two points closer than this (degrees) are the same pin: six stored decimals.
+_SAME_PIN_DEG = 0.000005
 
 #: Confidence a per-order snapshot is shown at: it is a customer's remote pin.
 SNAPSHOT_CONFIDENCE = CONFIDENCE_RANK[SOURCE_CUSTOMER_PIN]
@@ -257,6 +267,47 @@ def _clean_flag(value: Any) -> str:
 	return ",".join(t for t in tokens if t)
 
 
+def parse_superseded_pins(value: Any) -> list[tuple[float, float]]:
+	"""The points in a :data:`SUPERSEDED_COLUMN` value. Unreadable parts are dropped."""
+	points: list[tuple[float, float]] = []
+	for token in str(value or "").split(";"):
+		lat_text, _sep, lng_text = token.partition(",")
+		lat, lng = _finite_float(lat_text.strip()), _finite_float(lng_text.strip())
+		if lat is not None and lng is not None and is_valid_coordinate(lat, lng):
+			points.append((lat, lng))
+	return points
+
+
+def _same_pin(a: tuple[float, float], b: tuple[float, float]) -> bool:
+	return abs(a[0] - b[0]) < _SAME_PIN_DEG and abs(a[1] - b[1]) < _SAME_PIN_DEG
+
+
+def superseded_pins_after_move(
+	current: Any, old_pins: Iterable[tuple[Any, Any]], new_pin: tuple[Any, Any] | None
+) -> str:
+	"""The :data:`SUPERSEDED_COLUMN` value once an order moves to another Address.
+
+	*old_pins* are the order's snapshot and the pin of the Address it leaves.
+	The new Address's own pin is never listed, so moving an order back to its
+	first Address makes that pin good again. Pure.
+	"""
+
+	def _point(pair: Any) -> tuple[float, float] | None:
+		lat, lng = _finite_float((pair or (None, None))[0]), _finite_float((pair or (None, None))[1])
+		if lat is None or lng is None or not is_valid_coordinate(lat, lng):
+			return None
+		return (lat, lng)
+
+	keep = _point(new_pin)
+	out: list[tuple[float, float]] = []
+	for point in [*parse_superseded_pins(current), *(_point(pair) for pair in old_pins)]:
+		if point is None or (keep and _same_pin(point, keep)):
+			continue
+		if not any(_same_pin(point, seen) for seen in out):
+			out.append(point)
+	return ";".join(f"{lat:.6f},{lng:.6f}" for lat, lng in out)
+
+
 def _as_datetime(value: Any) -> datetime | None:
 	"""A naive ``datetime`` from a Frappe datetime value (object or string), else ``None``."""
 	try:
@@ -317,6 +368,10 @@ def invoice_pin_override(si_row: Any, address_fields: dict[str, Any] | None) -> 
 	  dropped this order's pin, so the shared Address pin belongs to some other
 	  order and is blanked unless staff confirmed it (a staff-confirmed source,
 	  or a ``pos_link`` pin written after the invoice).
+	* The snapshot is a pin this order was moved away from
+	  (:data:`SUPERSEDED_COLUMN`) -> the Address pin alone. Order 24534
+	  (2026-12-24) went to a new, pinless Address while its card kept showing
+	  the old door as "Pinned", and Out for Delivery then refused it.
 
 	``pin_source`` and ``pin_flag`` always come from the snapshot (``""`` when
 	absent); the flag passes through even when there is no usable pin. When a
@@ -344,6 +399,11 @@ def invoice_pin_override(si_row: Any, address_fields: dict[str, Any] | None) -> 
 
 		lat = _finite_float(getter("custom_delivery_pin_latitude"))
 		lng = _finite_float(getter("custom_delivery_pin_longitude"))
+		if lat is not None and lng is not None:
+			for point in parse_superseded_pins(getter(SUPERSEDED_COLUMN)):
+				if _same_pin(point, (lat, lng)):
+					# The snapshot's source and flags describe the old door too.
+					return base
 		if lat is None or lng is None or not is_valid_coordinate(lat, lng):
 			if out["pin_flag"] and not staff_confirmed:
 				blank = empty_pin_fields()
@@ -351,9 +411,7 @@ def invoice_pin_override(si_row: Any, address_fields: dict[str, Any] | None) -> 
 				blank["pin_flag"] = out["pin_flag"]
 				return blank
 			if staff_confirmed and out["pin_flag"]:
-				out["pin_flag"] = ",".join(
-					t for t in out["pin_flag"].split(",") if t not in NO_PIN_FLAGS
-				)
+				out["pin_flag"] = ",".join(t for t in out["pin_flag"].split(",") if t not in NO_PIN_FLAGS)
 			return out
 
 		if staff_confirmed:
