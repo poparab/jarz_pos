@@ -615,6 +615,22 @@ class TestPosProfilesEndpoint(_Base):
 		self.use(DESK_ON)
 		self.assertEqual({"Dokki": "Branch", DESK: "Factory Desk"}, self._call())
 
+	def test_branch_pin_on_every_entry(self):
+		from jarz_pos.api import pos
+
+		self._call()  # installs the profile / meta mocks
+
+		def get_value(doctype, name, field, *args, **kwargs):
+			if (doctype, field) == ("POS Profile", "custom_shift_location"):
+				return "Dokki gate" if name == "Dokki" else None
+			if doctype == "Shift Location" and name == "Dokki gate":
+				return frappe._dict(latitude=30.0465478, longitude=31.2149796)
+			return 0
+
+		self.p(frappe.db, "get_value", side_effect=get_value)
+		pins = {e["name"]: (e["latitude"], e["longitude"]) for e in pos.get_pos_profiles()}
+		self.assertEqual({"Dokki": (30.0465478, 31.2149796), DESK: (None, None)}, pins)
+
 	def test_desk_cart_reads_the_factory_free_stock(self):
 		from jarz_pos.api import pos
 

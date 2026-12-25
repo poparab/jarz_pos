@@ -286,6 +286,7 @@ def get_pos_profiles():
 
 	# ``profile_type`` (feature factory-desk): "Branch" or "Factory Desk", so the
 	# app badges the desk and never auto-selects it as the single branch.
+	from jarz_pos.services.delivery_routing import _branch_pin
 	from jarz_pos.utils.branches import profile_type
 
 	result = []
@@ -301,6 +302,10 @@ def get_pos_profiles():
 					frappe.db.get_value("POS Profile", p["name"], "custom_default_delivery_partner") or None
 				)
 			entry["profile_type"] = profile_type(p["name"])
+			# The branch's door, the pickup point when an order is handed to an
+			# outside courier app. Null when the branch has no shift location.
+			pin = _branch_pin(p["name"])
+			entry["latitude"], entry["longitude"] = pin or (None, None)
 			result.append(entry)
 		else:
 			result.append(row)
