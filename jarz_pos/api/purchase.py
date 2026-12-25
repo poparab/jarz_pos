@@ -1551,9 +1551,14 @@ def pay_purchase_invoice(
 		bank_account=account,
 	)
 	pe.mode_of_payment = mode
+	_pin_paid_from(pe, account)
 	# Payment Entry has no posting_time column, so a time suffix on
 	# ``posting_date`` is recorded in custom_jarz_posting_time instead.
 	apply_ledger_posting_datetime(pe, posting_date)
+	if pe.paid_from_account_type == "Bank":
+		# ERPNext refuses a bank payment without a reference, and the app asks for none.
+		pe.reference_no = pe.reference_no or f"{mode} {pe.posting_date}"
+		pe.reference_date = pe.posting_date
 	pe.flags.ignore_permissions = True
 	pe.insert()
 	pe.submit()
@@ -1567,6 +1572,23 @@ def pay_purchase_invoice(
 		"status": pi.status,
 		"outstanding_amount": pi.outstanding_amount,
 	}
+
+
+def _pin_paid_from(pe, account: str) -> None:
+	"""Take the money from ``account``, whatever ``get_payment_entry`` picked.
+
+	ERPNext's ``get_bank_cash_account`` prefers the default account of the
+	*bill's* ``mode_of_payment`` over the ``bank_account`` it is handed. Credit
+	bills here carry "Cash", so paying one by InstaPay (or from a branch drawer
+	or a staff custody) silently posted out of the main cash account: 47,550 EGP
+	over five supplier payments, Oct-Dec 2026.
+	"""
+	details = (
+		frappe.db.get_value("Account", account, ["account_type", "account_currency"], as_dict=True) or {}
+	)
+	pe.paid_from = account
+	pe.paid_from_account_type = details.get("account_type")
+	pe.paid_from_account_currency = details.get("account_currency") or pe.paid_from_account_currency
 
 
 def _settle_return_against_source(ret, source) -> None:

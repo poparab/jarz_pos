@@ -447,6 +447,8 @@ jobs:
             # account. This pins that the endpoint states the payment fields
             # outright instead of inheriting a form customisation.
             test_purchase_payment_defaults
+            # Paying a credit bill draws on the account the user chose, not the bill's own mode (InstaPay used to post from Cash).
+            test_purchase_pay_account
             # Reorder restates a line whose UOM was removed from the Item in the
             # stock UOM; only the old line's own conversion_factor says what the
             # removed unit held. Without it 5 "Box of 12" at 120 became 5 units
