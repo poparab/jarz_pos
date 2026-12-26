@@ -29,19 +29,20 @@ except ImportError:  # pragma: no cover
 	sys.modules["frappe.utils"] = _utils
 	frappe.utils = _utils
 
+from jarz_pos.Patches.v1_9 import medium_jar_250_facts as medium
 from jarz_pos.Patches.v1_9 import nutrition_weights_dec_2026 as nutrition
 from jarz_pos.services import chat_drafts as d
 
 NOW = datetime.datetime(2026, 12, 19, 12, 0)
-FACTS = [{**f, "status": "Approved"} for f in nutrition.NEW_FACTS] + [
+FACTS = medium.apply([{**f, "status": "Approved"} for f in nutrition.NEW_FACTS]) + [
 	{
 		"topic": "Calories per jar: Mango Cheesecake",
-		"fact_ar": "Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115",
+		"fact_ar": "Mango: الوسط 270 سعر حراري، يعني حصتين، كل حصة 135. والكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115",
 		"fact_en": "",
 	},
 	{
 		"topic": "Calories per jar: Tiramisu",
-		"fact_ar": "Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390 سعر حراري، يعني 3 حصص، كل حصة 130",
+		"fact_ar": "Tiramisu: الوسط 300 سعر حراري، يعني حصتين، كل حصة 150. والكبير 390 سعر حراري، يعني 3 حصص، كل حصة 130",
 		"fact_en": "",
 	},
 ]
@@ -144,64 +145,64 @@ class NutritionTest(unittest.TestCase):
 
 	def test_figures_and_servings_per_jar(self):
 		by = {c["flavour"]: c["figures"] for c in CALORIES}
-		for figure in (515, 258, 760, 253):
+		for figure in (550, 275, 760, 253):
 			self.assertIn(figure, by["Blueberry Cheesecake"])
-		for figure in (620, 310, 900, 300):
+		for figure in (685, 343, 900, 300):
 			self.assertIn(figure, by["Chocolate Hazelnut"])
-		for figure in (630, 910, 470, 700, 485, 730):
+		for figure in (695, 910, 525, 700, 725, 730):
 			self.assertTrue(any(figure in v for v in by.values()))
 
 	def test_each_flavour_passes_with_its_figures_in_arabic_and_english(self):
 		for text in (
-			"بلوبيري الوسط 515 سعر حراري، يعني حصتين، كل حصة 258",
+			"بلوبيري الوسط 550 سعر حراري، يعني حصتين، كل حصة 275",
 			"Strawberry Large: 760 kcal",
-			"شوكولاتة بندق الوسط 620 سعر حراري",
+			"شوكولاتة بندق الوسط 685 سعر حراري",
 			"شوكولاتة بندق الكبير 900 سعر حراري",
 			"بيستاشيو الكبير 910 سعر حراري",
-			"ريد فيلفت الوسط 470 سعر حراري",
+			"ريد فيلفت الوسط 525 سعر حراري",
 			"ريدفلفت الكبير 700 سعر حراري",
-			"مولتن كيك الوسط 485 سعر حراري",
+			"مولتن كيك الوسط 725 سعر حراري",
 			"مولتين الكبير 730 سعر حراري",
-			"المانجو الوسط 250 سعر حراري",
+			"المانجو الوسط 270 سعر حراري",
 		):
 			self.assertEqual(d.claim_warnings(text, TOPICS, CALORIES, None, WEIGHTS), [], text)
 
 	def test_wrong_or_borrowed_figures_still_warn(self):
-		out = d.claim_warnings("بيستاشيو الوسط 515 سعر حراري", TOPICS, CALORIES, None, WEIGHTS)
+		out = d.claim_warnings("بيستاشيو الوسط 550 سعر حراري", TOPICS, CALORIES, None, WEIGHTS)
 		self.assertTrue(any(w.startswith("calorie figure not approved") for w in out), out)
-		out = d.claim_warnings("كونافة الوسط 515 سعر حراري", TOPICS, CALORIES, None, WEIGHTS)
+		out = d.claim_warnings("كونافة الوسط 550 سعر حراري", TOPICS, CALORIES, None, WEIGHTS)
 		self.assertIn(d.NUTRITION_WARNING, out)
 
 	def test_net_weight_wording_passes_other_grams_do_not(self):
 		for text in (
-			"الوزن الصافي: الوسط 159 جرام والكبير 234 جرام",
-			"ما عدا مانجو 145 و204 جرام، تيراميسو 121 و170 جرام، ومولتن كيك 120 و180 جرام",
-			"Net weight: Medium 159 g, Large 234 g; Mango 145 g / 204 g",
-			"الوسط ١٥٩ جرام",
+			"الوزن الصافي: الوسط 170 جرام والكبير 234 جرام",
+			"ما عدا مانجو 156 و204 جرام، تيراميسو 129 و170 جرام، ومولتن كيك 180 جرام للحجمين",
+			"Net weight: Medium 170 g, Large 234 g; Mango 156 g / 204 g",
+			"الوسط ١٧٠ جرام",
 		):
 			self.assertEqual(d.claim_warnings(text, TOPICS, CALORIES, None, WEIGHTS), [], text)
 		for text in (
 			"الوسط 200 جرام",
-			"الوسط 159 جرام وطبقة الكريمة 40 جرام",
+			"الوسط 170 جرام وطبقة الكريمة 40 جرام",
 			"Medium is 300 g",
-			"الوسط 159 كيلو",
+			"الوسط 170 كيلو",
 			"بالجرام",
 		):
 			out = d.claim_warnings(text, TOPICS, CALORIES, None, WEIGHTS)
 			self.assertIn("banned wording (gram weight): rewrite without it", out, text)
 
 	def test_without_the_weight_fact_every_gram_figure_warns(self):
-		out = d.claim_warnings("الوسط 159 جرام", TOPICS, CALORIES, None, [])
+		out = d.claim_warnings("الوسط 170 جرام", TOPICS, CALORIES, None, [])
 		self.assertIn("banned wording (gram weight): rewrite without it", out)
 
 	def test_weight_figures_and_built_in_facts(self):
-		self.assertEqual(WEIGHTS, [120, 121, 145, 159, 170, 180, 204, 234])
-		self.assertEqual(d.claim_warnings("الوزن الصافي: الوسط 159 جرام والكبير 234 جرام"), [])
+		self.assertEqual(WEIGHTS, [129, 156, 170, 176, 180, 204, 234])
+		self.assertEqual(d.claim_warnings("الوزن الصافي: الوسط 170 جرام والكبير 234 جرام"), [])
 		self.assertIn("banned wording (gram weight): rewrite without it", d.claim_warnings("الوسط 99 جرام"))
 
 	def test_gram_figures_are_not_typed_prices(self):
-		self.assertEqual(d.typed_number_warnings("الوسط 159 جرام والكبير 234 جرام، مانجو 145 و204 جرام"), [])
-		self.assertEqual(d.typed_number_warnings("Medium 159 g, Large 234 g"), [])
+		self.assertEqual(d.typed_number_warnings("الوسط 170 جرام والكبير 234 جرام، مانجو 156 و204 جرام"), [])
+		self.assertEqual(d.typed_number_warnings("Medium 170 g, Large 234 g"), [])
 
 	def test_held_row_is_renamed_in_place(self):
 		old = nutrition.NARROWED[0][0]

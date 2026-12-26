@@ -40,11 +40,11 @@ LARGE_PACKAGING_MARKER = "330"
 # Small (147 ml) jar packaging.  A Small BOM must list both of these and every
 # label on it must end in the marker.  The Medium (212 ml) jar and lid are
 # literally named "Glass Jar" / "Jar Lid" with no size suffix, so they are
-# matched by exact name; anything carrying "212" or "330" is the wrong size.
+# matched by exact name; anything carrying "212", "250" (the Medium jar since Dec 2026) or "330" is the wrong size.
 SMALL_PACKAGING_MARKER = "147"
 SMALL_REQUIRED_PACKAGING = ("Glass Jar 147", "Jar Lid 147")
 MEDIUM_UNSUFFIXED_PACKAGING = ("Glass Jar", "Jar Lid")
-OTHER_SIZE_PACKAGING_MARKERS = ("212", LARGE_PACKAGING_MARKER)
+OTHER_SIZE_PACKAGING_MARKERS = ("212", "250", LARGE_PACKAGING_MARKER)
 
 SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 

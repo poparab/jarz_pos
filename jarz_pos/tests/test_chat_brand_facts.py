@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover
 from jarz_pos.Patches.v1_9 import brand_instructions_arabic_flavour_names as bi_ar_patch
 from jarz_pos.Patches.v1_9 import brand_instructions_english_flavour_names as bi_patch
 from jarz_pos.Patches.v1_9 import calories_servings_espresso_facts as facts_patch
+from jarz_pos.Patches.v1_9 import medium_jar_250_facts as medium
 from jarz_pos.Patches.v1_9 import nutrition_weights_dec_2026 as nutrition
 from jarz_pos.Patches.v1_9 import ready_answers_calories_servings as ra_patch
 from jarz_pos.Patches.v1_9 import registry_alignment_nov_2026 as align
@@ -51,7 +52,8 @@ APP = Path(__file__).resolve().parent.parent
 #: The Brand Fact table as the patches leave it: the v1_9 seed, the 27-28 Nov 2026 facts,
 #: then the 28 Nov 2026 registry alignment.
 AFTER_CALORIES = facts_patch.apply(seed.SEED)
-FACTS = nutrition.apply(align.apply(AFTER_CALORIES))
+BEFORE_250 = nutrition.apply(align.apply(AFTER_CALORIES))
+FACTS = medium.apply(BEFORE_250)
 APPROVED = [f for f in FACTS if f["status"] == "Approved"]
 ALL_TOPICS = [f["topic"] for f in APPROVED]
 CALORIES = d.calorie_allowances(APPROVED)
@@ -384,7 +386,7 @@ class MergeReadyAnswersTest(unittest.TestCase):
 		self.assertIn("عدد الضيوف", servings)
 		# Calories: Mango and Tiramisu only, the 28 Nov figures.
 		calories = by_topic["Calories"]
-		for figure in ("250", "345", "125", "115", "280", "390", "140", "130"):
+		for figure in ("270", "345", "135", "115", "300", "390", "150", "130"):
 			self.assertIn(figure, calories)
 		for gone in ("Blueberry", "Lotus", "Pistachio", "310", "405", "قليل"):
 			self.assertNotIn(gone, calories)
@@ -434,10 +436,10 @@ class FactsPromptTest(unittest.TestCase):
 			"من غير أي مواد حافظة",
 			"سكر أهدى",
 			"شيكولاتة حقيقية",
-			"212 ML",
+			"250 ML",
 			"330 ML",
 			"الوسط حصتين والكبير 3 حصص",
-			"الوسط 250 سعر حراري",
+			"الوسط 270 سعر حراري",
 			"شوت اسبريسو كامل في كل برطمان",
 		):
 			self.assertIn(wording, text)
@@ -449,7 +451,7 @@ class FactsPromptTest(unittest.TestCase):
 			"مكونات طبيعية",
 			"من غير أي مواد حافظة",
 			"سكر أهدى",
-			"212 ML",
+			"250 ML",
 			"اسم الكافيه بتاعك",
 		):
 			self.assertNotIn(wording, d.SYSTEM_PROMPT)
@@ -598,9 +600,9 @@ class CalorieClaimsTest(unittest.TestCase):
 	def test_allowances_come_from_the_approved_rows(self):
 		by = {c["flavour"]: c for c in CALORIES_TWO}
 		self.assertEqual(set(by), {"Mango Cheesecake", "Tiramisu"})
-		for figure in (250, 345, 125, 115):
+		for figure in (270, 345, 135, 115):
 			self.assertIn(figure, by["Mango Cheesecake"]["figures"])
-		for figure in (280, 390, 140, 130):
+		for figure in (300, 390, 150, 130):
 			self.assertIn(figure, by["Tiramisu"]["figures"])
 		self.assertIn("مانجا", by["Mango Cheesecake"]["aliases"])
 		self.assertIn("تيراميسو", by["Tiramisu"]["aliases"])
@@ -608,13 +610,13 @@ class CalorieClaimsTest(unittest.TestCase):
 
 	def test_approved_figures_pass(self):
 		for text in (
-			"Mango الوسط 250 سعر حراري، يعني حصتين، كل حصة 125",
+			"Mango الوسط 270 سعر حراري، يعني حصتين، كل حصة 135",
 			"المانجا الكبير فيها 345 سعر حراري، يعني 3 حصص، كل حصة 115",
-			"Tiramisu الوسط 280 سعرة والكبير 390 سعرة",
-			"250 calories in a Medium Mango jar: 2 servings, 125 calories each",
+			"Tiramisu الوسط 300 سعرة والكبير 390 سعرة",
+			"270 calories in a Medium Mango jar: 2 servings, 135 calories each",
 			"Tiramisu Large: 390 kcal",
 			# A size or a price next to the figure is not a calorie figure.
-			"Mango الوسط 212 ML فيه 250 سعر حراري، وسعره 120 جنيه",
+			"Mango الوسط 250 ML فيه 270 سعر حراري، وسعره 120 جنيه",
 			# Naming the flavour is enough when no figure is given.
 			"سعرات Mango هبعتهالك حالاً",
 		):
@@ -629,13 +631,13 @@ class CalorieClaimsTest(unittest.TestCase):
 		):
 			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
 		# No Approved calories fact on the site: every calorie mention warns.
-		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango الوسط 250 سعر حراري", calories=[]))
-		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings("Mango 250 kcal", ALL_TOPICS))
+		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango الوسط 270 سعر حراري", calories=[]))
+		self.assertIn(d.NUTRITION_WARNING, d.claim_warnings("Mango 270 kcal", ALL_TOPICS))
 
 	def test_wrong_figure_for_an_approved_flavour(self):
 		for text in (
 			"Mango الوسط 310 سعرة والكبير 405 سعرة",
-			"Mango 250 سعر حراري و Blueberry 460 سعر حراري",
+			"Mango 270 سعر حراري و Blueberry 460 سعر حراري",
 			"Tiramisu الكبير 465 kcal",
 		):
 			out = self.warns(text)
@@ -657,7 +659,7 @@ class CalorieClaimsTest(unittest.TestCase):
 		self.assertTrue(any(w.startswith(self.FIGURE) for w in out), out)
 
 	def test_built_in_facts_carry_the_figures(self):
-		self.assertEqual(d.claim_warnings("Mango الوسط 250 سعر حراري"), [])
+		self.assertEqual(d.claim_warnings("Mango الوسط 270 سعر حراري"), [])
 		self.assertTrue(d.claim_warnings("Mango الوسط 310 سعر حراري"))
 
 	def test_low_calorie_is_banned(self):
@@ -665,41 +667,41 @@ class CalorieClaimsTest(unittest.TestCase):
 			self.assertIn("banned wording (low calorie): rewrite without it", self.warns(text), text)
 
 	def test_protein_still_warns(self):
-		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango 250 سعر حراري وفيها بروتين"))
+		self.assertIn(d.NUTRITION_WARNING, self.warns("Mango 270 سعر حراري وفيها بروتين"))
 
 	def test_per_serving_figure_is_not_a_typed_price(self):
-		self.assertEqual(d.typed_number_warnings("الوسط 250 سعر حراري، يعني حصتين، كل حصة 125"), [])
-		self.assertEqual(d.typed_number_warnings("125 kcal per serving"), [])
-		self.assertEqual(d.typed_number_warnings("Medium 250 calories: 2 servings, serving: 125"), [])
-		self.assertEqual(d.typed_number_warnings("كل حصة 125 جنيه"), [d.TYPED_NUMBER_WARNING])
-		self.assertEqual(d.typed_number_warnings("الحساب 125"), [d.TYPED_NUMBER_WARNING])
+		self.assertEqual(d.typed_number_warnings("الوسط 270 سعر حراري، يعني حصتين، كل حصة 135"), [])
+		self.assertEqual(d.typed_number_warnings("135 kcal per serving"), [])
+		self.assertEqual(d.typed_number_warnings("Medium 270 calories: 2 servings, serving: 135"), [])
+		self.assertEqual(d.typed_number_warnings("كل حصة 135 جنيه"), [d.TYPED_NUMBER_WARNING])
+		self.assertEqual(d.typed_number_warnings("الحساب 135"), [d.TYPED_NUMBER_WARNING])
 
 	def test_price_per_serving_is_a_typed_price(self):
 		# No calorie word in the reply: a number after «حصة» is money.
-		for text in ("سعر الحصة 125", "يعني حصتين، كل حصة 125", "price per serving 125", "serving 125"):
+		for text in ("سعر الحصة 135", "يعني حصتين، كل حصة 135", "price per serving 135", "serving 135"):
 			self.assertEqual(d.typed_number_warnings(text), [d.TYPED_NUMBER_WARNING], text)
 		# A calorie word elsewhere does not excuse «سعر الحصة».
 		for text in (
-			"فيها 250 سعر حراري، وسعر الحصة 125",
-			"سعر كل حصة 125 والبرطمان 250 سعر حراري",
-			"250 calories, price per serving 125",
+			"فيها 270 سعر حراري، وسعر الحصة 135",
+			"سعر كل حصة 135 والبرطمان 270 سعر حراري",
+			"270 calories, price per serving 135",
 		):
 			self.assertEqual(d.typed_number_warnings(text), [d.TYPED_NUMBER_WARNING], text)
 
 	def test_cal_is_a_calorie_word(self):
 		for text in ("Blueberry الوسط 300 cal", "Blueberry Medium is 300 cals"):
 			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
-		self.assertEqual(self.warns("Mango Medium 250 cal"), [])
+		self.assertEqual(self.warns("Mango Medium 270 cal"), [])
 		self.assertTrue(any(w.startswith(self.FIGURE) for w in self.warns("Mango Medium 300 cals")))
 		# "cal" after a figure is not a price.
-		self.assertEqual(d.typed_number_warnings("Mango Medium 250 cals"), [])
+		self.assertEqual(d.typed_number_warnings("Mango Medium 270 cals"), [])
 
 	def test_unapproved_flavour_cannot_borrow_approved_figures(self):
 		for text in (
-			"Mango 250 سعر حراري و Blueberry 250 سعر حراري",
-			"المانجا والفراولة الوسط 250 سعر حراري",
+			"Mango 270 سعر حراري و Blueberry 270 سعر حراري",
+			"المانجا والفراولة الوسط 270 سعر حراري",
 			"Tiramisu Large 390 kcal, Lotus the same",
-			"Mango and Red Velvet: Medium 250 calories",
+			"Mango and Red Velvet: Medium 270 calories",
 		):
 			self.assertIn(d.NUTRITION_WARNING, self.warns(text), text)
 		reply = "الكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115"
@@ -715,7 +717,7 @@ class CalorieClaimsTest(unittest.TestCase):
 			[],
 		)
 		# Both approved flavours with their own figures still pass.
-		self.assertEqual(self.warns("Mango الوسط 250 سعر حراري و Tiramisu الوسط 280 سعر حراري"), [])
+		self.assertEqual(self.warns("Mango الوسط 270 سعر حراري و Tiramisu الوسط 300 سعر حراري"), [])
 
 	def test_servings_and_espresso_need_their_facts(self):
 		self.assertEqual(self.warns("الوسط حصتين والكبير 3 حصص"), [])
@@ -1067,6 +1069,36 @@ class ReadyAnswersPatchTest(unittest.TestCase):
 			{"topic": "Greeting", "answer": OLD_CALORIES},
 		):
 			self.assertEqual(ra_patch.updated_row(row), {}, row["topic"])
+
+
+class MediumJar250PatchTest(unittest.TestCase):
+	"""26 Dec 2026: the Medium jar is 250 ml; its size, calories and net weight move together."""
+
+	def test_every_medium_figure_moves_and_nothing_else(self):
+		before = {f["topic"]: f for f in BEFORE_250}
+		changed = {f["topic"] for f in FACTS if f != before[f["topic"]]}
+		self.assertEqual(changed, set(medium.FACT_SWAPS))
+		for topic in changed:
+			both = medium.updated_fact(before[topic])
+			self.assertEqual(set(both), {"fact_ar", "fact_en"}, topic)
+		self.assertNotIn("212", " ".join(f["fact_ar"] + f["fact_en"] for f in APPROVED))
+
+	def test_rerun_changes_nothing(self):
+		self.assertEqual(medium.apply(FACTS), FACTS)
+
+	def test_saved_replies(self):
+		sizes = {"topic": "Sizes", "answer": "• الوسط 212 ML: حصتين\n• الكبير 330 ML: 3 حصص"}
+		self.assertEqual(medium.updated_answer(sizes), "• الوسط 250 ML: حصتين\n• الكبير 330 ML: 3 حصص")
+		calories = {
+			"topic": "Calories",
+			"answer": "• Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345\n"
+			"• Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390",
+		}
+		out = medium.updated_answer(calories)
+		self.assertIn("الوسط 270 سعر حراري، يعني حصتين، كل حصة 135. والكبير 345", out)
+		self.assertIn("الوسط 300 سعر حراري، يعني حصتين، كل حصة 150. والكبير 390", out)
+		self.assertIsNone(medium.updated_answer({"topic": "Calories", "answer": out}))
+		self.assertIsNone(medium.updated_answer({"topic": "Greeting", "answer": "شقة 212 ML"}))
 
 
 if __name__ == "__main__":

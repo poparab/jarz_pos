@@ -651,7 +651,7 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 	{
 		"topic": "Sizes",
 		"when_to_use": "«الأحجام إيه؟»، «الوسط كام ملي؟»",
-		"answer": "عندنا حجمين في برطمان زجاج بغطا: الوسط 212 ML والكبير 330 ML، "
+		"answer": "عندنا حجمين في برطمان زجاج بغطا: الوسط 250 ML والكبير 330 ML، "
 		"والأسعار {{size_prices}} 🥰 تحب أي حجم؟",
 	},
 	{
@@ -667,9 +667,9 @@ DEFAULT_READY_ANSWERS: list[dict[str, str]] = [
 		'Send only the flavour they asked about, from its "Calories per jar" fact. A flavour '
 		"with no such fact gets no figure: «هتأكدلك وأرجع لحضرتك» (rule 4)",
 		"answer": "السعرات للبرطمان كله يافندم 🥰\n"
-		"• مانجو: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. والكبير 345 سعر حراري، يعني 3 حصص، "
+		"• مانجو: الوسط 270 سعر حراري، يعني حصتين، كل حصة 135. والكبير 345 سعر حراري، يعني 3 حصص، "
 		"كل حصة 115\n"
-		"• تيراميسو: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. والكبير 390 سعر حراري، يعني 3 حصص، "
+		"• تيراميسو: الوسط 300 سعر حراري، يعني حصتين، كل حصة 150. والكبير 390 سعر حراري، يعني 3 حصص، "
 		"كل حصة 130\n"
 		"تحب أي size؟",
 	},
@@ -796,8 +796,8 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 	},
 	{
 		"topic": "Sizes",
-		"fact_ar": "الوسط 212 ML والكبير 330 ML",
-		"fact_en": "Medium 212 ML, Large 330 ML [say nothing about how many people a size serves]",
+		"fact_ar": "الوسط 250 ML والكبير 330 ML",
+		"fact_en": "Medium 250 ML, Large 330 ML [say nothing about how many people a size serves]",
 	},
 	{
 		"topic": "Glass jar with a lid",
@@ -878,17 +878,17 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 	},
 	{
 		"topic": "Calories per jar: Mango Cheesecake",
-		"fact_ar": "Mango: الوسط 250 سعر حراري، يعني حصتين، كل حصة 125. "
+		"fact_ar": "Mango: الوسط 270 سعر حراري، يعني حصتين، كل حصة 135. "
 		"والكبير 345 سعر حراري، يعني 3 حصص، كل حصة 115",
-		"fact_en": "Mango Cheesecake: Medium 250 kcal (2 servings, 125 kcal each), Large 345 kcal "
+		"fact_en": "Mango Cheesecake: Medium 270 kcal (2 servings, 135 kcal each), Large 345 kcal "
 		'(3 servings, 115 kcal each) [plain figures only; never "low calorie", «قليل السعرات», '
 		'"light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Tiramisu",
-		"fact_ar": "Tiramisu: الوسط 280 سعر حراري، يعني حصتين، كل حصة 140. "
+		"fact_ar": "Tiramisu: الوسط 300 سعر حراري، يعني حصتين، كل حصة 150. "
 		"والكبير 390 سعر حراري، يعني 3 حصص، كل حصة 130",
-		"fact_en": "Tiramisu: Medium 280 kcal (2 servings, 140 kcal each), Large 390 kcal "
+		"fact_en": "Tiramisu: Medium 300 kcal (2 servings, 150 kcal each), Large 390 kcal "
 		'(3 servings, 130 kcal each) [plain figures only; never "low calorie", «قليل السعرات», '
 		'"light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
@@ -901,38 +901,38 @@ DEFAULT_FACTS: list[dict[str, str]] = [
 	# Recipe-based nutrition approved 19 Dec 2026 (Patches/v1_9/nutrition_weights_dec_2026.py).
 	{
 		"topic": "Calories per jar: Blueberry Cheesecake",
-		"fact_ar": "بلوبيري: الوسط 515 سعر حراري، يعني حصتين، كل حصة 258. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
-		"fact_en": 'Blueberry Cheesecake: Medium 515 kcal (2 servings, 258 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "بلوبيري: الوسط 550 سعر حراري، يعني حصتين، كل حصة 275. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
+		"fact_en": 'Blueberry Cheesecake: Medium 550 kcal (2 servings, 275 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Strawberry Cheesecake",
-		"fact_ar": "فراولة: الوسط 515 سعر حراري، يعني حصتين، كل حصة 258. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
-		"fact_en": 'Strawberry Cheesecake: Medium 515 kcal (2 servings, 258 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "فراولة: الوسط 550 سعر حراري، يعني حصتين، كل حصة 275. والكبير 760 سعر حراري، يعني 3 حصص، كل حصة 253",
+		"fact_en": 'Strawberry Cheesecake: Medium 550 kcal (2 servings, 275 kcal each), Large 760 kcal (3 servings, 253 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Chocolate Hazelnut",
-		"fact_ar": "شوكولاتة بندق: الوسط 620 سعر حراري، يعني حصتين، كل حصة 310. والكبير 900 سعر حراري، يعني 3 حصص، كل حصة 300",
-		"fact_en": 'Chocolate Hazelnut: Medium 620 kcal (2 servings, 310 kcal each), Large 900 kcal (3 servings, 300 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "شوكولاتة بندق: الوسط 685 سعر حراري، يعني حصتين، كل حصة 343. والكبير 900 سعر حراري، يعني 3 حصص، كل حصة 300",
+		"fact_en": 'Chocolate Hazelnut: Medium 685 kcal (2 servings, 343 kcal each), Large 900 kcal (3 servings, 300 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Pistachio",
-		"fact_ar": "بيستاشيو: الوسط 630 سعر حراري، يعني حصتين، كل حصة 315. والكبير 910 سعر حراري، يعني 3 حصص، كل حصة 303",
-		"fact_en": 'Pistachio: Medium 630 kcal (2 servings, 315 kcal each), Large 910 kcal (3 servings, 303 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "بيستاشيو: الوسط 695 سعر حراري، يعني حصتين، كل حصة 348. والكبير 910 سعر حراري، يعني 3 حصص، كل حصة 303",
+		"fact_en": 'Pistachio: Medium 695 kcal (2 servings, 348 kcal each), Large 910 kcal (3 servings, 303 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Red Velvet",
-		"fact_ar": "ريد فيلفت: الوسط 470 سعر حراري، يعني حصتين، كل حصة 235. والكبير 700 سعر حراري، يعني 3 حصص، كل حصة 233",
-		"fact_en": 'Red Velvet: Medium 470 kcal (2 servings, 235 kcal each), Large 700 kcal (3 servings, 233 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "ريد فيلفت: الوسط 525 سعر حراري، يعني حصتين، كل حصة 263. والكبير 700 سعر حراري، يعني 3 حصص، كل حصة 233",
+		"fact_en": 'Red Velvet: Medium 525 kcal (2 servings, 263 kcal each), Large 700 kcal (3 servings, 233 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Calories per jar: Molten Cake",
-		"fact_ar": "مولتن كيك: الوسط 485 سعر حراري، يعني حصتين، كل حصة 243. والكبير 730 سعر حراري، يعني 3 حصص، كل حصة 243",
-		"fact_en": 'Molten Cake: Medium 485 kcal (2 servings, 243 kcal each), Large 730 kcal (3 servings, 243 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
+		"fact_ar": "مولتن كيك: الوسط 725 سعر حراري، يعني حصتين، كل حصة 363. والكبير 730 سعر حراري، يعني 3 حصص، كل حصة 243",
+		"fact_en": 'Molten Cake: Medium 725 kcal (2 servings, 363 kcal each), Large 730 kcal (3 servings, 243 kcal each) [plain figures only; never "low calorie", «قليل السعرات», "light", "diet", "guilt-free", a comparison, a weight or body frame]',
 	},
 	{
 		"topic": "Net weight per jar",
-		"fact_ar": "الوزن الصافي: الوسط 159 جرام والكبير 234 جرام، ما عدا مانجو 145 و204 جرام، تيراميسو 121 و170 جرام، ومولتن كيك 120 و180 جرام",
-		"fact_en": "Net weight: Medium 159 g, Large 234 g; Mango 145 g / 204 g, Tiramisu 121 g / 170 g, Molten Cake 120 g / 180 g [net dessert weight only; never a weight or body-frame claim, never per-layer grams]",
+		"fact_ar": "الوزن الصافي: الوسط 170 جرام والكبير 234 جرام، ما عدا الوسط في ريد فيلفت وشوكولاتة بندق وبيستاشيو 176 جرام، مانجو 156 و204 جرام، تيراميسو 129 و170 جرام، ومولتن كيك 180 جرام للحجمين",
+		"fact_en": "Net weight: Medium 170 g, Large 234 g; Medium Red Velvet, Chocolate Hazelnut and Pistachio 176 g; Mango 156 g / 204 g, Tiramisu 129 g / 170 g, Molten Cake 180 g in both sizes [net dessert weight only; never a weight or body-frame claim, never per-layer grams]",
 	},
 	# Registry alignment approved 28 Nov 2026 (Patches/v1_9/registry_alignment_nov_2026.py).
 	{
