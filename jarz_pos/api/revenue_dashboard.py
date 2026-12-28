@@ -3,13 +3,18 @@
 Endpoint: ``jarz_pos.api.revenue_dashboard.get_revenue_dashboard`` (read-only,
 JARZ Manager or Administrator).
 
-The numbers are the Profit & Loss report's invoice basis, so the two agree:
+The numbers are the Profit & Loss report's invoice basis, with one difference:
+a return counts on the day of the ORIGINAL order (owner decision 2026-12-28), as
+a cancellation already does, so yesterday's order returned today lowers yesterday
+and not today. The P&L keeps the credit note's own date, so the two differ only
+by returns that cross the edge of the range; ``summary.late_returns`` /
+``late_returns_value`` give the ones made in the range for earlier orders.
 
 * only submitted (``docstatus = 1``) Sales Invoices; credit notes
-  (``is_return = 1``) are included as negatives;
+  (``is_return = 1``) are included as negatives, dated by ``_ORDER_DATE``;
 * ``net_sales`` = ``SUM(base_net_total)`` (after discounts, before tax and
   delivery fees), ``shipping_income`` = the ``Shipping Income`` tax rows
-  (``financial_report._shipping_rows``), ``total_revenue`` = the two together;
+  (``_shipping_rows``), ``total_revenue`` = the two together;
 * the B2B / B2C split is ``financial_report.channel_for_purpose`` on
   ``custom_order_purpose``; ``by_source`` uses ``ops_reports._channel_sql``;
 * invoices are limited to the default company, exactly like the P&L report.
@@ -20,7 +25,8 @@ Comparisons are like-for-like. A range shorter than a week compares with the
 same weekdays one week earlier, a longer one with the same-length window just
 before it; when the range ends today, the comparison's last day is cut at the
 current time ("today so far" vs "the same day last week up to now"). The
-``attention`` list names only what needs a look: cancellations, returns, a
+``attention`` list names only what needs a look: cancellations, returns, returns
+made in the range for orders of earlier days (``late_returns``), a
 branch's B2C or a source's sales well down on the comparison, unusual
 discounting.
 
@@ -53,7 +59,6 @@ from jarz_pos.api.financial_report import (
 	NO_BRANCH_LABEL,
 	_accounts,
 	_default_company,
-	_shipping_rows,
 	branch_condition,
 	bucket_key,
 	bucket_keys,
@@ -390,6 +395,7 @@ def build_summary(
 	customers: dict[str, Any],
 	today: date | None = None,
 	cutoff: str | None = None,
+	late_returns: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	cur = aggregate(daily_rows, fd, td)
 	pfd, ptd = compare_window(fd, td)
@@ -442,6 +448,10 @@ def build_summary(
 		"returns": int(cur["returns"]),
 		# Credit notes carry negative net; the contract wants a positive magnitude.
 		"returns_value": _r(-cur["returns_value"]),
+		# Credit notes made in the range for orders of earlier days. Not in any total
+		# here: they lower the day of their own order.
+		"late_returns": int((late_returns or {}).get("late_returns") or 0),
+		"late_returns_value": _r(-_f((late_returns or {}).get("late_returns_value"))),
 		"cancelled": int((cancelled or {}).get("cancelled") or 0),
 		"cancelled_value": _r((cancelled or {}).get("cancelled_value")),
 		"discount_total": _r(cur["discount"]),
@@ -697,12 +707,12 @@ def build_attention(
 ) -> list[dict[str, Any]]:
 	"""What needs a look in the range, most actionable first (pure).
 
-	Kinds: ``cancelled`` / ``returns`` (count, value); ``branch_drop`` (a
+	Kinds: ``cancelled`` / ``returns`` / ``late_returns`` (count, value); ``branch_drop`` (a
 	branch's B2C sales vs the comparison); ``source_drop``; ``discount_high``.
 	Clients phrase each kind themselves.
 	"""
 	out: list[dict[str, Any]] = []
-	for kind in ("cancelled", "returns"):
+	for kind in ("cancelled", "returns", "late_returns"):
 		if summary.get(kind):
 			out.append(
 				{
@@ -813,6 +823,7 @@ def build_dashboard(
 	b2b_customer_rows: list[dict[str, Any]],
 	customers: dict[str, Any],
 	cutoff: str | None = None,
+	late_returns: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
 	"""Assemble the payload (pure).
 
@@ -833,6 +844,7 @@ def build_dashboard(
 		customers=customers,
 		today=today,
 		cutoff=cutoff,
+		late_returns=late_returns,
 	)
 	by_source = build_by_source(daily_rows, fd, td, totals_by(daily_rows, _source_of, cfd, ctd, cut_day))
 	by_branch = build_by_branch(dim_rows, totals_by(daily_rows, _branch_of, cfd, ctd, cut_day))
@@ -857,6 +869,16 @@ def build_dashboard(
 
 # ── fetchers (thin SQL) ───────────────────────────────────────────────────
 
+#: ``ro`` = the original order of a credit note. Every sales query dates a credit note
+#: by its original order; a stand-alone credit note keeps its own date.
+_ORDER_JOIN = """LEFT JOIN `tabSales Invoice` ro
+          ON si.is_return = 1 AND ro.name = si.return_against AND ro.docstatus = 1"""
+_ORDER_DATE = "COALESCE(ro.posting_date, si.posting_date)"
+_ORDER_TIME = "COALESCE(ro.posting_time, si.posting_time)"
+#: A credit note is never dated before its order, so the first test loses nothing and
+#: keeps the ``posting_date`` index usable.
+_ORDER_IN_RANGE = f"si.posting_date >= %(fd)s AND {_ORDER_DATE} BETWEEN %(fd)s AND %(td)s"
+
 
 def _cond(company: str | None, branch: str | None) -> str:
 	"""Constant company/branch filter on alias ``si``; values are bound parameters."""
@@ -875,7 +897,7 @@ def _daily_rows(
 ) -> list[dict[str, Any]]:
 	"""Per (purpose, source, branch, day, late): net (returns netted), orders, returns, discount.
 
-	``late`` = posted after ``cutoff`` (``HH:MM:SS``), so a comparison day can be
+	A credit note takes the day and time of its original order. ``late`` = posted after ``cutoff`` (``HH:MM:SS``), so a comparison day can be
 	cut at the time of the request without another query.
 
 	Discount = invoice-wide ``base_discount_amount`` plus every line's
@@ -885,7 +907,7 @@ def _daily_rows(
 	cond = _cond(company, branch)
 	source = _channel_sql("si")
 	# A fully returned order counts as cancelled: not an order, not order net, no discount
-	# (its credit note already nets `net` to zero; it shows under `cancelled`).
+	# (its credit note, on the same day, already nets `net` to zero; it shows under `cancelled`).
 	live = not_fully_returned_sql("si")
 	# nosemgrep: frappe-sql-format-injection -- only constant fragments, schema-probed column names and constant alias/param names interpolated; values are bound parameters
 	return frappe.db.sql(
@@ -893,8 +915,8 @@ def _daily_rows(
         SELECT si.custom_order_purpose AS purpose,
                {source} AS sale_source,
                COALESCE(NULLIF(si.pos_profile, ''), %(nb)s) AS branch_label,
-               si.posting_date AS posting_date,
-               CASE WHEN si.posting_time > %(cutoff)s THEN 1 ELSE 0 END AS late_flag,
+               {_ORDER_DATE} AS posting_date,
+               CASE WHEN {_ORDER_TIME} > %(cutoff)s THEN 1 ELSE 0 END AS late_flag,
                SUM(si.base_net_total) AS net,
                SUM(CASE WHEN si.is_return = 0 AND {live} THEN 1 ELSE 0 END) AS orders,
                SUM(CASE WHEN si.is_return = 0 AND {live} THEN si.base_net_total ELSE 0 END) AS order_net,
@@ -908,10 +930,11 @@ def _daily_rows(
                         ), 0)
                         ELSE 0 END) AS discount
         FROM `tabSales Invoice` si
+        {_ORDER_JOIN}
         WHERE si.docstatus = 1
-          AND si.posting_date BETWEEN %(fd)s AND %(td)s
+          AND {_ORDER_IN_RANGE}
           {cond}
-        GROUP BY si.custom_order_purpose, sale_source, branch_label, si.posting_date, late_flag
+        GROUP BY si.custom_order_purpose, sale_source, branch_label, {_ORDER_DATE}, late_flag
         """,
 		_params(fd, td, company, branch, nb=NO_BRANCH_LABEL, cutoff=cutoff),
 		as_dict=True,
@@ -948,6 +971,52 @@ def _cancelled(fd: date, td: date, company: str | None, branch: str | None) -> d
 	return rows[0] if rows else {}
 
 
+def _shipping_rows(
+	fd: date, td: date, company: str | None, shipping_account: str | None, branch: str | None = None
+) -> list[dict[str, Any]]:
+	"""Delivery charges billed per purpose: ``financial_report._shipping_rows``, but a
+	credit note counts on the day of its original order, like the sales here."""
+	cond = _cond(company, branch)
+	# nosemgrep: frappe-sql-format-injection -- only constant fragments and constant alias/param names interpolated; values are bound parameters
+	return frappe.db.sql(
+		f"""
+        SELECT si.custom_order_purpose AS purpose, SUM(stc.base_tax_amount) AS amount
+        FROM `tabSales Taxes and Charges` stc
+        JOIN `tabSales Invoice` si
+          ON si.name = stc.parent AND stc.parenttype = 'Sales Invoice'
+        {_ORDER_JOIN}
+        WHERE si.docstatus = 1
+          AND {_ORDER_IN_RANGE}
+          AND (stc.description LIKE 'Shipping Income%%' OR stc.account_head = %(ship)s)
+          {cond}
+        GROUP BY si.custom_order_purpose
+        """,
+		_params(fd, td, company, branch, ship=shipping_account or ""),
+		as_dict=True,
+	)
+
+
+def _late_returns(fd: date, td: date, company: str | None, branch: str | None) -> dict[str, Any]:
+	"""Credit notes made in the range for orders placed before it."""
+	cond = _cond(company, branch)
+	# nosemgrep: frappe-sql-format-injection -- only constant fragments and constant alias/param names interpolated; values are bound parameters
+	rows = frappe.db.sql(
+		f"""
+        SELECT COUNT(*) AS late_returns, COALESCE(SUM(si.base_net_total), 0) AS late_returns_value
+        FROM `tabSales Invoice` si
+        {_ORDER_JOIN}
+        WHERE si.docstatus = 1
+          AND si.is_return = 1
+          AND si.posting_date BETWEEN %(fd)s AND %(td)s
+          AND ro.posting_date < %(fd)s
+          {cond}
+        """,
+		_params(fd, td, company, branch),
+		as_dict=True,
+	)
+	return rows[0] if rows else {}
+
+
 def _dimension_rows(fd: date, td: date, company: str | None, branch: str | None) -> list[dict[str, Any]]:
 	"""Per (branch, purpose, payment method, hour, pickup) for the range.
 
@@ -965,14 +1034,15 @@ def _dimension_rows(fd: date, td: date, company: str | None, branch: str | None)
         SELECT COALESCE(NULLIF(si.pos_profile, ''), %(nb)s) AS branch_label,
                si.custom_order_purpose AS order_purpose,
                TRIM(IFNULL({method}, '')) AS pay_method,
-               HOUR(si.posting_time) AS order_hour,
+               HOUR({_ORDER_TIME}) AS order_hour,
                IFNULL({pickup}, 0) AS pickup_flag,
                SUM(si.base_net_total) AS net,
                SUM(CASE WHEN si.is_return = 0 AND {live} THEN 1 ELSE 0 END) AS orders,
                SUM(CASE WHEN si.is_return = 0 AND {live} THEN si.base_net_total ELSE 0 END) AS order_net
         FROM `tabSales Invoice` si
+        {_ORDER_JOIN}
         WHERE si.docstatus = 1
-          AND si.posting_date BETWEEN %(fd)s AND %(td)s
+          AND {_ORDER_IN_RANGE}
           {cond}
         GROUP BY branch_label, order_purpose, pay_method, order_hour, pickup_flag
         """,
@@ -994,8 +1064,9 @@ def _product_rows(fd: date, td: date, company: str | None, branch: str | None) -
         FROM `tabSales Invoice Item` sii
         JOIN `tabSales Invoice` si
           ON si.name = sii.parent AND sii.parenttype = 'Sales Invoice'
+        {_ORDER_JOIN}
         WHERE si.docstatus = 1
-          AND si.posting_date BETWEEN %(fd)s AND %(td)s
+          AND {_ORDER_IN_RANGE}
           {cond}
         GROUP BY sii.item_code
         ORDER BY net_sales DESC, sii.item_code
@@ -1018,8 +1089,9 @@ def _b2b_customer_rows(fd: date, td: date, company: str | None, branch: str | No
                SUM(si.base_net_total) AS net_sales,
                SUM(CASE WHEN si.is_return = 0 AND {live} THEN 1 ELSE 0 END) AS orders
         FROM `tabSales Invoice` si
+        {_ORDER_JOIN}
         WHERE si.docstatus = 1
-          AND si.posting_date BETWEEN %(fd)s AND %(td)s
+          AND {_ORDER_IN_RANGE}
           AND TRIM(IFNULL(si.custom_order_purpose, '')) = %(b2b_purpose)s
           {cond}
         GROUP BY si.customer
@@ -1095,7 +1167,7 @@ def get_revenue_dashboard(
 	``date_from`` / ``date_to`` default to today .. today (site timezone); the
 	range may not exceed 400 days. ``branch`` is an optional POS Profile and
 	filters every section, the snapshot included. See the module docstring for
-	the definitions shared with the Profit & Loss report.
+	the definitions, and how returns differ from the Profit & Loss report.
 	"""
 	_ensure_jarz_manager()
 	today = getdate(nowdate())
@@ -1145,5 +1217,6 @@ def get_revenue_dashboard(
 		product_rows=_product_rows(fd, td, company, branch) or [],
 		b2b_customer_rows=_b2b_customer_rows(fd, td, company, branch) or [],
 		customers=_customer_counts(fd, td, company, branch),
+		late_returns=_late_returns(fd, td, company, branch),
 		cutoff=cutoff,
 	)

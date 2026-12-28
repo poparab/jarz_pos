@@ -247,6 +247,28 @@ class TestSummary(unittest.TestCase):
 		self.assertEqual(s["b2c_aov"], 200.0)
 		self.assertEqual(s["b2b_aov"], 250.0)
 
+	def test_late_returns_are_reported_but_not_subtracted(self):
+		plain = summary()
+		s = rd.build_summary(
+			daily_rows=october_range_rows(),
+			fd=date(2026, 10, 1),
+			td=date(2026, 10, 3),
+			shipping_rows=[{"purpose": "Standard", "posting_date": date(2026, 10, 1), "amount": 60}],
+			cancelled={},
+			customers={},
+			late_returns={"late_returns": 3, "late_returns_value": -1290.0},
+		)
+		self.assertEqual((s["late_returns"], s["late_returns_value"]), (3, 1290.0))
+		self.assertEqual(s["net_sales"], plain["net_sales"])
+		self.assertEqual((plain["late_returns"], plain["late_returns_value"]), (0, 0.0))
+		self.assertEqual(
+			rd.build_attention(s, [], []),
+			[
+				{"kind": "returns", "severity": "medium", "count": 1, "value": 100.0},
+				{"kind": "late_returns", "severity": "medium", "count": 3, "value": 1290.0},
+			],
+		)
+
 	def test_aov_is_null_with_no_orders(self):
 		only_return = [
 			d("Standard", date(2026, 10, 1), -80, orders=0, order_net=0, returns=1, returns_value=-80),
@@ -842,6 +864,7 @@ class TestEndpoint(unittest.TestCase):
 			"_daily_rows": MagicMock(return_value=[]),
 			"_shipping_rows": MagicMock(return_value=[]),
 			"_cancelled": MagicMock(return_value={}),
+			"_late_returns": MagicMock(return_value={}),
 			"_dimension_rows": MagicMock(return_value=[]),
 			"_product_rows": MagicMock(return_value=[]),
 			"_b2b_customer_rows": MagicMock(return_value=[]),
@@ -947,7 +970,9 @@ class TestQueries(unittest.TestCase):
 			self.assertEqual(rd._product_rows(fd, td, "J", "Dokki"), [])
 			self.assertEqual(rd._b2b_customer_rows(fd, td, "J", "Dokki"), [])
 			self.assertEqual(rd._customer_counts(fd, td, "J", "Dokki"), {})
-		self.assertEqual(len(seen), 6)
+			self.assertEqual(rd._shipping_rows(fd, td, "J", SHIP, "Dokki"), [])
+			self.assertEqual(rd._late_returns(fd, td, "J", "Dokki"), {})
+		self.assertEqual(len(seen), 8)
 		for q, params in seen:
 			self.assertNotIn("Dokki", q)
 			self.assertIn("pos_profile = %(branch)s", q)
@@ -955,17 +980,27 @@ class TestQueries(unittest.TestCase):
 			self.assertEqual((params["branch"], params["company"]), ("Dokki", "J"))
 			self.assertIn("si.docstatus", q)
 
-		daily, cancelled, dims, products, b2b, customers = (q for q, _p in seen)
+		daily, cancelled, dims, products, b2b, customers, shipping, late = (q for q, _p in seen)
+		# A credit note is dated by its original order, everywhere sales are summed.
+		for q in (daily, dims, products, b2b, shipping):
+			self.assertIn("ro.name = si.return_against", q)
+			self.assertIn("COALESCE(ro.posting_date, si.posting_date) BETWEEN %(fd)s AND %(td)s", q)
+		self.assertIn("COALESCE(ro.posting_date, si.posting_date) AS posting_date", daily)
+		self.assertIn("late_flag", daily.split("COALESCE(ro.posting_date, si.posting_date), ")[-1])
+		self.assertEqual(seen[6][1]["ship"], SHIP)
+		# Late returns: made in the range, for an order placed before it.
+		self.assertIn("si.posting_date BETWEEN %(fd)s AND %(td)s", late)
+		self.assertIn("ro.posting_date < %(fd)s", late)
 		self.assertIn("THEN si.base_discount_amount + IFNULL((", daily)
 		self.assertIn("SUM(GREATEST(sii.discount_amount, 0) * sii.qty)", daily)
 		self.assertIn("WHERE sii.parent = si.name", daily)
 		# The cut-off is a bound time, so last week's day can be cut at "now".
-		self.assertIn("CASE WHEN si.posting_time > %(cutoff)s THEN 1 ELSE 0 END AS late_flag", daily)
+		self.assertIn("CASE WHEN COALESCE(ro.posting_time, si.posting_time) > %(cutoff)s THEN 1 ELSE 0 END AS late_flag", daily)
 		self.assertEqual(seen[0][1]["cutoff"], "23:59:59")
 		self.assertIn("si.docstatus = 2", cancelled)
 		self.assertIn("!= 'Amended'", cancelled)
 		# The hour comes from SQL: a Frappe Time value arrives as a timedelta.
-		self.assertIn("HOUR(si.posting_time)", dims)
+		self.assertIn("HOUR(COALESCE(ro.posting_time, si.posting_time))", dims)
 		self.assertIn("LIMIT 10", products)
 		self.assertIn("SUM(sii.base_net_amount)", products)
 		self.assertIn("= %(b2b_purpose)s", b2b)
