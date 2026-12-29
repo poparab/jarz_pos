@@ -1378,44 +1378,52 @@ def _carrot_layer_step(title: str, item: str, share: str, english: str, arabic: 
 	}
 
 
-CARROT_LARGE_STEPS: list[dict[str, Any]] = [
-	_carrot_layer_step(
-		"Cream 1",
-		"Cheesecake Mix",
-		_CARROT_L_FIRST,
-		"Pipe {} of Cheesecake Mix into the bottom of each jar.",
-		"حط {} تشيز كيك ميكس في قاع كل برطمان.",
-	),
-	_carrot_layer_step(
-		"Carrot cake 1",
-		"Carrot Cake",
-		"x0.5",
-		"Add {} of carrot cake and press lightly.",
-		"ضيف {} كيك جزر و اكبسه بخفة.",
-	),
-	_carrot_layer_step(
-		"Cream 2",
-		"Cheesecake Mix",
-		_CARROT_L_CREAM,
-		"Add {} of Cheesecake Mix.",
-		"ضيف {} تشيز كيك ميكس.",
-	),
-	_carrot_layer_step(
-		"Carrot cake 2",
-		"Carrot Cake",
-		"x0.5",
-		"Add {} of carrot cake and press lightly.",
-		"ضيف {} كيك جزر و اكبسه بخفة.",
-	),
-	_carrot_layer_step(
-		"Cream 3",
-		"Cheesecake Mix",
-		_CARROT_L_CREAM,
-		"Finish with {} of Cheesecake Mix.",
-		"اقفل بـ {} تشيز كيك ميكس على الوش.",
-	),
-	dict(CARROT_JAR_STEPS[-1]),
-]
+def _carrot_layer_steps(first: str, cream: str) -> list[dict[str, Any]]:
+	"""Cream, cake, cream, cake, cream, lid. ``first`` and ``cream`` are shares of the BOM cream."""
+	return [
+		_carrot_layer_step(
+			"Cream 1",
+			"Cheesecake Mix",
+			first,
+			"Pipe {} of Cheesecake Mix into the bottom of each jar.",
+			"حط {} تشيز كيك ميكس في قاع كل برطمان.",
+		),
+		_carrot_layer_step(
+			"Carrot cake 1",
+			"Carrot Cake",
+			"x0.5",
+			"Add {} of carrot cake and press lightly.",
+			"ضيف {} كيك جزر و اكبسه بخفة.",
+		),
+		_carrot_layer_step(
+			"Cream 2",
+			"Cheesecake Mix",
+			cream,
+			"Add {} of Cheesecake Mix.",
+			"ضيف {} تشيز كيك ميكس.",
+		),
+		_carrot_layer_step(
+			"Carrot cake 2",
+			"Carrot Cake",
+			"x0.5",
+			"Add {} of carrot cake and press lightly.",
+			"ضيف {} كيك جزر و اكبسه بخفة.",
+		),
+		_carrot_layer_step(
+			"Cream 3",
+			"Cheesecake Mix",
+			cream,
+			"Finish with {} of Cheesecake Mix.",
+			"اقفل بـ {} تشيز كيك ميكس على الوش.",
+		),
+		dict(CARROT_JAR_STEPS[-1]),
+	]
+
+
+CARROT_LARGE_STEPS: list[dict[str, Any]] = _carrot_layer_steps(_CARROT_L_FIRST, _CARROT_L_CREAM)
+# The 250 ml Medium, tried and approved by the owner on 2026-12-29: cream 9, cake 32, cream 35,
+# cake 32, cream 35 = 143 g. Cream is 79 g in all: 9/79 and 35/79.
+CARROT_MEDIUM_STEPS: list[dict[str, Any]] = _carrot_layer_steps("x0.113924", "x0.443038")
 
 
 def build_carrot_jar_sop(item_code: str, version: int) -> dict[str, Any]:
@@ -1436,6 +1444,19 @@ def build_carrot_jar_sop(item_code: str, version: int) -> dict[str, Any]:
 	}
 
 
+def build_carrot_medium_sop() -> dict[str, Any]:
+	return {
+		**build_carrot_jar_sop("Carrot cake Medium", 4),
+		"approved_on": "2026-12-29",
+		"change_summary": "Five layers: cream 9, cake 32, cream 35, cake 32, cream 35 = 143 g (250 ml jar).",
+		"notes": (
+			"Layers from the owner after a trial, 2026-12-29: 64 g carrot cake + 79 g Cheesecake Mix. "
+			"Every figure in the steps comes from the jar BOM."
+		),
+		"steps": [dict(step) for step in CARROT_MEDIUM_STEPS],
+	}
+
+
 def build_carrot_large_sop() -> dict[str, Any]:
 	return {
 		**build_carrot_jar_sop("Carrot cake Large", 2),
@@ -1452,7 +1473,7 @@ def build_carrot_large_sop() -> dict[str, Any]:
 
 
 CARROT_JAR_SOPS: list[dict[str, Any]] = [
-	build_carrot_jar_sop("Carrot cake Medium", 3),
+	build_carrot_medium_sop(),
 	build_carrot_large_sop(),
 ]
 
