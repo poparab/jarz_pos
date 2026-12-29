@@ -2983,6 +2983,7 @@ def _run_invoice_amendment_job(
 	promo_codes: Any = None,
 	keep_source_promo_codes: bool | int | str | None = None,
 	fulfil_from_factory: bool | int | str | None = None,
+	confirm_large_reduction: bool | int | str | None = None,
 ) -> dict[str, Any]:
 	"""Queueable job that supersedes a submitted invoice and recreates it from the POS payload."""
 	if _create_amendment_invoice is None:
@@ -3354,7 +3355,14 @@ def _run_invoice_amendment_job(
 							row_rate = 0.0
 				submitted_total += row_rate * row_qty
 
-	if source_grand_total > 0 and submitted_total < 0.5 * source_grand_total:
+	# A big cut is asked about, not forbidden (order 24853: one of two identical boxes
+	# could not be removed). A cart worth nothing is never confirmable: that is a lossy
+	# rebuild whose lines could not be priced, not a decision.
+	is_large_reduction = source_grand_total > 0 and submitted_total < 0.5 * source_grand_total
+	large_reduction_confirmed = (
+		is_large_reduction and submitted_total > 0 and _is_truthy_flag(confirm_large_reduction)
+	)
+	if is_large_reduction and not large_reduction_confirmed:
 		if inv_lock_acquired:
 			try:
 				frappe.db.sql("SELECT RELEASE_LOCK(%s)", (inv_lock_key,))
@@ -3364,10 +3372,11 @@ def _run_invoice_amendment_job(
 			"success": False,
 			"request_id": request_id,
 			"error": _(
-				f"Submitted cart total ({submitted_total:.2f}) is less than 50% of the source invoice total "
-				f"({source_grand_total:.2f}). If intentional, contact your manager."
+				f"This edit cuts the order from {source_grand_total:.2f} to {submitted_total:.2f}, "
+				f"more than half. If that is right, update the app, submit again and confirm."
 			),
 			"amendment_block_code": "suspicious_diff",
+			"can_confirm": submitted_total > 0,
 			"source_grand_total": source_grand_total,
 			"submitted_total": submitted_total,
 		}
@@ -3749,6 +3758,14 @@ def _run_invoice_amendment_job(
 			replacement_invoice_name,
 			(f"Created as amendment of {invoice_id} by {initiated_by}. " f"Request ID: {request_id}."),
 		)
+		if large_reduction_confirmed:
+			_add_invoice_audit_comment(
+				replacement_invoice_name,
+				(
+					f"{initiated_by} confirmed cutting the order by more than half: "
+					f"{source_grand_total:.2f} to {submitted_total:.2f} before delivery."
+				),
+			)
 
 		# Carry operational Jarz notes forward onto the live replacement so the
 		# Kanban note badge + latest-note preview survive the cancel-and-recreate
@@ -3886,12 +3903,16 @@ def submit_invoice_amendment(
 	promo_codes: Any = None,
 	keep_source_promo_codes: bool | int | str | None = None,
 	fulfil_from_factory: bool | int | str | None = None,
+	confirm_large_reduction: bool | int | str | None = None,
 ) -> dict[str, Any]:
 	"""Supersede a submitted invoice and recreate it from the edited POS cart payload.
 
 	``fulfil_from_factory`` (ship from factory): omitted → the replacement keeps the
 	source's ``custom_fulfilment_warehouse``; ``1`` / ``0`` → the operator's choice.
 	The B2B-Supply-only and manager / B2B Sales Rep checks re-run on the replacement.
+
+	``confirm_large_reduction=1``: the operator was shown a ``suspicious_diff`` refusal
+	(cart under half the order's total, ``can_confirm`` true) and said it is right.
 
 	``promo_codes`` (JSON list): the codes the operator left applied in the edit cart,
 	authoritative when sent -- ``[]`` removes the source's codes. Omitted (older apps)
@@ -4056,6 +4077,11 @@ def submit_invoice_amendment(
 		# Only when the app sent it: an amendment that never mentions the switch
 		# keeps exactly the job call it had before the switch existed.
 		**({"fulfil_from_factory": fulfil_from_factory} if fulfil_from_factory is not None else {}),
+		**(
+			{"confirm_large_reduction": confirm_large_reduction}
+			if confirm_large_reduction is not None
+			else {}
+		),
 	)
 
 

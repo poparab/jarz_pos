@@ -341,6 +341,73 @@ class TestAmendmentRejectsSuspiciousShrink(unittest.TestCase):
 		self.assertFalse(result.get("success"))
 		self.assertEqual(result.get("amendment_block_code"), "suspicious_diff")
 
+	def _run_large_cut(self, rate, **kwargs):
+		"""Order 24853: 1,320 down to one 600 box."""
+		inv = _make_invoice(grand_total=1320.0)
+		inv.flags = SimpleNamespace()
+		inv.reload = inv.cancel = lambda: None
+		create = MagicMock(return_value={"invoice_name": "ACC-SINV-TEST-24853"})
+		comment = MagicMock()
+		with (
+			patch("jarz_pos.api.manager.frappe", self._build_mock_frappe()),
+			patch("jarz_pos.services.invoice_creation._resolve_item_rate", return_value=0.0),
+			patch("jarz_pos.api.manager._create_amendment_invoice", create),
+			patch("jarz_pos.api.manager._find_existing_amendment_invoice", return_value=None),
+			patch("jarz_pos.api.manager.get_invoice_amendment_eligibility", return_value={"can_amend": True}),
+			patch("jarz_pos.api.manager._find_submitted_payment_entries", return_value=[]),
+			patch("jarz_pos.api.manager.frappe.get_doc", side_effect=lambda *a, **k: inv),
+			patch("jarz_pos.api.manager.assert_pos_profile_matches_territory", return_value=None),
+			patch("jarz_pos.api.manager._mark_source_invoice_as_amended", return_value=None),
+			patch("jarz_pos.api.manager._add_invoice_audit_comment", comment),
+			patch("jarz_pos.api.manager._build_invoice_amendment_response", return_value={"success": True}),
+			patch("jarz_pos.api.manager._temporary_invoice_creation_form_context", MagicMock()),
+		):
+			from jarz_pos.api.manager import _run_invoice_amendment_job
+
+			result = _run_invoice_amendment_job(
+				invoice_id="ACC-SINV-TEST-001",
+				request_id="test-req-24853",
+				cart_json=_make_cart_json([{"rate": rate, "qty": 1}]),
+				pos_profile_name="Nasr city",
+				**kwargs,
+			)
+		return result, create, [str(call.args[1]) for call in comment.call_args_list]
+
+	def test_large_cut_is_offered_for_confirmation(self):
+		result, create, _comments = self._run_large_cut(600)
+
+		self.assertEqual(result.get("amendment_block_code"), "suspicious_diff")
+		self.assertTrue(result.get("can_confirm"))
+		self.assertEqual(result.get("source_grand_total"), 1320.0)
+		self.assertEqual(result.get("submitted_total"), 600.0)
+		create.assert_not_called()
+
+	def test_an_explicit_zero_flag_is_not_a_confirmation(self):
+		result, create, _comments = self._run_large_cut(600, confirm_large_reduction="0")
+
+		self.assertEqual(result.get("amendment_block_code"), "suspicious_diff")
+		create.assert_not_called()
+
+	def test_confirmed_large_cut_goes_through_and_is_recorded(self):
+		result, create, comments = self._run_large_cut(600, confirm_large_reduction=1)
+
+		self.assertTrue(result.get("success"), result)
+		create.assert_called_once()
+		self.assertTrue(any("confirmed cutting the order" in text for text in comments), comments)
+
+	def test_a_normal_edit_with_the_flag_records_no_confirmation(self):
+		result, _create, comments = self._run_large_cut(1000, confirm_large_reduction=1)
+
+		self.assertTrue(result.get("success"), result)
+		self.assertFalse(any("confirmed cutting" in text for text in comments))
+
+	def test_a_cart_worth_nothing_cannot_be_confirmed(self):
+		result, create, _comments = self._run_large_cut(0, confirm_large_reduction=1)
+
+		self.assertEqual(result.get("amendment_block_code"), "suspicious_diff")
+		self.assertFalse(result.get("can_confirm"))
+		create.assert_not_called()
+
 	def test_accepts_total_above_50_percent(self):
 		inv = _make_invoice(grand_total=500.0)
 		# Submitted total = 300 (60% → above 50%)
