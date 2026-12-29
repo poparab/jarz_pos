@@ -1361,10 +1361,10 @@ CARROT_JAR_STEPS: list[dict[str, Any]] = [
 ]
 
 
-# The Large jar in layers (owner, 2026-12-29): cream 12, cake 40, cream 40, cake 40, cream 40
-# = 172 g. Cream is 92 g in all, so the shares below are 12/92 and 40/92 of the BOM line.
-_CARROT_L_FIRST = "x0.130435"
-_CARROT_L_CREAM = "x0.434783"
+# The Large jar in layers (owner, 2026-12-29): cream 12, cake 35, cream 43, cake 35, cream 43
+# = 168 g. Cream is 98 g in all, so the shares below are 12/98 and 43/98 of the BOM line.
+_CARROT_L_FIRST = "x0.122449"
+_CARROT_L_CREAM = "x0.438776"
 
 
 def _carrot_layer_step(title: str, item: str, share: str, english: str, arabic: str) -> dict[str, Any]:
@@ -1441,10 +1441,10 @@ def build_carrot_large_sop() -> dict[str, Any]:
 		**build_carrot_jar_sop("Carrot cake Large", 2),
 		"approved_on": "2026-12-29",
 		"change_summary": (
-			"Five layers: cream 12, cake 40, cream 40, cake 40, cream 40 = 172 g (was 75 g cake + 124 g cream)."
+			"Five layers: cream 12, cake 35, cream 43, cake 35, cream 43 = 168 g (was 75 g cake + 124 g cream)."
 		),
 		"notes": (
-			"Layers from the owner, 2026-12-29: 80 g carrot cake + 92 g Cheesecake Mix. Every figure in "
+			"Layers from the owner, 2026-12-29: 70 g carrot cake + 98 g Cheesecake Mix. Every figure in "
 			"the steps comes from the jar BOM."
 		),
 		"steps": [dict(step) for step in CARROT_LARGE_STEPS],

@@ -36,7 +36,7 @@ BOM_PER_JAR = {
 	},
 	"Tiramisu Medium": MEDIUM,
 	"Tiramisu Small": {code: qty * 2 / 3 for code, qty in MEDIUM.items()},
-	"Carrot cake Large": {"Carrot Cake": 0.080, "Cheesecake Mix": 0.092},
+	"Carrot cake Large": {"Carrot Cake": 0.070, "Cheesecake Mix": 0.098},
 }
 
 
@@ -819,7 +819,7 @@ class TestItemsFilter(unittest.TestCase):
 
 
 class TestCarrotLarge(unittest.TestCase):
-	def test_five_layers_read_12_then_40s(self):
+	def test_five_layers_read_12_35_43_35_43(self):
 		import re
 
 		_recipe, rendered = render_recipe("Carrot cake Large")
@@ -827,7 +827,7 @@ class TestCarrotLarge(unittest.TestCase):
 		for step in rendered["steps"][:-1]:
 			self.assertNotIn("{{", step["instruction_html"])
 			grams.append(re.findall(r"\d+(?:\.\d+)?", step["instruction_html"].split("\n")[0])[0])
-		self.assertEqual(["12", "40", "40", "40", "40"], grams)
+		self.assertEqual(["12", "35", "43", "35", "43"], grams)
 
 
 if __name__ == "__main__":
