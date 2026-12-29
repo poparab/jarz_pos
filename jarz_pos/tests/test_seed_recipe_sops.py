@@ -822,11 +822,11 @@ class TestCarrotLarge(unittest.TestCase):
 	def test_five_layers_read_12_then_40s(self):
 		import re
 
-		steps = render_recipe("Carrot cake Large")["steps"]
+		_recipe, rendered = render_recipe("Carrot cake Large")
 		grams = []
-		for step in steps[:-1]:
-			self.assertNotIn("{{", step["instruction"])
-			grams.append(re.findall(r"\d+(?:\.\d+)?", step["instruction"].split("\n")[0])[0])
+		for step in rendered["steps"][:-1]:
+			self.assertNotIn("{{", step["instruction_html"])
+			grams.append(re.findall(r"\d+(?:\.\d+)?", step["instruction_html"].split("\n")[0])[0])
 		self.assertEqual(["12", "40", "40", "40", "40"], grams)
 
 
