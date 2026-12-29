@@ -38,7 +38,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import frappe
-from frappe.utils import add_days, getdate, now_datetime, nowdate
+from frappe.utils import add_days, cint, getdate, now_datetime, nowdate
 
 # THE definition of "which item groups are a sellable jar", shared with the
 # daily plan and the bases screen.
@@ -49,6 +49,7 @@ from jarz_pos.api.daily_plan import FINISHED_GOODS_GROUPS
 # the same).
 from jarz_pos.api.production import _ensure_production_view_access
 from jarz_pos.services import factory_fulfilment as _factory_fulfilment
+from jarz_pos.services import factory_holds as _factory_holds
 
 # The gate on the transfer this plan feeds, imported rather than restated.  A
 # plan the caller may read but not act on is a screen that ends in "Not
@@ -467,8 +468,11 @@ def get_branch_replenishment(
 
 	source_available = {code: stock.get((source, code), 0.0) for code in item_codes}
 	# Jars a ship-from-factory B2B order has booked but not yet taken are on the
-	# shelf yet already sold: never offer them to a branch.
-	source_available = _factory_fulfilment.subtract_committed(source_available, source)
+	# shelf yet already sold: never offer them to a branch, unless a manager
+	# released that flavour because the order takes the next batch.
+	source_available = _factory_fulfilment.subtract_committed(
+		source_available, source, for_branch_send=True
+	)
 	pending_moves = _resolve_pending_moves(branch_warehouses, item_codes, source=source)
 	reserved = _resolve_reserved(branch_warehouses, item_codes)
 
@@ -487,6 +491,23 @@ def get_branch_replenishment(
 		reserved=reserved,
 		rates=rates or None,
 	)
+
+
+@frappe.whitelist()
+def get_factory_order_holds() -> dict[str, Any]:
+	"""Booked factory orders still waiting, and which flavours are kept for them."""
+	_ensure_transfer_access()
+	codes = [item["item_code"] for item in _resolve_jar_items()]
+	return {"orders": _factory_holds.list_orders(codes)}
+
+
+@frappe.whitelist(methods=["POST"])
+def set_factory_order_hold(invoice: str, item_code: str, keep: Any = 1) -> dict[str, Any]:
+	"""Keep one flavour at the factory for its order, or let the branches have it."""
+	_ensure_transfer_access()
+	codes = [item["item_code"] for item in _resolve_jar_items()]
+	_factory_holds.set_keep(str(invoice), str(item_code), bool(cint(keep)), codes)
+	return {"orders": _factory_holds.list_orders(codes)}
 
 
 # ── Send history ────────────────────────────────────────────────────────

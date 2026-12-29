@@ -792,6 +792,48 @@ class TestCommittedStock(_Base):
 		self.assertEqual({"A": 6.0, "B": 3.0}, ff.subtract_committed({"A": 10.0, "B": 3.0}, FG))
 		self.assertEqual({"A": 10.0}, ff.subtract_committed({"A": 10.0}, BRANCH))
 
+	def test_released_flavour_is_free_for_branches_but_still_owed_to_production(self):
+		from jarz_pos.services import factory_holds
+
+		self.db()
+		self.p(ff, "committed_factory_qty", return_value={"A": 14.0, "B": 4.0})
+		self.p(factory_holds, "released_qty", return_value={"A": 14.0})
+		stock = {"A": 18.0, "B": 60.0}
+		self.assertEqual({"A": 18.0, "B": 56.0}, ff.subtract_committed(stock, FG, for_branch_send=True))
+		self.assertEqual({"A": 4.0, "B": 56.0}, ff.subtract_committed(stock, FG))
+
+	def test_an_unreadable_release_keeps_the_jars(self):
+		self.db()
+		self.p(ff, "committed_factory_qty", return_value={"A": 4.0})
+		self.p(frappe.db, "sql", side_effect=Exception("no table yet"))
+		self.assertEqual({"A": 6.0}, ff.subtract_committed({"A": 10.0}, FG, for_branch_send=True))
+
+	def test_release_ends_at_the_next_batch_and_only_covers_waiting_orders(self):
+		from jarz_pos.services import factory_holds
+
+		self.db()
+		sql = self.p(frappe.db, "sql", return_value=[{"item_code": "A", "qty": 14}])
+		self.assertEqual({"A": 14.0}, factory_holds.released_qty(["A"], FG))
+		query = sql.call_args[0][0]
+		for needle in ("se.purpose = 'Manufacture'", "sle.creation > hr.released_at", "tabDelivery Note Item"):
+			self.assertIn(needle, query)
+
+	def test_set_keep_writes_one_row_and_refuses_a_gone_order(self):
+		from jarz_pos.services import factory_holds
+
+		self.db()
+		order = {"invoice": "SI-1", "lines": [{"item_code": "A", "item_name": "A", "keep": True}]}
+		self.p(factory_holds, "list_orders", return_value=[order])
+		delete = self.p(frappe.db, "delete")
+		get_doc = self.p(frappe, "get_doc")
+		factory_holds.set_keep("SI-1", "A", True, ["A"])
+		get_doc.assert_not_called()
+		factory_holds.set_keep("SI-1", "A", False, ["A"])
+		delete.assert_called_once()
+		self.assertEqual("SI-1", get_doc.call_args_list[0][0][0]["sales_invoice"])
+		with self.assertRaises(Exception):
+			factory_holds.set_keep("SI-2", "A", False, ["A"])
+
 	def test_factory_stock_is_actual_less_committed(self):
 		self.db()
 		self.p(frappe, "get_all", return_value=[{"item_code": "PIST-M", "actual_qty": 30}])

@@ -492,8 +492,14 @@ def factory_stock(item_codes, warehouse: str | None = None) -> dict[str, dict[st
 	}
 
 
-def subtract_committed(available: dict[str, float], warehouse: str | None) -> dict[str, float]:
+def subtract_committed(
+	available: dict[str, float], warehouse: str | None, *, for_branch_send: bool = False
+) -> dict[str, float]:
 	"""``available`` less what factory orders still hold, when ``warehouse`` IS the factory store.
+
+	``for_branch_send`` gives back the flavours a manager released to the branches
+	(``services.factory_holds``). The production planners must NOT pass it: a
+	released jar is still owed to its order, so it has to be made again.
 
 	For the planners that read the factory Bin to decide what can go to a branch
 	or what must be made. Any other warehouse, or any failure, returns the input
@@ -506,6 +512,13 @@ def subtract_committed(available: dict[str, float], warehouse: str | None) -> di
 		committed = committed_factory_qty(list(available), warehouse=factory)
 		if not committed:
 			return available
+		if for_branch_send:
+			from jarz_pos.services import factory_holds
+
+			released = factory_holds.released_qty(list(committed), factory)
+			committed = {
+				code: max(0.0, qty - released.get(code, 0.0)) for code, qty in committed.items()
+			}
 		return {code: _float(qty) - committed.get(code, 0.0) for code, qty in available.items()}
 	except Exception:
 		return available
