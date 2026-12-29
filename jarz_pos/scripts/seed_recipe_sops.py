@@ -1384,6 +1384,187 @@ CARROT_JAR_SOPS: list[dict[str, Any]] = [
 	build_carrot_jar_sop("Carrot cake Large", 1),
 ]
 
+# Hot chocolate cup (owner, 2026-12-29: "add the product to the system"). Base chosen 2026-11-07,
+# vanilla added 2026-12-12. One base batch = 30 cups: the 32-cup amounts, less about 7% left in the
+# pot and piping bag, gives 30 x 102 g. The cup is Kandil's 360 ml glass (item "Glass Cup 360").
+HOT_CHOCOLATE_GROUP = "Hot Chocolate"
+
+HOT_CHOCOLATE_BASE = {
+	"item_code": "Hot Chocolate Base",
+	"version": 1,
+	"track": "Winter warmer",
+	"category": "Mixes & fillings",
+	"approved_on": "2026-11-07",
+	"yield_percent": 93,
+	"prep_time_mins": 30,
+	"equipment": "Pot (4 litres or more), whisk, spatula, big heatproof bowl, scale, probe thermometer",
+	"change_summary": "First version: thick dark + milk chocolate base with vanilla.",
+	"notes": (
+		"One batch fills 30 cups at 102 g. It is the 32-cup amount: about 7% stays in the pot and the "
+		"piping bag (an estimate, weigh the first batch to confirm).\n"
+		"Cream: Almarai dairy cream, not the Dr Baker cream used for cakes.\n"
+		"No fruit flavours: the acid can curdle the milk."
+	),
+	"steps": [
+		{
+			"title": "Chop the chocolate",
+			"instruction": (
+				"Chop {{item:Belcolade Belgian chocolate 60%|grams}} dark chocolate and "
+				"{{item:Belcolade Milk Chocolate|grams}} milk chocolate into one big bowl.\n"
+				"قطّع {{item:Belcolade Belgian chocolate 60%|grams}} شوكولاتة غامقة و "
+				"{{item:Belcolade Milk Chocolate|grams}} شوكولاتة بالحليب في بولة كبيرة واحدة."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Whisk the cornstarch into cold milk",
+			"instruction": (
+				"Whisk {{item:Cornstarch|grams}} cornstarch into {{item:fresh milk|grams}} COLD milk until "
+				"there are no lumps.\n"
+				"اخفق {{item:Cornstarch|grams}} نشا في {{item:fresh milk|grams}} لبن ساقع لحد ما "
+				"التكتلات تختفي."
+			),
+			"duration_mins": 2,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Mix the cream, cocoa and salt",
+			"instruction": (
+				"In the pot, whisk {{item:coco powder|grams}} cocoa and {{item:Salt|grams}} salt into "
+				"{{item:Almarai cream|grams}} Almarai cream, then add the milk mix.\n"
+				"في الحلة اخفق {{item:coco powder|grams}} كاكاو و {{item:Salt|grams}} ملح في "
+				"{{item:Almarai cream|grams}} كريمة المراعي، وبعدين ضيف خليط اللبن."
+			),
+			"duration_mins": 3,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Boil for 1 minute",
+			"instruction": (
+				"Bring to the boil and boil for 1 full minute, stirring all the time, until it thickens.\n"
+				"سيبه يغلي دقيقة كاملة مع التقليب المستمر لحد ما يتقل."
+			),
+			"duration_mins": 8,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Pour over the chocolate",
+			"instruction": (
+				"Pour it over the chocolate, wait 1 minute, then stir from the centre outwards until smooth "
+				"and glossy.\n"
+				"صبه على الشوكولاتة، استنى دقيقة، وبعدين قلّب من النص لبره لحد ما يبقى ناعم وبيلمع."
+			),
+			"duration_mins": 5,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Add the vanilla last",
+			"instruction": (
+				"Off the heat, stir in {{item:kamina vanilla|grams}} vanilla.\n"
+				"بعيد عن النار ضيف {{item:kamina vanilla|grams}} فانيليا وقلّب."
+			),
+			"duration_mins": 1,
+			"scaling_mode": "Per Batch",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Cool to 35-40 °C",
+			"instruction": (
+				"Let it cool to 35-40 °C, then fill the cups straight away. Below about 30 °C it is too stiff "
+				"to pipe: warm it gently over hot water, never boil it again.\n"
+				"سيبه يبرد لحد 35-40 درجة وعبّي الكوبايات على طول. تحت 30 درجة بيتقل: دفيه بالراحة "
+				"على حمام مية، وما تغليهوش تاني."
+			),
+			"duration_mins": 20,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+			"capture_type": "Temperature",
+			"capture_label": "Base temperature (°C)",
+			"capture_min": 35,
+			"capture_max": 40,
+		},
+	],
+}
+
+HOT_CHOCOLATE_CLASSIC = {
+	"item_code": "Hot Chocolate Classic",
+	"version": 1,
+	"track": "Winter warmer",
+	"category": "Jars",
+	"approved_on": "2026-12-29",
+	"yield_percent": 100,
+	"prep_time_mins": 20,
+	"equipment": "Piping bag, scale, tray, clean dry cups",
+	"change_summary": "First version.",
+	"notes": (
+		"Sold with a side bag: marshmallow, stirrer and a 200 ml milk pack. The bag stays outside the cup.\n"
+		"Shelf life is not tested yet: use within 5 days at 5 °C or below.\n"
+		"Customer: lid off, pour in the whole milk pack, microwave 1 minute, stir well from the bottom, "
+		"1 more minute, stir again, marshmallows on top."
+	),
+	"steps": [
+		{
+			"title": "Fill the cups",
+			"instruction": (
+				"Pipe {{item:Hot Chocolate Base|grams|each}} of base at 35-40 °C into each clean, dry cup. "
+				"Weigh the first few.\n"
+				"عبّي {{item:Hot Chocolate Base|grams|each}} بيس على حرارة 35-40 درجة في كل كوباية نضيفة "
+				"وناشفة. اوزن أول كام كوباية."
+			),
+			"duration_mins": 1,
+			"scaling_mode": "Per Unit",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Cool uncovered, then lid",
+			"instruction": (
+				"Cool the cups uncovered. Put the lids on only when they are cold, so no water forms inside.\n"
+				"سيب الكوبايات تبرد من غير غطا. حط الغطا بس لما تبرد خالص عشان ما يتكونش مية جواها."
+			),
+			"duration_mins": 60,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Label",
+			"instruction": (
+				"Stick on the label with the date made and the use-by date.\n"
+				"الزق الليبل وعليه تاريخ الإنتاج وتاريخ الانتهاء."
+			),
+			"duration_mins": 1,
+			"scaling_mode": "Per Unit",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Pack the side bag",
+			"instruction": (
+				"In each side bag: {{item:Marshmallow|grams|each}} marshmallow, 1 wooden stirrer and 1 milk "
+				"pack of 200 ml. Close it.\n"
+				"في كل كيس: {{item:Marshmallow|grams|each}} مارشميلو ومقلب خشب وعلبة لبن 200 مل. اقفله."
+			),
+			"duration_mins": 1,
+			"scaling_mode": "Per Unit",
+			"requires_confirmation": 1,
+		},
+		{
+			"title": "Fridge",
+			"instruction": (
+				"Keep the cups at 5 °C or below until they leave.\n"
+				"احفظ الكوبايات في التلاجة على 5 درجات أو أقل لحد ما تخرج."
+			),
+			"duration_mins": 2,
+			"scaling_mode": "Fixed",
+			"requires_confirmation": 1,
+		},
+	],
+}
+
 RECIPES: list[dict[str, Any]] = [
 	CHEESECAKE_MIX,
 	FUDGE_CAKE,
@@ -1398,6 +1579,8 @@ RECIPES: list[dict[str, Any]] = [
 	*MANGO_SOPS,
 	CARROT_CAKE,
 	*CARROT_JAR_SOPS,
+	HOT_CHOCOLATE_BASE,
+	HOT_CHOCOLATE_CLASSIC,
 ]
 
 
@@ -1434,6 +1617,9 @@ def _apply(doc, recipe: dict[str, Any]) -> None:
 	doc.version = recipe["version"]
 	doc.stage = stage
 	doc.track = recipe.get("track") or "Standard line"
+	# Only when the data names one: a category picked in the app must survive a re-seed.
+	if recipe.get("category"):
+		doc.category = recipe["category"]
 	# Only an Approved recipe with an Item is ever on the Production Board.
 	doc.is_active = 1 if (stage == "Approved" and item_code) else 0
 	title = recipe.get("recipe_title")

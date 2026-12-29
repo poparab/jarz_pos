@@ -225,6 +225,7 @@ class TestBowlPriceListOnlyGuard(unittest.TestCase):
 	def test_the_group_is_price_list_only(self):
 		self.assertIn("Bowl", ic.PRICE_LIST_ONLY_ITEM_GROUPS)
 		self.assertIn("Small", ic.PRICE_LIST_ONLY_ITEM_GROUPS)
+		self.assertIn("Hot Chocolate", ic.PRICE_LIST_ONLY_ITEM_GROUPS)
 
 	def test_bowl_on_a_standard_order_is_refused(self):
 		with patch("jarz_pos.services.invoice_creation.frappe") as mf:
@@ -295,12 +296,15 @@ class TestBowlIsNotABase(unittest.TestCase):
 				return_value=[
 					row("Tiramisu Bowl", "Bowl"),
 					row("Tiramisu Medium", "Medium"),
+					row("Hot Chocolate Classic", "Hot Chocolate"),
 					row("Butter Biscuit", "Sub Assemblies"),
 				],
 			),
 		):
 			out = daily_plan.get_plan_template(plan_date="2026-12-23")
-		self.assertEqual(["Tiramisu Bowl", "Tiramisu Medium"], [i["item_code"] for i in out["items"]])
+		self.assertEqual(
+			["Tiramisu Bowl", "Tiramisu Medium", "Hot Chocolate Classic"], [i["item_code"] for i in out["items"]]
+		)
 		self.assertTrue(out["items"][0]["uses_mix"])
 
 	def test_bowls_stay_out_of_the_jar_totals(self):
@@ -309,6 +313,7 @@ class TestBowlIsNotABase(unittest.TestCase):
 		plan = SimpleNamespace(
 			lines=[
 				SimpleNamespace(item_code="Tiramisu Bowl", item_group="Bowl", planned_qty=3, actual_qty=2),
+				SimpleNamespace(item_code="Hot Chocolate Classic", item_group="Hot Chocolate", planned_qty=30, actual_qty=30),
 				SimpleNamespace(item_code="Tiramisu Medium", item_group="Medium", planned_qty=50, actual_qty=40),
 				SimpleNamespace(item_code="Pistachio Medium", item_group="Medium", planned_qty=10, actual_qty=None),
 			],

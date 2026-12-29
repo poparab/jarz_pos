@@ -34,7 +34,9 @@ FINISHED_GOODS_GROUPS = ("Small", "Medium", "Large")
 # What the Plan tab lists: the jars plus the B2B Tiramisu Bowl (owner, 2026-12-23).
 # Kept apart from FINISHED_GOODS_GROUPS, which also drives jar demand, the size mix
 # and branch replenishment, none of which should see a bowl.
-PLAN_GROUPS = (*FINISHED_GOODS_GROUPS, "Bowl")
+# The hot chocolate cup (owner, 2026-12-29) is planned the same way.
+NON_JAR_PLAN_GROUPS = ("Bowl", "Hot Chocolate")
+PLAN_GROUPS = (*FINISHED_GOODS_GROUPS, *NON_JAR_PLAN_GROUPS)
 
 # Mix ingredients that a jar may also use for something else entirely, so their
 # presence as a direct BOM line says nothing about whether the mix was migrated.

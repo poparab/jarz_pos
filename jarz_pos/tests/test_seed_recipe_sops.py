@@ -711,6 +711,51 @@ class TestMangoOneBowl(unittest.TestCase):
 			self.assertEqual(1, step["requires_confirmation"])
 
 
+HOT_CHOCOLATE_BOMS = {
+	"Hot Chocolate Base": {
+		"Belcolade Belgian chocolate 60%": 0.96,
+		"Belcolade Milk Chocolate": 0.64,
+		"Almarai cream": 0.8,
+		"fresh milk": 0.64,
+		"coco powder": 0.128,
+		"Cornstarch": 0.096,
+		"Salt": 0.01,
+		"kamina vanilla": 0.016,
+	},
+	"Hot Chocolate Classic": {"Hot Chocolate Base": 0.102, "Marshmallow": 0.015},
+}
+
+
+class TestHotChocolate(unittest.TestCase):
+	def _render(self, item_code, batches=1):
+		from jarz_pos.scripts import seed_recipe_sops as seed
+		from jarz_pos.services.sop_rendering import render_sop
+
+		qty = HOT_CHOCOLATE_BOMS[item_code]
+		return render_sop(
+			next(r for r in seed.RECIPES if r["item_code"] == item_code),
+			batches=batches,
+			units=batches,
+			component_qty_map=qty,
+			uom_map={code: "Kg" for code in qty},
+			name_map={code: code for code in qty},
+		)
+
+	def test_every_token_resolves(self):
+		for item_code in HOT_CHOCOLATE_BOMS:
+			self.assertEqual([], self._render(item_code, 2)["unresolved_tokens"], item_code)
+
+	def test_one_batch_fills_thirty_cups(self):
+		base = sum(HOT_CHOCOLATE_BOMS["Hot Chocolate Base"].values()) * 0.93
+		self.assertEqual(30, round(base / HOT_CHOCOLATE_BOMS["Hot Chocolate Classic"]["Hot Chocolate Base"], 1))
+		self.assertIn("Chop 960 g dark chocolate", self._render("Hot Chocolate Base")["steps"][0]["instruction_html"])
+
+	def test_the_fill_weight_stays_per_cup(self):
+		steps = self._render("Hot Chocolate Classic", 30)["steps"]
+		self.assertIn("Pipe 102 g of base", steps[0]["instruction_html"])
+		self.assertIn("15 g marshmallow", steps[3]["instruction_html"])
+
+
 class TestItemsFilter(unittest.TestCase):
 	def test_parse_items(self):
 		from jarz_pos.scripts.seed_recipe_sops import _parse_items

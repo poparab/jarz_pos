@@ -1126,7 +1126,8 @@ def _validate_policy_price_list_coverage(
 #: "B2B Selling" with no retail price, so on a Standard order their rate would
 #: come from the client -- the POS shows 0 -- and book a free item. Refused in _process_regular_item instead; an
 #: explicit rate override or a 100%-discount (free sample) order is still allowed.
-PRICE_LIST_ONLY_ITEM_GROUPS = frozenset({"Small", "Bowl"})
+#: The hot chocolate cup is here so it can never go out at 0 while a list has no price for it.
+PRICE_LIST_ONLY_ITEM_GROUPS = frozenset({"Small", "Bowl", "Hot Chocolate"})
 
 
 def _resolve_item_rate_with_provenance(
