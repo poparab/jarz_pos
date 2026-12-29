@@ -1361,6 +1361,63 @@ CARROT_JAR_STEPS: list[dict[str, Any]] = [
 ]
 
 
+# The Large jar in layers (owner, 2026-12-29): cream 12, cake 40, cream 40, cake 40, cream 40
+# = 172 g. Cream is 92 g in all, so the shares below are 12/92 and 40/92 of the BOM line.
+_CARROT_L_FIRST = "x0.130435"
+_CARROT_L_CREAM = "x0.434783"
+
+
+def _carrot_layer_step(title: str, item: str, share: str, english: str, arabic: str) -> dict[str, Any]:
+	grams = "{{item:" + item + "|grams|" + share + "|each}}"
+	return {
+		"title": title,
+		"instruction": f"{english.format(grams)}\n{arabic.format(grams)}",
+		"duration_mins": 1,
+		"scaling_mode": "Per Unit",
+		"requires_confirmation": 1,
+	}
+
+
+CARROT_LARGE_STEPS: list[dict[str, Any]] = [
+	_carrot_layer_step(
+		"Cream 1",
+		"Cheesecake Mix",
+		_CARROT_L_FIRST,
+		"Pipe {} of Cheesecake Mix into the bottom of each jar.",
+		"حط {} تشيز كيك ميكس في قاع كل برطمان.",
+	),
+	_carrot_layer_step(
+		"Carrot cake 1",
+		"Carrot Cake",
+		"x0.5",
+		"Add {} of carrot cake and press lightly.",
+		"ضيف {} كيك جزر و اكبسه بخفة.",
+	),
+	_carrot_layer_step(
+		"Cream 2",
+		"Cheesecake Mix",
+		_CARROT_L_CREAM,
+		"Add {} of Cheesecake Mix.",
+		"ضيف {} تشيز كيك ميكس.",
+	),
+	_carrot_layer_step(
+		"Carrot cake 2",
+		"Carrot Cake",
+		"x0.5",
+		"Add {} of carrot cake and press lightly.",
+		"ضيف {} كيك جزر و اكبسه بخفة.",
+	),
+	_carrot_layer_step(
+		"Cream 3",
+		"Cheesecake Mix",
+		_CARROT_L_CREAM,
+		"Finish with {} of Cheesecake Mix.",
+		"اقفل بـ {} تشيز كيك ميكس على الوش.",
+	),
+	dict(CARROT_JAR_STEPS[-1]),
+]
+
+
 def build_carrot_jar_sop(item_code: str, version: int) -> dict[str, Any]:
 	return {
 		"item_code": item_code,
@@ -1372,16 +1429,31 @@ def build_carrot_jar_sop(item_code: str, version: int) -> dict[str, Any]:
 		"change_summary": "Recipe now read from the jar BOM; no crumbs, walnuts or cinnamon dust.",
 		"notes": (
 			"Approved 2026-11-23; no crumbs, walnuts or cinnamon dust since 2026-12-12. Medium = 50 g "
-			"carrot cake + 79 g Cheesecake Mix (129 g); Large = 75 g + 124 g (199 g, not trialled). Every "
+			"carrot cake + 79 g Cheesecake Mix (129 g). Every "
 			"figure in the steps comes from the jar BOM."
 		),
 		"steps": [dict(step) for step in CARROT_JAR_STEPS],
 	}
 
 
+def build_carrot_large_sop() -> dict[str, Any]:
+	return {
+		**build_carrot_jar_sop("Carrot cake Large", 2),
+		"approved_on": "2026-12-29",
+		"change_summary": (
+			"Five layers: cream 12, cake 40, cream 40, cake 40, cream 40 = 172 g (was 75 g cake + 124 g cream)."
+		),
+		"notes": (
+			"Layers from the owner, 2026-12-29: 80 g carrot cake + 92 g Cheesecake Mix. Every figure in "
+			"the steps comes from the jar BOM."
+		),
+		"steps": [dict(step) for step in CARROT_LARGE_STEPS],
+	}
+
+
 CARROT_JAR_SOPS: list[dict[str, Any]] = [
 	build_carrot_jar_sop("Carrot cake Medium", 3),
-	build_carrot_jar_sop("Carrot cake Large", 1),
+	build_carrot_large_sop(),
 ]
 
 # Hot chocolate cup (owner, 2026-12-29: "add the product to the system"). Base chosen 2026-11-07,
