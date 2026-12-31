@@ -38,7 +38,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import frappe
-from frappe.utils import add_days, cint, getdate, now_datetime, nowdate
+from frappe.utils import add_days, cint, flt, getdate, now_datetime, nowdate
 
 # THE definition of "which item groups are a sellable jar", shared with the
 # daily plan and the bases screen.
@@ -502,11 +502,18 @@ def get_factory_order_holds() -> dict[str, Any]:
 
 
 @frappe.whitelist(methods=["POST"])
-def set_factory_order_hold(invoice: str, item_code: str, keep: Any = 1) -> dict[str, Any]:
-	"""Keep one flavour at the factory for its order, or let the branches have it."""
+def set_factory_order_hold(
+	invoice: str, item_code: str, keep: Any = 1, keep_qty: Any = None
+) -> dict[str, Any]:
+	"""How many jars of one flavour stay at the factory for its order.
+
+	``keep`` 1 holds them all. With ``keep`` 0, ``keep_qty`` stay (none when it is
+	not sent, as older app versions do) and the branches may have the rest.
+	"""
 	_ensure_transfer_access()
 	codes = [item["item_code"] for item in _resolve_jar_items()]
-	_factory_holds.set_keep(str(invoice), str(item_code), bool(cint(keep)), codes)
+	kept = None if cint(keep) else flt(keep_qty)
+	_factory_holds.set_keep(str(invoice), str(item_code), kept, codes)
 	return {"orders": _factory_holds.list_orders(codes)}
 
 

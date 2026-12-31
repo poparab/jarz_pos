@@ -10,6 +10,7 @@
  "field_order": [
   "sales_invoice",
   "item_code",
+  "keep_qty",
   "released_by",
   "released_at"
  ],
@@ -34,6 +35,15 @@
    "search_index": 1
   },
   {
+   "default": "0",
+   "description": "Jars that stay at the factory for the order. The branches may have the rest.",
+   "fieldname": "keep_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Kept Qty",
+   "non_negative": 1
+  },
+  {
    "fieldname": "released_by",
    "fieldtype": "Link",
    "in_list_view": 1,
@@ -52,7 +62,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-29 15:00:00",
+ "modified": "2026-12-31 13:30:00",
  "modified_by": "Administrator",
  "module": "jarz pos",
  "name": "Jarz Factory Hold Release",

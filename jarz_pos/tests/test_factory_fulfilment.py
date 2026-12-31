@@ -812,8 +812,14 @@ class TestCommittedStock(_Base):
 		from jarz_pos.services import factory_holds
 
 		self.db()
-		sql = self.p(frappe.db, "sql", return_value=[{"item_code": "A", "qty": 14}])
-		self.assertEqual({"A": 14.0}, factory_holds.released_qty(["A"], FG))
+		rows = [
+			{"item_code": "A", "qty": 14, "kept": 0},
+			{"item_code": "A", "qty": 10, "kept": 6},
+			{"item_code": "A", "qty": 5, "kept": None},
+			{"item_code": "B", "qty": 5, "kept": 9},
+		]
+		sql = self.p(frappe.db, "sql", return_value=rows)
+		self.assertEqual({"A": 18.0}, factory_holds.released_qty(["A", "B"], FG))
 		query = sql.call_args[0][0]
 		for needle in ("se.purpose = 'Manufacture'", "sle.creation > hr.released_at", "tabDelivery Note Item"):
 			self.assertIn(needle, query)
@@ -822,17 +828,37 @@ class TestCommittedStock(_Base):
 		from jarz_pos.services import factory_holds
 
 		self.db()
-		order = {"invoice": "SI-1", "lines": [{"item_code": "A", "item_name": "A", "keep": True}]}
+		line = {"item_code": "A", "item_name": "A", "qty": 24.0, "keep_qty": 24.0}
+		order = {"invoice": "SI-1", "lines": [line]}
 		self.p(factory_holds, "list_orders", return_value=[order])
 		delete = self.p(frappe.db, "delete")
 		get_doc = self.p(frappe, "get_doc")
-		factory_holds.set_keep("SI-1", "A", True, ["A"])
+		factory_holds.set_keep("SI-1", "A", None, ["A"])
+		factory_holds.set_keep("SI-1", "A", 30.0, ["A"])
 		get_doc.assert_not_called()
-		factory_holds.set_keep("SI-1", "A", False, ["A"])
+		factory_holds.set_keep("SI-1", "A", 10.0, ["A"])
 		delete.assert_called_once()
-		self.assertEqual("SI-1", get_doc.call_args_list[0][0][0]["sales_invoice"])
+		row = get_doc.call_args_list[0][0][0]
+		self.assertEqual(("SI-1", 10.0), (row["sales_invoice"], row["keep_qty"]))
 		with self.assertRaises(Exception):
-			factory_holds.set_keep("SI-2", "A", False, ["A"])
+			factory_holds.set_keep("SI-2", "A", 0.0, ["A"])
+		with self.assertRaises(Exception):
+			factory_holds.set_keep("SI-1", "A", float("nan"), ["A"])
+
+	def test_the_hold_endpoint_still_understands_older_apps(self):
+		from jarz_pos.api import replenishment as api
+
+		self.p(api, "_ensure_transfer_access")
+		self.p(api, "_resolve_jar_items", return_value=[{"item_code": "A"}])
+		self.p(api._factory_holds, "list_orders", return_value=[])
+		set_keep = self.p(api._factory_holds, "set_keep")
+		for sent, kept in (
+			({"keep": 1}, None),
+			({"keep": "0"}, 0.0),
+			({"keep": 0, "keep_qty": "10"}, 10.0),
+		):
+			api.set_factory_order_hold("SI-1", "A", **sent)
+			set_keep.assert_called_with("SI-1", "A", kept, ["A"])
 
 	def test_factory_stock_is_actual_less_committed(self):
 		self.db()
