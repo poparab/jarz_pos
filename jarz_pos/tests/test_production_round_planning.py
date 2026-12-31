@@ -607,6 +607,20 @@ class TestBuildProductionRound(unittest.TestCase):
 			nasr,
 		)
 
+	def test_demand_rates_reach_every_jar(self):
+		# The live path: rates given, weekly series empty. The rates were once not
+		# handed to the jars, so every jar read "no sales" and the round was zero.
+		rates = {
+			(self.NASR, "BLU-L"): {"planning_rate": 4.0, "cafe_buffer": 0},
+			(self.DOKKI, "BLU-L"): {"planning_rate": 2.0, "cafe_buffer": 0},
+		}
+		payload = self._round(weekly_sales={}, demand_rates=rates)
+		blu = self._item(payload, "BLU-L")
+		self.assertEqual(42.0, blu["weekly_sales"])
+		self.assertEqual(97, blu["total_fill"])  # (84 - 1) + (42 - 28)
+		self.assertEqual("now", blu["status"])
+		self.assertGreater(payload["summary"]["jars_total"], 0)
+
 	def test_covered_and_no_sales(self):
 		payload = self._round()
 		tira = self._item(payload, "TIRA-M")

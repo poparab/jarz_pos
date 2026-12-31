@@ -762,6 +762,7 @@ def build_production_round(
 			cycle_days=cycle_days,
 			backup_days=backup_days,
 			sales_weeks=sales_weeks,
+			demand_rates=demand_rates,
 		)
 		for item in items or []
 		if str(item.get("item_code") or "").strip()
