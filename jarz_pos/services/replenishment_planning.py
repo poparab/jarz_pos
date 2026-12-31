@@ -275,8 +275,8 @@ def fill_to_equal_cover(
 	planned at 1 and the jars are levelled by count.  Only a caller that passes a
 	raw ``rate`` of 0 for every branch gets the by-count fallback from here, and
 	a branch with a raw 0 beside a branch with a positive rate gets nothing.
-	``stock`` may be negative (a branch below its cafe buffer): it is simply the
-	lowest cover and is served first.
+	``stock`` may be negative (a branch that owes more jars than it holds, or is
+	below its cafe buffer): it is simply the lowest cover and is served first.
 	"""
 	keys = sorted(str(k) for k in (entries or {}))
 	out = {key: 0 for key in keys}
@@ -520,26 +520,32 @@ def cafe_buffer(row: Mapping[str, Any]) -> float:
 def level_stock(row: Mapping[str, Any]) -> float:
 	"""What the branch will hold once what is already coming arrives.
 
-	``Bin - reserved - outgoing + incoming``, floored at 0 **once, on the final
-	figure**.  Flooring the Bin first (as :func:`physical_free` does, because a
-	branch cannot give away jars it does not have) hid a negative Bin from the
-	levelling: Bin -10 with 15 coming holds 5 jars, not 15.  This is the figure
-	every branch is evened out on, before the cafe buffer is held back.
+	``max(0, Bin + incoming) - reserved - outgoing``.  Only the stock part is
+	floored, and only after what is coming is added: Bin -10 with 15 coming
+	holds 5 jars, not 15, while a negative Bin on its own is a counting error
+	and never demand.
+
+	Jars already sold (or promised to another shop) are owed for real, so they
+	may take the figure **below 0**.  Flooring that at 0 hid the debt until a
+	load was on its way: Dokki with 1 Mango Medium and 16 sold was offered 27 as
+	if it owed nothing, then once those 27 were sent the 15 came back and the
+	screen held 8 more for Dokki, so branch-by-branch sending left jars in the
+	factory (2026-12-31).  Unfloored, sending a branch exactly what it was
+	offered leaves every other offer unchanged (a miscounted Bin aside).
 	"""
-	return max(
-		0.0,
-		to_float(row.get("shelf_qty"), 0.0)
+	stock = to_float(row.get("shelf_qty"), 0.0) + max(0.0, to_float(row.get("incoming_qty"), 0.0))
+	return (
+		max(0.0, stock)
 		- max(0.0, to_float(row.get("reserved_qty"), 0.0))
 		- max(0.0, to_float(row.get("outgoing_qty"), 0.0))
-		+ max(0.0, to_float(row.get("incoming_qty"), 0.0)),
 	)
 
 
 def levelling_stock(row: Mapping[str, Any]) -> float:
 	"""The stock a branch is levelled on: :func:`level_stock` less its cafe buffer.
 
-	May be negative: a shop holding less than its cafe buffer is "below zero" and
-	is served first, so that it survives a cafe pull.
+	May be negative: a shop that owes more jars than it holds, or holds less than
+	its cafe buffer, is "below zero" and is served first.
 	"""
 	return level_stock(row) - cafe_buffer(row)
 

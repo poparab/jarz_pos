@@ -11,6 +11,7 @@ Run site-less::
 """
 
 import datetime
+import itertools
 import sys
 import types
 import unittest
@@ -1294,9 +1295,11 @@ class TestNegativeBinLevelling(unittest.TestCase):
 		row = {"shelf_qty": -10, "reserved_qty": 0, "outgoing_qty": 0, "incoming_qty": 15}
 		self.assertEqual(5.0, plan.level_stock(row))
 
-	def test_only_the_final_figure_is_floored(self):
+	def test_a_miscounted_bin_is_floored_but_sold_jars_are_owed(self):
 		self.assertEqual(0.0, plan.level_stock({"shelf_qty": -10, "incoming_qty": 4}))
-		self.assertEqual(0.0, plan.level_stock({"shelf_qty": 3, "reserved_qty": 5}))
+		self.assertEqual(0.0, plan.level_stock({"shelf_qty": -55}))
+		self.assertEqual(-2.0, plan.level_stock({"shelf_qty": 3, "reserved_qty": 5}))
+		self.assertEqual(-4.0, plan.level_stock({"shelf_qty": -55, "reserved_qty": 4}))
 		self.assertEqual(
 			7.0, plan.level_stock({"shelf_qty": 10, "reserved_qty": 2, "outgoing_qty": 4, "incoming_qty": 3})
 		)
@@ -1304,6 +1307,58 @@ class TestNegativeBinLevelling(unittest.TestCase):
 	def test_what_a_branch_can_give_away_is_still_floored_per_term(self):
 		row = {"shelf_qty": -10, "reserved_qty": 0, "outgoing_qty": 0, "incoming_qty": 15}
 		self.assertEqual(0.0, plan.physical_free(row))
+
+
+class TestSendingBranchByBranch(unittest.TestCase):
+	"""2026-12-31: branches are sent one after another, and 8 Mango Medium stayed in
+	the factory because Dokki's 15 owed jars only counted once its load was on
+	the way."""
+
+	FACTORY = "Finished Goods - J"
+	BRANCHES = [
+		{"warehouse": "6th of october - J", "branch": "6th of october"},
+		{"warehouse": "Dokki - J", "branch": "Dokki"},
+		{"warehouse": "Nasr city - J", "branch": "Nasr city"},
+	]
+
+	def _offers(self, pending):
+		payload = plan.build_plan(
+			generated_on="", company="J", source_warehouse=self.FACTORY, cover_days=7, sales_days=10,
+			items=[{"item_code": "MANGO-M", "item_name": "Mango Medium", "stock_uom": "Nos", "item_group": "Medium"}],
+			branches=self.BRANCHES, source_available={"MANGO-M": 60},
+			on_hand={
+				("6th of october - J", "MANGO-M"): 5,
+				("Dokki - J", "MANGO-M"): 1,
+				("Nasr city - J", "MANGO-M"): 2,
+			},
+			sold={
+				("6th of october - J", "MANGO-M"): 15,
+				("Dokki - J", "MANGO-M"): 35,
+				("Nasr city - J", "MANGO-M"): 35,
+			},
+			reserved={("Dokki - J", "MANGO-M"): 16, ("Nasr city - J", "MANGO-M"): 11},
+			pending_moves=pending,
+		)
+		return {b["warehouse"]: sum(r["send_now"] for r in b["items"]) for b in payload["branches"]}
+
+	def test_a_sent_branch_does_not_change_the_other_offers(self):
+		first = self._offers({})
+		self.assertEqual(60, sum(first.values()))
+		for sent in first:
+			after = self._offers({(self.FACTORY, sent, "MANGO-M"): first[sent]})
+			self.assertEqual({**first, sent: 0}, after)
+
+	def test_sending_in_any_order_empties_the_factory(self):
+		for order in itertools.permutations(b["warehouse"] for b in self.BRANCHES):
+			pending = {}
+			for warehouse in order:
+				pending[(self.FACTORY, warehouse, "MANGO-M")] = self._offers(pending)[warehouse]
+			self.assertEqual(60, sum(pending.values()), order)
+
+	def test_owed_jars_are_offered_from_the_start(self):
+		# Same sales rate, but Dokki owes 15 and Nasr City 9: Dokki gets 6 more.
+		offers = self._offers({})
+		self.assertEqual(6, offers["Dokki - J"] - offers["Nasr city - J"])
 
 
 class TestCafeBufferIsHeldOnTheShelf(unittest.TestCase):
