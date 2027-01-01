@@ -133,6 +133,22 @@ def _routed_warehouse(item_code: str, company: str) -> str | None:
 	return None
 
 
+def _company_holds_stock_default() -> bool:
+	"""Newer ERPNext moved the default warehouse from Stock Settings onto Company."""
+	return bool(frappe.get_meta("Company").has_field("default_warehouse"))
+
+
+def default_stock_warehouse(company: str) -> str:
+	"""ERPNext's own default warehouse, wherever this version keeps it.
+
+	Reading the removed Stock Settings field throws on the newer version, so the
+	place is looked up first instead of trying one and catching the error.
+	"""
+	if _company_holds_stock_default():
+		return _coerce(frappe.db.get_value("Company", company, "default_warehouse"))
+	return _coerce(frappe.db.get_single_value("Stock Settings", "default_warehouse"))
+
+
 def _company_fallback_warehouse(company: str) -> str | None:
 	"""Last resort: ERPNext's own global stock default, then any leaf warehouse.
 
@@ -141,7 +157,7 @@ def _company_fallback_warehouse(company: str) -> str | None:
 	(transfers in flight, and returned sales stock), so using either as a
 	receipt target would quietly file purchases in the wrong place.
 	"""
-	candidate = _coerce(frappe.db.get_single_value("Stock Settings", "default_warehouse"))
+	candidate = default_stock_warehouse(company)
 	if _is_usable(candidate, company):
 		return candidate
 

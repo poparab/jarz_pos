@@ -1300,10 +1300,14 @@ CONSUMING_SALES_VOUCHERS = ("Sales Invoice", "POS Invoice", "Delivery Note")
 
 
 def _factory_warehouses() -> list[str]:
-	"""The factory raw-material store (Stock Settings default) and the finished-goods store."""
+	"""The factory raw-material store (ERPNext's default) and the finished-goods store."""
 	out: list[str] = []
 	try:
-		default = frappe.db.get_single_value("Stock Settings", "default_warehouse")
+		from jarz_pos.utils.warehouse_utils import default_stock_warehouse
+
+		default = default_stock_warehouse(
+			frappe.db.get_single_value("Global Defaults", "default_company")
+		)
 		if default:
 			out.append(str(default))
 	except Exception:

@@ -121,6 +121,10 @@ class TestResolvePurchaseWarehouse(unittest.TestCase):
 		self.get_value = patch.object(warehouse_utils.frappe.db, "get_value", side_effect=_fake_get_value)
 		self.get_value.start()
 		self.addCleanup(self.get_value.stop)
+		# Pinned, so the suite means the same on both ERPNext versions.
+		self.on_company = patch.object(warehouse_utils, "_company_holds_stock_default", return_value=False)
+		self.on_company.start()
+		self.addCleanup(self.on_company.stop)
 
 	def _resolve(self, item_code, settings=None, explicit=None):
 		with patch.object(warehouse_utils, "_settings", return_value=settings):
@@ -209,6 +213,22 @@ class TestResolvePurchaseWarehouse(unittest.TestCase):
 		):
 			result = self._resolve("RM-TOMATO", _Settings())
 		self.assertEqual(result, FALLBACK_STORE)
+
+	def test_newer_erpnext_reads_the_default_from_company(self):
+		"""The Stock Settings field is gone there, and reading it throws."""
+
+		def value(doctype, name=None, field=None, *a, **k):
+			if doctype == "Company" and field == "default_warehouse":
+				return FALLBACK_STORE
+			return _fake_get_value(doctype, name, field, *a, **k)
+
+		def removed(doctype, field=None):
+			raise AssertionError(f"read removed field {doctype}.{field}")
+
+		with patch.object(warehouse_utils, "_company_holds_stock_default", return_value=True):
+			with patch.object(warehouse_utils.frappe.db, "get_value", side_effect=value):
+				with patch.object(warehouse_utils.frappe.db, "get_single_value", side_effect=removed):
+					self.assertEqual(self._resolve("RM-TOMATO", _Settings()), FALLBACK_STORE)
 
 	def test_never_returns_blank(self):
 		"""The whole point: a blank warehouse must be an error, not a silent
