@@ -10,7 +10,7 @@ dynamic = ["version"]
 dependencies = [
     # "frappe~=15.0.0" # Installed and managed by bench.
     "firebase-admin>=6.0.0",
-    "sentry-sdk>=2.0.0",
+    "sentry-sdk>=2.0.0,<3",
     "pywebpush>=2.0.0",
     # Rasterises price-list PDFs into the JPEG ladder the customer-facing
     # material viewer reads (jarz_pos.services.materials). pypdfium2 rather
