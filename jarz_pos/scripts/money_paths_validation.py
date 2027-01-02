@@ -601,6 +601,24 @@ def _ensure_mp_address(ctx: RunContext, customer: str, title: str, territory: st
 		return None
 
 
+def _pin_invoice_for_dispatch(ctx: RunContext, invoice: str, title: str, territory: str) -> None:
+	"""Give the order a delivery address with a map pin, as a dispatched order has.
+
+	With ``require_delivery_pin_for_ofd`` on, an unpinned order is refused before
+	any settlement code runs, so the case would test the gate and nothing else.
+	"""
+	address = _ensure_mp_address(ctx, _invoice_value(invoice, "customer"), title, territory)
+	if not address:
+		return
+	frappe.db.set_value(
+		"Address",
+		address,
+		{"custom_latitude": 30.0444, "custom_longitude": 31.2357},
+		update_modified=False,
+	)
+	frappe.db.set_value("Sales Invoice", invoice, "shipping_address_name", address, update_modified=False)
+
+
 def _make_receipt(
 	ctx: RunContext, invoice: str, pos_profile: str, amount: float, method: str = "InstaPay"
 ) -> str | None:
@@ -1304,11 +1322,13 @@ def _case_collection_method_change(ctx: RunContext, env: dict[str, Any]) -> None
 		pos_profile=env["pos_profile"],
 		idempotency_token="_B2BVALID_MP_C1_REVERT",
 	)
+	# Since 2026-09 a switched order may go back to the courier's cash until he
+	# settles, so the call succeeds and must put the whole amount back on his row.
+	reverted = flt(frappe.db.get_value("Courier Transaction", ct["name"], "amount"))
 	ctx.record(
-		f"{case}.revert_after_online_flip_is_refused",
-		raised,
-		f"reverting to Cash after the flip: {message} -- the courier amount is 0 (:3503) "
-		"and no compensating JE exists, so :3084 must refuse",
+		f"{case}.revert_after_online_flip_restores_the_courier_amount",
+		not raised and abs(reverted - _grand_total(invoice)) <= _TOL,
+		f"raised={raised} {message} CT.amount={reverted} grand_total={_grand_total(invoice)}",
 	)
 
 	# The cash path (:3395) needs its own COD order: the flipped one now carries
@@ -1519,12 +1539,14 @@ def _case_amendment_paid(ctx: RunContext, env: dict[str, Any]) -> None:
 		f"amended_from={amended_from} expected={invoice}",
 	)
 	new_receivable = _receivable_total(replacement)
+	# Since 2026-09-20 an edit carries the customer's payment onto the replacement,
+	# so only what the payment does not cover may stay open.
+	still_owed = max(round(new_receivable - paid_amount, 2), 0.0)
 	ctx.record(
-		f"{case}.replacement_outstanding_is_its_grand_total",
-		abs(_outstanding(replacement) - new_receivable) <= _TOL,
-		f"outstanding={_outstanding(replacement)} receivable total={new_receivable} "
-		f"(grand_total={new_grand}; ERPNext books the receivable at rounded_total "
-		f"unless disable_rounded_total is set)",
+		f"{case}.replacement_owes_only_what_was_not_paid",
+		abs(_outstanding(replacement) - still_owed) <= _TOL,
+		f"outstanding={_outstanding(replacement)} expected={still_owed} receivable "
+		f"total={new_receivable} paid={paid_amount} (grand_total={new_grand})",
 	)
 	_assert_voucher_balanced(ctx, case, "Sales Invoice", replacement)
 
@@ -2297,6 +2319,8 @@ def _case_settlement_preview_token(ctx: RunContext, env: dict[str, Any]) -> None
 
 	invoice_a = _new_invoice(ctx, env, f"{case}-A")
 	invoice_b = _new_invoice(ctx, env, f"{case}-B")
+	_pin_invoice_for_dispatch(ctx, invoice_a, f"_B2BVALID_MP_{case}-A", env["territory"])
+	_pin_invoice_for_dispatch(ctx, invoice_b, f"_B2BVALID_MP_{case}-B", env["territory"])
 	frappe.db.commit()
 	grand_a = _grand_total(invoice_a)
 

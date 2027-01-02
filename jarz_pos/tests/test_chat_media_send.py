@@ -571,7 +571,10 @@ class MediaLinkTest(Harness):
 	def test_endpoint_is_guest_get_only(self):
 		allowed = getattr(frappe, "allowed_http_methods_for_whitelisted_func", None)
 		if allowed is not None:  # real frappe only
-			self.assertEqual(allowed.get(api.media_link), ["GET"])
+			methods = set(allowed.get(api.media_link))
+			self.assertIn("GET", methods)
+			# Frappe 16.6x adds QUERY, a second read-only method, to every GET endpoint.
+			self.assertLessEqual(methods, {"GET", "QUERY"})
 			self.assertIn(api.media_link, frappe.guest_methods)
 
 

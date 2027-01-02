@@ -94,9 +94,11 @@ MARKER_START = "ROLE_MATRIX_JSON_START"
 MARKER_END = "ROLE_MATRIX_JSON_END"
 
 USER_PREFIX = "_ROLETEST_"
-#: ``.invalid`` is reserved by RFC 2606 and can never resolve, so a stray
-#: notification cannot reach a real inbox even if one escapes the no-mail flag.
-USER_DOMAIN = "roletest.jarz.invalid"
+#: ``example.com`` is reserved by RFC 2606 and has no inboxes, so a stray
+#: notification reaches nobody even if one escapes the no-mail flag. It was a
+#: ``.invalid`` domain until ERPNext 16.6x, which refuses those on a User, and the
+#: whole role suite then stopped at provisioning without testing a single role.
+USER_DOMAIN = "roletest.example.com"
 TEST_PASSWORD = "R0leM@trix-Harness-2026"
 
 #: Used only when the site has no real user to copy a persona from.

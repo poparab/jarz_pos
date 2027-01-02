@@ -68,7 +68,7 @@ class _RealDatabaseTestCase(unittest.TestCase):
 
 
 class TestSettlementQueryAgainstRealSql(_RealDatabaseTestCase):
-	def test_the_old_not_in_filter_matches_nothing_and_is_set_works(self):
+	def test_is_set_finds_every_settled_row_whatever_the_old_filter_does(self):
 		"""Pin the SQL semantics that made the settlement list permanently empty."""
 		real_rows = frappe.db.sql(
 			"select count(*) from `tabCourier Transaction` " "where ifnull(journal_entry, '') != ''"
@@ -87,12 +87,13 @@ class TestSettlementQueryAgainstRealSql(_RealDatabaseTestCase):
 			limit_page_length=0,
 		)
 
-		self.assertEqual(
+		# Nothing until Frappe 16.6x, every row with a journal entry from there on.
+		# The shipped query uses ["is", "set"], which is right on both.
+		self.assertIn(
 			len(broken),
-			0,
-			"`['not in', ['', None]]` is expected to match NOTHING in SQL. If this "
-			"ever returns rows the filter's semantics changed and the comment in "
-			"list_recent_courier_settlements needs revisiting.",
+			(0, real_rows),
+			"`['not in', ['', None]]` must match either nothing (older Frappe) or exactly "
+			"the rows that carry a journal entry (16.6x and later).",
 		)
 		self.assertEqual(
 			len(fixed),

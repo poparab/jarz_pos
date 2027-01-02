@@ -231,6 +231,9 @@ def _case_expense_request(ctx: RunContext, env: dict[str, Any], art: _Artifacts)
 				"reason_account": expense_head,
 				"paying_account": paying,
 				"expense_date": nowdate(),
+				# The ledger picked above may be one that is billed for a period.
+				"period_from": nowdate(),
+				"period_to": nowdate(),
 				"remarks": "operations validation",
 			}
 		)
@@ -603,15 +606,23 @@ def _run_shift_case(ctx: RunContext, case: str, profile: str, art: _Artifacts) -
 	expected = flt(_get_account_balance(branch_account, profile_doc.company))
 	declared = flt(expected + _SHIFT_SURPLUS, 2)
 
-	closed = end_shift(
-		opening_entry,
-		[
-			{
-				"mode_of_payment": cash_row.get("mode_of_payment"),
-				"closing_amount": declared,
-			}
-		],
-	)
+	# The close gate refuses while the branch has open items, and a clone always has
+	# some. This case is about the Cash Over/Short entry, so only the gate is stood
+	# down, for this one call; test_shift_close_gates covers the gate itself.
+	from unittest.mock import patch
+
+	from jarz_pos.services import shift_close_gates
+
+	with patch.object(shift_close_gates, "collect_close_blockers", return_value={"blocked": False}):
+		closed = end_shift(
+			opening_entry,
+			[
+				{
+					"mode_of_payment": cash_row.get("mode_of_payment"),
+					"closing_amount": declared,
+				}
+			],
+		)
 	frappe.db.commit()
 
 	closing_entry = closed.get("closing_entry") if isinstance(closed, dict) else None

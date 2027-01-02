@@ -100,7 +100,7 @@ class TestExistingCourierPartyAgainstRealSql(unittest.TestCase):
 		# Raw insert: the point is the SELECT, not the document's link validation.
 		doc.db_insert()
 
-	def test_the_old_filter_matches_nothing_and_the_lookup_finds_the_courier(self):
+	def test_the_lookup_finds_the_courier_whatever_the_old_filter_does(self):
 		self._insert_ct("CT-NOTINNULL-1", "Employee", "EMP-NOTINNULL-A", "Unsettled", "2026-09-01 10:00:00")
 
 		old = frappe.get_all(
@@ -112,11 +112,13 @@ class TestExistingCourierPartyAgainstRealSql(unittest.TestCase):
 			},
 			fields=["party_type", "party"],
 		)
-		self.assertEqual(
-			old,
-			[],
-			"['not in', [None, '']] is expected to match NOTHING in SQL; if this "
-			"ever returns rows, Frappe changed how it compiles the filter.",
+		# Frappe compiled this to match nothing until 16.6x, which reads the None as
+		# an empty value and finds the row. What the app needs holds on both: the
+		# lookup below uses ["is", "set"] and does not care which one is running.
+		self.assertIn(
+			[(row.party_type, row.party) for row in old],
+			([], [("Employee", "EMP-NOTINNULL-A")]),
+			"['not in', [None, '']] returned something neither Frappe behaviour explains.",
 		)
 		self.assertEqual(
 			dh._existing_courier_party(TEST_INVOICE, open_only=True),
